@@ -1,0 +1,61 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Ponte FFI mínima Rust/C++ <-> Dynarmic (fork pinado, ver
+// third_party/README.md). Espelha `GuestCpuContext` do core Rust:
+// transferência de contexto é feita campo a campo via Get/Set do Jit
+// (este fork não expõe SaveContext/LoadContext em bloco).
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct HbVector {
+    uint64_t lo;
+    uint64_t hi;
+} HbVector;
+
+typedef struct HbGuestContext {
+    uint64_t x[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint32_t nzcv;
+    uint32_t fpcr;
+    uint32_t fpsr;
+    HbVector v[32];
+    uint64_t tpidr_el0;
+} HbGuestContext;
+
+typedef struct HbJit HbJit;
+typedef struct HbExclusiveMonitor HbExclusiveMonitor;
+
+// Callbacks de memória operam sobre um buffer guest plano
+// [mem_base, mem_base + mem_size) indexado pelo endereço virtual.
+// `monitor` pode ser NULL (monitor próprio por instância) ou um
+// monitor global compartilhado entre instâncias do pool.
+HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monitor, size_t processor_id);
+void hb_jit_destroy(HbJit* jit);
+
+HbExclusiveMonitor* hb_exclusive_monitor_create(size_t processor_count);
+void hb_exclusive_monitor_destroy(HbExclusiveMonitor* monitor);
+const void* hb_jit_monitor_ptr(const HbJit* jit);
+
+void hb_jit_load_context(HbJit* jit, const HbGuestContext* ctx);
+void hb_jit_save_context(const HbJit* jit, HbGuestContext* ctx);
+
+// Executa no máximo `ticks` (contagem de ciclos via callbacks) e
+// retorna o HaltReason bruto do Dynarmic (0 = contagem esgotada ou
+// saída natural; UserDefined1 = svc, ver hb_jit_last_svc).
+uint32_t hb_jit_run(HbJit* jit, uint64_t ticks);
+void hb_jit_halt(HbJit* jit); // thread-safe, HaltReason::UserDefined1
+void hb_jit_invalidate_range(HbJit* jit, uint64_t addr, size_t len);
+
+uint32_t hb_jit_last_svc(const HbJit* jit);       // imm do último SVC (0 se nenhum)
+uint32_t hb_jit_fallback_count(const HbJit* jit); // nº de InterpreterFallback
+uint64_t hb_jit_exception_pc(const HbJit* jit);   // último ExceptionRaised (0 se nenhum)
+
+#ifdef __cplusplus
+}
+#endif

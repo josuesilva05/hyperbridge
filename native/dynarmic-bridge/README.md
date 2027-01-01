@@ -32,7 +32,29 @@ callbacks de memória/SVC e conversão de contexto.
 
 ## Fork/commit
 
-Ainda não vendorizado. Candidatos verificados em 01/01/2027 (ver
-`docs/PROPOSTA_NUCLEO.md` §2.1): `zhkl0228/yuzu-dynarmic`, `martin-beck/dynarmic`,
-`touchHLE/dynarmic`. Fixar o commit escolhido em `third_party/` antes de ligar o
-build C++.
+**Pinado**: `zhkl0228/yuzu-dynarmic` @ `6cccfa538434825d11c43f2a7c23b8bc48af5cf1`
+(ver `third_party/README.md`). Achado de API: este fork **não** expõe
+`SaveContext`/`LoadContext` em bloco — a transferência é campo a campo
+(`Get/SetRegisters(SP/PC/Pstate/Fpcr/Fpsr/Vectors)` + `tpidr_el0` guardado
+pela bridge, apontado via `UserConfig::tpidr_el0`). Monitor exclusivo
+global via `UserConfig::global_monitor`.
+
+## Estado do spike (executável `hb_dynarmic_spike`, `SPIKE PASS`)
+
+- [x] 1+2. Save em A / load em B preserva x/SP/PC/NZCV/v/TPIDR e continua
+      somando igual à execução contínua. PC pós-`svc` = instrução seguinte.
+- [x] 3 (config). Ambas as instâncias com o mesmo `ExclusiveMonitor`
+      global (`hb_jit_monitor_ptr` confere). Teste executável com
+      `ldxr/stxr` migrando ainda pendente.
+- [x] 4 (API). `hb_jit_invalidate_range` expõe `InvalidateCacheRange`;
+      aplicação ao pool inteiro entra com o pool de instâncias em Rust.
+- [x] 5 (parcial). `CallSVC` registra e chama `HaltExecution(UserDefined1)`;
+      `hb_jit_run` retorna na hora. Halt vindo de outro thread: API existe
+      (`hb_jit_halt`), teste concorrente pendente.
+- [x] 6 (parcial). Mesmo código traduzido roda em A e B sem estado de
+      thread no cache (prova: migração acima).
+- [x] Orçamento de ticks (`b .` com 8 ticks retorna, PC preservado).
+
+Build: ver `CMakeLists.txt` (CMake 3.31, Boost 1.86 headers, Ninja,
+`-DDYNARMIC_FRONTENDS=A64`); compilado c/ MinGW g++ 16 — a troca p/ MSVC
+fica p/ quando o `cc`/build de produção entrar.
