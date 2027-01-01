@@ -22,11 +22,11 @@ pub struct HostCapabilities {
 pub fn init() -> Result<HostCapabilities, HostError> {
     #[cfg(not(windows))]
     {
-        return Err(HostError::new(
+        Err(HostError::new(
             "host-win",
             "unsupported_os",
             "HyperBridge host-win requires Windows",
-        ));
+        ))
     }
     #[cfg(windows)]
     {
