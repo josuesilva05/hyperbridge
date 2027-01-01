@@ -96,7 +96,7 @@ pub fn format_crash_dump(execution: &GuestExecution) -> String {
             out.push('\n');
         }
     }
-    if ctx.x.len() % 3 != 0 {
+    if !ctx.x.len().is_multiple_of(3) {
         out.push('\n');
     }
     let _ = writeln!(out, "vectors (low 64 bits):");

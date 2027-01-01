@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "elf-inspector"
+version = "0.1.0"
+dependencies = [
+ "hyperbridge-elf",
+]
+
+[[package]]
 name = "hyperbridge-android"
 version = "0.1.0"
 
@@ -45,6 +52,10 @@ dependencies = [
 [[package]]
 name = "hyperbridge-elf"
 version = "0.1.0"
+dependencies = [
+ "hyperbridge-core",
+ "hyperbridge-memory",
+]
 
 [[package]]
 name = "hyperbridge-graphics"
@@ -92,6 +103,7 @@ dependencies = [
  "hyperbridge-cpu",
  "hyperbridge-diagnostics",
  "hyperbridge-dispatcher",
+ "hyperbridge-elf",
  "hyperbridge-host-win",
  "hyperbridge-memory",
  "hyperbridge-scheduler",
@@ -115,3 +127,10 @@ version = "0.1.0"
 [[package]]
 name = "hyperbridge-workload-ff"
 version = "0.1.0"
+
+[[package]]
+name = "opcode-scanner"
+version = "0.1.0"
+dependencies = [
+ "hyperbridge-elf",
+]

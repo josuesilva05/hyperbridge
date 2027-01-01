@@ -6,8 +6,8 @@ camada Java só começa depois do G4 e 120 fps é meta pós-viabilidade (G7).
 
 | Gate | Objetivo | Critério de saída | Estado |
 |---|---|---|---|
-| **G0** | Congelar legado, baseline, escolher fork/commit Dynarmic, scanner de opcodes/HWCAP, esqueleto modular | branch congelado; relatório fork/opcodes; esqueleto compila | Em andamento: workspace e crates criados; fork/commit e scanner pendentes |
-| **G1** | Núcleo Dynarmic + saída-e-despacho + scheduler/dispatcher/workers + memória/fastmem inicial + `svc #0`/`#1` mínimo + diagnóstico básico | **Transferência de contexto cross-instance** preserva semântica; binário ELF estático ARM64 roda; scheduler/dispatcher passam estresse com syscalls simuladas; host→guest sem pilha de instâncias | Em andamento: contratos core, memória page-table, scheduler, dispatcher com syscalls simuladas e diagnóstico básico implementados/testados; backend Dynarmic, VEH/fastmem e spike de contexto pendentes |
+| **G0** | Congelar legado, baseline, escolher fork/commit Dynarmic, scanner de opcodes/HWCAP, esqueleto modular | branch congelado; relatório fork/opcodes; esqueleto compila | Em andamento: workspace/crates criados; `elf-inspector` + `opcode-scanner` implementados; fork/commit Dynarmic pendente |
+| **G1** | Núcleo Dynarmic + saída-e-despacho + scheduler/dispatcher/workers + memória/fastmem inicial + `svc #0`/`#1` mínimo + diagnóstico básico | **Transferência de contexto cross-instance** preserva semântica; binário ELF estático ARM64 roda; scheduler/dispatcher passam estresse com syscalls simuladas; host→guest sem pilha de instâncias | Em andamento: contratos core, memória page-table, scheduler, dispatcher (syscalls simuladas), executor de fatias spike com `svc #0/#1`, loader de ELF estático (roda via spike), fastmem/VEH (fundação) implementados/testados; backend Dynarmic e spike de contexto pendentes |
 | **G2** | Binários ARM64 reais + testes de memória/ABI | binários compilados (TLS, malloc, threads, sinais) batem com `qemu-aarch64`; sem leaks/panics em estresse | Não iniciado |
 | **G3** | `linker64` + bionic reais + `hb-elf-test` | binário dinâmico NDK roda (`dlopen`, TLS, threads); `/proc/self/maps` coerente; `hb-elf-test` passa e bate com AOSP API 30 | Não iniciado |
 | **G4** | **Marco principal:** `libunity.so` + `libil2cpp.so` reais em cena controlada via ANGLE | engine inicializa e renderiza N frames; screenshot/contador; baseline p50/p99/p99.9; crash dump; inventário JNI/Java | Não iniciado |
@@ -21,7 +21,9 @@ camada Java só começa depois do G4 e 120 fps é meta pós-viabilidade (G7).
 2. Provar o **bloqueador de G1**: `SaveContext`/`LoadContext` entre instâncias,
    monitores exclusivos, `HaltExecution`, `InvalidateCacheRange` (checklist em
    `native/dynarmic-bridge/README.md`).
-3. Implementar fastmem/VEH sobre a API de `hyperbridge-memory` mantendo a page
-   table como fallback.
-4. Ligar `svc #0`/`#1` mínimos e o executor de fatias ao dispatcher.
-5. Implementar `tools/opcode-scanner` e `tools/elf-inspector`.
+3. ~~Implementar fastmem/VEH sobre a API de `hyperbridge-memory` mantendo a page
+   table como fallback.~~ Fundação feita em `hyperbridge-host-win/src/fastmem.rs`
+   (reserva VA + VEH commit-on-fault, testada); falta ligar a page table de
+   `hyperbridge-memory` (permissões/mapeamento sob demanda) e o Dynarmic.
+4. ~~Ligar `svc #0`/`#1` mínimos e o executor de fatias ao dispatcher.~~ Feito via `MiniStepExecutor` (spike em `hyperbridge-cpu`) + `Runtime::run_one_slice`; religar ao Dynarmic quando o spike nativo pousar.
+5. ~~Implementar `tools/opcode-scanner` e `tools/elf-inspector`.~~ Feito (heurística de máscaras; refinar com capstone/differential no G2).

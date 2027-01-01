@@ -22,6 +22,8 @@ members = [
     "crates/hyperbridge-input",
     "crates/hyperbridge-network",
     "crates/hyperbridge-workload-ff",
+    "tools/elf-inspector",
+    "tools/opcode-scanner",
 ]
 
 # G0/G1: only the nucleus needed to prove Dynarmic + context + scheduling is
@@ -51,3 +53,4 @@ hyperbridge-cpu = { path = "crates/hyperbridge-cpu" }
 hyperbridge-scheduler = { path = "crates/hyperbridge-scheduler" }
 hyperbridge-dispatcher = { path = "crates/hyperbridge-dispatcher" }
 hyperbridge-diagnostics = { path = "crates/hyperbridge-diagnostics" }
+hyperbridge-elf = { path = "crates/hyperbridge-elf" }

@@ -1,10 +1,10 @@
 //! Fronteira do host Windows.
 //!
-//! Neste primeiro estágio expõe apenas constantes/capacidades do host. As
-//! partes `unsafe` (VEH, placeholders `VirtualAlloc2`, DXGI, janela, timers,
-//! SEH) ficam isoladas neste crate quando o fastmem/apresentação entrarem.
+//! Expõe constantes/capacidades do host e, no módulo `fastmem`, a única
+//! ilha `unsafe` do workspace até aqui: região VA reservada + VEH de
+//! commit sob demanda (fundação G1). DXGI/janela/timers entram aqui depois.
 
-#![forbid(unsafe_code)]
+pub mod fastmem;
 
 use hyperbridge_core::HostError;
 

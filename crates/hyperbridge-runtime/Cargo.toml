@@ -13,3 +13,4 @@ hyperbridge-cpu = { workspace = true }
 hyperbridge-scheduler = { workspace = true }
 hyperbridge-dispatcher = { workspace = true }
 hyperbridge-diagnostics = { workspace = true }
+hyperbridge-elf = { workspace = true }

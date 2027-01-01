@@ -3,12 +3,70 @@
 
 #![forbid(unsafe_code)]
 
-use hyperbridge_core::{GuestCpuContext, GuestThreadId, HostError};
+use std::fmt;
+
+use hyperbridge_core::{GuestCpuContext, GuestExecution, GuestThreadId, HostError, JitInstanceId};
+use hyperbridge_cpu::{CpuError, CpuExecutor, TimeSlice};
 use hyperbridge_diagnostics::Diagnostics;
-use hyperbridge_dispatcher::Dispatcher;
+use hyperbridge_dispatcher::{DispatchError, DispatchOutcome, Dispatcher, ExitServices};
 use hyperbridge_host_win::HostCapabilities;
 use hyperbridge_memory::GuestMemory;
-use hyperbridge_scheduler::Scheduler;
+use hyperbridge_scheduler::{Scheduler, SchedulerError, Transition};
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    Scheduler(SchedulerError),
+    Cpu(CpuError),
+    Dispatch(DispatchError),
+    Load(hyperbridge_elf::LoadError),
+    SliceBudgetExceeded { max_slices: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BurstResult {
+    pub slices: u64,
+    pub last: Option<DispatchOutcome>,
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeError::Scheduler(err) => write!(f, "scheduler: {err}"),
+            RuntimeError::Cpu(err) => write!(f, "cpu: {err}"),
+            RuntimeError::Dispatch(err) => write!(f, "dispatch: {err}"),
+            RuntimeError::Load(err) => write!(f, "load: {err}"),
+            RuntimeError::SliceBudgetExceeded { max_slices } => {
+                write!(f, "slice budget exceeded ({max_slices} slices)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+impl From<SchedulerError> for RuntimeError {
+    fn from(value: SchedulerError) -> Self {
+        RuntimeError::Scheduler(value)
+    }
+}
+
+impl From<CpuError> for RuntimeError {
+    fn from(value: CpuError) -> Self {
+        RuntimeError::Cpu(value)
+    }
+}
+
+impl From<DispatchError> for RuntimeError {
+    fn from(value: DispatchError) -> Self {
+        RuntimeError::Dispatch(value)
+    }
+}
+
+impl From<hyperbridge_elf::LoadError> for RuntimeError {
+    fn from(value: hyperbridge_elf::LoadError) -> Self {
+        RuntimeError::Load(value)
+    }
+}
 
 pub struct Runtime {
     pub memory: GuestMemory,
@@ -42,6 +100,90 @@ impl Runtime {
 
     pub fn diagnostics(&self) -> &Diagnostics {
         self.dispatcher.diagnostics()
+    }
+
+    /// Executa uma fatia de UMA thread pronta no executor informado e
+    /// despacha o `ExitReason` resultante (laço G1 completo sem Dynarmic
+    /// quando `executor` é o `MiniStepExecutor` de spike).
+    ///
+    /// Retorna `Ok(None)` se não há thread `READY`. `ticks == 0` é erro
+    /// antes de qualquer lease ser tomado. Se o backend falhar no meio da
+    /// fatia, a thread é finalizada como `STOPPED` (nunca fica `RUNNING`
+    /// órfã) e o erro é devolvido.
+    pub fn run_one_slice(
+        &mut self,
+        executor: &mut dyn CpuExecutor,
+        instance: JitInstanceId,
+        ticks: u64,
+        services: &mut dyn ExitServices,
+    ) -> Result<Option<DispatchOutcome>, RuntimeError> {
+        if ticks == 0 {
+            return Err(RuntimeError::Cpu(CpuError::InvalidTimeSlice));
+        }
+        let Some(lease) = self.scheduler.start_next(instance)? else {
+            return Ok(None);
+        };
+        let thread_id = lease.thread_id;
+        let context = lease.context.clone();
+        let mut execution = GuestExecution::new(thread_id, context);
+        match executor.run_slice(&mut execution, &mut self.memory, TimeSlice::new(ticks)) {
+            Ok(_) => {
+                let outcome =
+                    self.dispatcher
+                        .dispatch(&mut self.scheduler, lease, execution, services)?;
+                Ok(Some(outcome))
+            }
+            Err(err) => {
+                let _ = self.scheduler.finish_slice(
+                    hyperbridge_scheduler::RunLease {
+                        thread_id,
+                        instance: lease.instance,
+                        context: execution.context,
+                    },
+                    Transition::Stopped,
+                );
+                Err(RuntimeError::Cpu(err))
+            }
+        }
+    }
+
+    /// Carrega um ELF estático na memória guest e devolve o entry point.
+    pub fn load_static_elf(&mut self, data: &[u8]) -> Result<u64, RuntimeError> {
+        Ok(hyperbridge_elf::load_static(&mut self.memory, data)?)
+    }
+
+    /// Roda fatias até um outcome não-`Ready`, thread esgotar ou o
+    /// orçamento `max_slices` estourar (`SliceBudgetExceeded` — proteção
+    /// contra laço infinito de fatias `Ready`, ex.: `b .`).
+    pub fn run_burst(
+        &mut self,
+        executor: &mut dyn CpuExecutor,
+        instance: JitInstanceId,
+        ticks_per_slice: u64,
+        max_slices: u64,
+        services: &mut dyn ExitServices,
+    ) -> Result<BurstResult, RuntimeError> {
+        if max_slices == 0 {
+            return Err(RuntimeError::SliceBudgetExceeded { max_slices });
+        }
+        let mut slices = 0u64;
+        loop {
+            let Some(outcome) =
+                self.run_one_slice(executor, instance, ticks_per_slice, services)?
+            else {
+                return Ok(BurstResult { slices, last: None });
+            };
+            slices += 1;
+            if !matches!(outcome, DispatchOutcome::Ready { .. }) {
+                return Ok(BurstResult {
+                    slices,
+                    last: Some(outcome),
+                });
+            }
+            if slices >= max_slices {
+                return Err(RuntimeError::SliceBudgetExceeded { max_slices });
+            }
+        }
     }
 
     /// Indica se o backend Dynarmic real já está ligado (ainda `false` no G0).
@@ -86,5 +228,217 @@ mod tests {
             .events()
             .iter()
             .any(|e| e.kind == "thread"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_one_slice_drives_scheduler_executor_dispatcher_loop() {
+        use hyperbridge_core::{GuestThreadId, HostCallRequest, JitInstanceId, SyscallRequest};
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_dispatcher::{DispatchOutcome, ExitServices, SyscallDisposition};
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_scheduler::ThreadState;
+
+        // write(64) simulado -> Complete(len); exit(93) -> Exit(code)
+        struct SimServices;
+        impl ExitServices for SimServices {
+            fn syscall(
+                &mut self,
+                _id: GuestThreadId,
+                request: SyscallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<SyscallDisposition, HostError> {
+                match request.number {
+                    64 => Ok(SyscallDisposition::Complete {
+                        return_value: request.args[2],
+                    }),
+                    93 => Ok(SyscallDisposition::Exit {
+                        code: request.args[0] as i32,
+                    }),
+                    other => Err(HostError::new(
+                        "test",
+                        "unsupported",
+                        format!("syscall {other}"),
+                    )),
+                }
+            }
+
+            fn host_call(
+                &mut self,
+                _id: GuestThreadId,
+                _request: HostCallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
+                Err(HostError::new("test", "unsupported", "host call"))
+            }
+        }
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x1000, 4096, PageProtection::ALL)
+            .unwrap();
+        // movz x8,#64 ; movz x0,#1 ; movz x1,#0x2000 ; movz x2,#5 ; svc #0
+        // movz x8,#93 ; movz x0,#7 ; svc #0
+        for (i, word) in [
+            0xD280_0808u32,
+            0xD280_0020,
+            0xD280_4001,
+            0xD280_00A2,
+            0xD400_0001,
+            0xD280_0BA8,
+            0xD280_00E0,
+            0xD400_0001,
+        ]
+        .iter()
+        .enumerate()
+        {
+            runtime
+                .memory
+                .write_u32(0x1000 + 4 * i as u64, *word)
+                .unwrap();
+        }
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(0x1000));
+        let mut executor = MiniStepExecutor;
+        let mut services = SimServices;
+        let instance = JitInstanceId::from_raw(1);
+
+        let first = runtime
+            .run_one_slice(&mut executor, instance, 64, &mut services)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, DispatchOutcome::Ready { thread_id: tid });
+        assert_eq!(runtime.scheduler.context(tid).unwrap().x0(), 5);
+        assert_eq!(runtime.scheduler.context(tid).unwrap().pc, 0x1014);
+
+        let second = runtime
+            .run_one_slice(&mut executor, instance, 64, &mut services)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second,
+            DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 7
+            }
+        );
+        assert_eq!(runtime.scheduler.state(tid).unwrap(), ThreadState::Exited);
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 7);
+        assert_eq!(
+            runtime
+                .run_one_slice(&mut executor, instance, 64, &mut services)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn static_elf_loads_and_runs_to_exit_and_burst_respects_budget() {
+        use hyperbridge_core::{GuestThreadId, HostCallRequest, JitInstanceId, SyscallRequest};
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_dispatcher::{DispatchOutcome, ExitServices, SyscallDisposition};
+        use hyperbridge_scheduler::ThreadState;
+
+        struct ExitServices93;
+        impl ExitServices for ExitServices93 {
+            fn syscall(
+                &mut self,
+                _id: GuestThreadId,
+                request: SyscallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<SyscallDisposition, HostError> {
+                match request.number {
+                    93 => Ok(SyscallDisposition::Exit {
+                        code: request.args[0] as i32,
+                    }),
+                    other => Err(HostError::new(
+                        "test",
+                        "unsupported",
+                        format!("syscall {other}"),
+                    )),
+                }
+            }
+
+            fn host_call(
+                &mut self,
+                _id: GuestThreadId,
+                _request: HostCallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
+                Err(HostError::new("test", "unsupported", "host call"))
+            }
+        }
+
+        fn elf_with_code(words: &[u32]) -> Vec<u8> {
+            let mut buf = vec![0u8; 0x2000];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2;
+            buf[5] = 1;
+            buf[6] = 1;
+            let p16 =
+                |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            let p32 =
+                |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let p64 =
+                |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            p16(&mut buf, 16, 2);
+            p16(&mut buf, 18, 183);
+            p64(&mut buf, 24, 0x400000);
+            p64(&mut buf, 32, 64);
+            p16(&mut buf, 52, 64);
+            p16(&mut buf, 54, 56);
+            p16(&mut buf, 56, 1);
+            // único PT_LOAD RX: vaddr 0x400000, arquivo em 0x1000
+            p32(&mut buf, 64, 1);
+            p32(&mut buf, 68, 5);
+            p64(&mut buf, 72, 0x1000);
+            p64(&mut buf, 80, 0x400000);
+            p64(&mut buf, 88, 0x400000);
+            p64(&mut buf, 96, (words.len() * 4) as u64);
+            p64(&mut buf, 104, (words.len() * 4) as u64);
+            p64(&mut buf, 112, 0x1000);
+            for (i, w) in words.iter().enumerate() {
+                p32(&mut buf, 0x1000 + i * 4, *w);
+            }
+            buf
+        }
+
+        let mut runtime = Runtime::new().unwrap();
+        let mut executor = MiniStepExecutor;
+        let mut services = ExitServices93;
+        let instance = JitInstanceId::from_raw(1);
+
+        // movz x8,#93 ; movz x0,#7 ; svc #0
+        let elf = elf_with_code(&[0xD280_0BA8, 0xD280_00E0, 0xD400_0001]);
+        let entry = runtime.load_static_elf(&elf).unwrap();
+        assert_eq!(entry, 0x400000);
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(entry));
+        let burst = runtime
+            .run_burst(&mut executor, instance, 64, 16, &mut services)
+            .unwrap();
+        assert_eq!(burst.slices, 1);
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 7
+            })
+        );
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 7);
+
+        // Laço infinito (b .) estoura o orçamento em vez de travar.
+        let mut runtime2 = Runtime::new().unwrap();
+        let elf2 = elf_with_code(&[0x1400_0000]);
+        let entry2 = runtime2.load_static_elf(&elf2).unwrap();
+        let tid2 = runtime2.spawn_thread(GuestCpuContext::with_pc(entry2));
+        let err = runtime2
+            .run_burst(&mut executor, instance, 2, 3, &mut services)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::SliceBudgetExceeded { max_slices: 3 }
+        ));
+        assert_eq!(runtime2.scheduler.state(tid2).unwrap(), ThreadState::Ready);
     }
 }

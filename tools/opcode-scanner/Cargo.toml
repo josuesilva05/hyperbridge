@@ -1,0 +1,10 @@
+[package]
+name = "opcode-scanner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inventário G0 de opcodes AArch64/features (LSE, RCpc, dotprod, FP16) em ELFs guest"
+
+[dependencies]
+hyperbridge-elf = { workspace = true }

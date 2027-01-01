@@ -16,9 +16,12 @@ Implementado o esqueleto do workspace e o primeiro núcleo executável/testável
 - `hyperbridge-scheduler`: máquina de estados de threads guest (`READY/RUNNING/BLOCKED/WAITING/STOPPED/EXITED`), filas, wakeups e lease de instância JIT.
 - `hyperbridge-dispatcher`: interpretação de `ExitReason` com syscalls simuladas, sem bloquear o dispatcher.
 - `hyperbridge-diagnostics`: ring buffer de eventos e crash dump básico.
-- `hyperbridge-host-win`: fronteira Windows (constantes/alinhamento; VEH/DXGI entram no G1).
-- `hyperbridge-runtime`: composition root mínimo.
-- Demais crates (`syscall`, `vfs`, `elf`, `linker`, `bionic`, `jni`, `java`, `android`, `graphics`, `audio`, `input`, `network`, `workload-ff`): stubs reservados para os gates seguintes.
+- `hyperbridge-host-win`: fronteira Windows; módulo `fastmem` com região VA reservada + VEH que commita páginas sob demanda (fundação fastmem G1; DXGI entra depois).
+- `hyperbridge-cpu` (spike): `MiniStepExecutor` — executor de fatias Rust puro (subset `MOVZ/MOVN/MOVK`, `ADD/SUB` imm, `B/BL/RET`, `svc #0/#1`) que prova o laço scheduler→CPU→dispatcher antes do Dynarmic.
+- `hyperbridge-runtime`: composition root mínimo; `run_one_slice`/`run_burst` executam fatias e despacham `ExitReason`s, `load_static_elf` carrega ELF estático.
+- `hyperbridge-elf`: parser ELF64 (cabeçalho, segmentos, seções, `DT_NEEDED`) + loader estático (`PT_LOAD` → `GuestMemory`, BSS zerada, proteções por segmento).
+- `tools/elf-inspector` e `tools/opcode-scanner`: relatório de ELF e inventário G0 de features AArch64 (LSE/RCpc/dotprod/FP16/CRC32/JSCVT/PAC/SVE) por máscaras de encoding, com `HWCAP_*` implicados.
+- Demais crates (`syscall`, `vfs`, `linker`, `bionic`, `jni`, `java`, `android`, `graphics`, `audio`, `input`, `network`, `workload-ff`): stubs reservados para os gates seguintes.
 
 Ainda não implementado: backend Dynarmic real (`native/dynarmic-bridge`), fastmem/VEH, syscalls reais, loader ELF/bionic, GPU/ANGLE.
 

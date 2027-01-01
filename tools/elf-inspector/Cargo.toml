@@ -1,0 +1,10 @@
+[package]
+name = "elf-inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inspeção G0 de ELF64 guest (segmentos, seções, DT_NEEDED)"
+
+[dependencies]
+hyperbridge-elf = { workspace = true }

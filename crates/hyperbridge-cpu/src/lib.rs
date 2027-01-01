@@ -5,6 +5,9 @@
 
 pub mod context;
 pub mod dynarmic;
+pub mod step;
+
+pub use step::MiniStepExecutor;
 
 use std::fmt;
 
