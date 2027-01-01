@@ -53,7 +53,6 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperbridge_memory::PageProtection;
 
     #[cfg(not(windows))]
     #[test]
@@ -64,6 +63,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn runtime_wires_memory_scheduler_and_diagnostics() {
+        use hyperbridge_memory::PageProtection;
+
         let mut runtime = Runtime::new().unwrap();
         assert!(!runtime.cpu_backend_ready());
         assert_eq!(runtime.host().page_size, 4096);
