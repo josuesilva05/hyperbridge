@@ -1,0 +1,49 @@
+name: Feature request
+description: Sugira uma melhoria alinhada aos gates do projeto
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Antes de abrir, verifique `docs/GATES.md` e `docs/PROPOSTA_NUCLEO.md`. O projeto prioriza o gate atual; pedidos que antecipem Java (G5), anti-cheat (G6) ou 120 fps (G7) podem ficar para depois.
+  - type: dropdown
+    id: gate
+    attributes:
+      label: Gate relacionado
+      options:
+        - G0 (preparação)
+        - G1 (Dynarmic/scheduler/dispatcher/memória)
+        - G2 (binários ARM64/syscalls/testes ABI)
+        - G3 (linker64/bionic)
+        - G4 (Unity real em cena controlada)
+        - G5 (Java/VM)
+        - G6 (anti-cheat/processos)
+        - G7 (120 fps/in-game)
+        - docs/tooling/CI
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema / motivação
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposta
+      description: Descreva a mudança, contratos afetados e testes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternativas consideradas
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Escopo
+      options:
+        - label: Estou ciente de que o projeto não apoia burlar/contornar anti-cheat, ban ou verificação de integridade.
+          required: true

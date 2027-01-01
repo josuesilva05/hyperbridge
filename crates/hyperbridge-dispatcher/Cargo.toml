@@ -1,0 +1,11 @@
+[package]
+name = "hyperbridge-dispatcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyperbridge-core = { workspace = true }
+hyperbridge-scheduler = { workspace = true }
+hyperbridge-diagnostics = { workspace = true }

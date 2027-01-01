@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hyperbridge-core",
+    "crates/hyperbridge-host-win",
+    "crates/hyperbridge-memory",
+    "crates/hyperbridge-cpu",
+    "crates/hyperbridge-scheduler",
+    "crates/hyperbridge-dispatcher",
+    "crates/hyperbridge-diagnostics",
+    "crates/hyperbridge-runtime",
+    "crates/hyperbridge-syscall",
+    "crates/hyperbridge-vfs",
+    "crates/hyperbridge-elf",
+    "crates/hyperbridge-linker",
+    "crates/hyperbridge-bionic",
+    "crates/hyperbridge-jni",
+    "crates/hyperbridge-java",
+    "crates/hyperbridge-android",
+    "crates/hyperbridge-graphics",
+    "crates/hyperbridge-audio",
+    "crates/hyperbridge-input",
+    "crates/hyperbridge-network",
+    "crates/hyperbridge-workload-ff",
+]
+
+# G0/G1: only the nucleus needed to prove Dynarmic + context + scheduling is
+# built by default. Later gates enable their crates explicitly.
+default-members = [
+    "crates/hyperbridge-core",
+    "crates/hyperbridge-host-win",
+    "crates/hyperbridge-memory",
+    "crates/hyperbridge-cpu",
+    "crates/hyperbridge-scheduler",
+    "crates/hyperbridge-dispatcher",
+    "crates/hyperbridge-diagnostics",
+    "crates/hyperbridge-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/josuesilva05/hyperbridge"
+
+[workspace.dependencies]
+hyperbridge-core = { path = "crates/hyperbridge-core" }
+hyperbridge-host-win = { path = "crates/hyperbridge-host-win" }
+hyperbridge-memory = { path = "crates/hyperbridge-memory" }
+hyperbridge-cpu = { path = "crates/hyperbridge-cpu" }
+hyperbridge-scheduler = { path = "crates/hyperbridge-scheduler" }
+hyperbridge-dispatcher = { path = "crates/hyperbridge-dispatcher" }
+hyperbridge-diagnostics = { path = "crates/hyperbridge-diagnostics" }

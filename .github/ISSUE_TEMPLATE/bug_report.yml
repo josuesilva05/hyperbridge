@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a bug in HyperBridge
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por reportar. Para vulnerabilidades de segurança, **não** abra issue pública: siga `SECURITY.md`.
+  - type: input
+    id: commit
+    attributes:
+      label: Commit / version
+      description: SHA do commit ou versão afetada.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Componente
+      options:
+        - hyperbridge-core
+        - hyperbridge-memory
+        - hyperbridge-cpu / Dynarmic
+        - hyperbridge-scheduler
+        - hyperbridge-dispatcher
+        - hyperbridge-diagnostics
+        - hyperbridge-runtime
+        - tools / CI / docs
+        - outro
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: O que aconteceu?
+      description: Inclua mensagem de erro, crash dump ou saída dos testes.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: O que era esperado?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Passos para reproduzir
+      description: Comandos exatos (ex.: `cargo test -p ...`).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Ambiente
+      description: Windows/Linux, versão do Rust, GPU (se relevante).
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: Não é uma tentativa de burlar/contornar anti-cheat, ban ou Play Integrity (isso está fora do escopo).
+          required: true
+        - label: Não incluí segredos, APK/XAPK ou libs proprietárias.
+          required: true

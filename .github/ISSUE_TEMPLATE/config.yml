@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/josuesilva05/hyperbridge/security/advisories/new
+    about: Reporte vulnerabilidades em particular; não abra issue pública.
+  - name: Proposta e gates
+    url: https://github.com/josuesilva05/hyperbridge/blob/main/docs/PROPOSTA_NUCLEO.md
+    about: Leia a arquitetura e o plano de gates antes de contribuir.

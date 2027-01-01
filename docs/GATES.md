@@ -1,0 +1,27 @@
+# Gates e estado da implementação
+
+Resumo operacional da Seção 4 de [`PROPOSTA_NUCLEO.md`](PROPOSTA_NUCLEO.md).
+Não se avança um gate sem o critério de saída do anterior; em especial, a
+camada Java só começa depois do G4 e 120 fps é meta pós-viabilidade (G7).
+
+| Gate | Objetivo | Critério de saída | Estado |
+|---|---|---|---|
+| **G0** | Congelar legado, baseline, escolher fork/commit Dynarmic, scanner de opcodes/HWCAP, esqueleto modular | branch congelado; relatório fork/opcodes; esqueleto compila | Em andamento: workspace e crates criados; fork/commit e scanner pendentes |
+| **G1** | Núcleo Dynarmic + saída-e-despacho + scheduler/dispatcher/workers + memória/fastmem inicial + `svc #0`/`#1` mínimo + diagnóstico básico | **Transferência de contexto cross-instance** preserva semântica; binário ELF estático ARM64 roda; scheduler/dispatcher passam estresse com syscalls simuladas; host→guest sem pilha de instâncias | Em andamento: contratos core, memória page-table, scheduler, dispatcher com syscalls simuladas e diagnóstico básico implementados/testados; backend Dynarmic, VEH/fastmem e spike de contexto pendentes |
+| **G2** | Binários ARM64 reais + testes de memória/ABI | binários compilados (TLS, malloc, threads, sinais) batem com `qemu-aarch64`; sem leaks/panics em estresse | Não iniciado |
+| **G3** | `linker64` + bionic reais + `hb-elf-test` | binário dinâmico NDK roda (`dlopen`, TLS, threads); `/proc/self/maps` coerente; `hb-elf-test` passa e bate com AOSP API 30 | Não iniciado |
+| **G4** | **Marco principal:** `libunity.so` + `libil2cpp.so` reais em cena controlada via ANGLE | engine inicializa e renderiza N frames; screenshot/contador; baseline p50/p99/p99.9; crash dump; inventário JNI/Java | Não iniciado |
+| **G5** | Camada Java/VM (J1) — só após G4 | `UnityPlayerActivity` + Java reais; Activity/looper/contexto; GC/safepoints | Não iniciado |
+| **G6** | Anti-cheat e processos (`fork`/`exec`/`wait`/`ptrace`) | libs executam sem lacunas de runtime; cenário fork+ptrace+waitpid; sem patch | Não iniciado |
+| **G7** | 120 fps e in-game (pós-viabilidade) | ≥120 fps, p99.9 ≤ 8,33 ms, zero dropped em 60 s, in-game | Não iniciado |
+
+## Prioridades imediatas (G0/G1)
+
+1. Fixar fork/commit do Dynarmic e montar `native/dynarmic-bridge`.
+2. Provar o **bloqueador de G1**: `SaveContext`/`LoadContext` entre instâncias,
+   monitores exclusivos, `HaltExecution`, `InvalidateCacheRange` (checklist em
+   `native/dynarmic-bridge/README.md`).
+3. Implementar fastmem/VEH sobre a API de `hyperbridge-memory` mantendo a page
+   table como fallback.
+4. Ligar `svc #0`/`#1` mínimos e o executor de fatias ao dispatcher.
+5. Implementar `tools/opcode-scanner` e `tools/elf-inspector`.

@@ -1,0 +1,44 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+*.ilk
+
+# Native builds
+/native/dynarmic-bridge/build
+/third_party/dynarmic
+CMakeCache.txt
+CMakeFiles/
+
+# Local runtime data / caches
+/.hyperbridge_cache
+/vfs_disk
+*.log
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+
+# Proprietary artifacts: never commit game/app binaries or account data
+*.xapk
+*.apk
+*.apks
+*.obb
+*.dex
+*.dat
+*.so
+*.dll
+*.exe
