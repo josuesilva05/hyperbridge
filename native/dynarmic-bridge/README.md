@@ -43,9 +43,12 @@ global via `UserConfig::global_monitor`.
 
 - [x] 1+2. Save em A / load em B preserva x/SP/PC/NZCV/v/TPIDR e continua
       somando igual à execução contínua. PC pós-`svc` = instrução seguinte.
-- [x] 3 (config). Ambas as instâncias com o mesmo `ExclusiveMonitor`
-      global (`hb_jit_monitor_ptr` confere). Teste executável com
-      `ldxr/stxr` migrando ainda pendente.
+- [x] 3. Ambas as instâncias com o mesmo `ExclusiveMonitor` global.
+      Teste executável: `ldxr` em A → migra p/ B → 1º `stxr` falha
+      (reserva pertencia ao PE de A; `svc` no meio também zera a reserva,
+      por desenho) → laço refaz `ldxr` no B → sucesso, memória
+      incrementa exatamente 1×. `MemoryWriteExclusive*` implementado na
+      bridge (default do Dynarmic retorna sempre false).
 - [x] 4 (API). `hb_jit_invalidate_range` expõe `InvalidateCacheRange`;
       aplicação ao pool inteiro entra com o pool de instâncias em Rust.
 - [x] 5 (parcial). `CallSVC` registra e chama `HaltExecution(UserDefined1)`;

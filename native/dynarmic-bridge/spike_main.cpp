@@ -110,6 +110,81 @@ int main() {
     hb_jit_save_context(a, &spin_after);
     CHECK(spin_after.pc == 0x1014, "ticks: PC continua no laço após orçamento");
 
+    // --- Par ldxr/stxr atravessando a migração A -> B ---
+    // 0x1100: ldxr x1,[x2] ; 0x1104: brk #0 (migra aqui; svc zeraria a
+    // reserva a cada volta do laço, por desenho) ; 0x1108: add x1,x1,#1
+    // 0x110C: stxr w3,x1,[x2] ; 0x1110: cbnz w3,0x1100 ; 0x1114: svc #0
+    // Esperado: 1º stxr no B falha (reserva era do PE de A), o laço
+    // refaz ldxr no B e incrementa exatamente uma vez.
+    put32(mem.data(), 0x1100, 0xC85F7C41);
+    put32(mem.data(), 0x1104, 0xD4200000);
+    put32(mem.data(), 0x1108, 0x91000421);
+    put32(mem.data(), 0x110C, 0xC8037C41);
+    put32(mem.data(), 0x1110, 0x35FFFF83);
+    put32(mem.data(), 0x1114, 0xD4000001);
+    const uint64_t cell0 = 41;
+    std::memcpy(mem.data() + 0x2000, &cell0, 8);
+
+    HbGuestContext excl{};
+    excl.x[2] = 0x2000;
+    excl.pc = 0x1100;
+    excl.sp = 0x8000;
+    hb_jit_load_context(a, &excl);
+    (void)hb_jit_run(a, 100000); // para no svc logo após o ldxr
+    HbGuestContext excl_saved{};
+    hb_jit_save_context(a, &excl_saved);
+    CHECK(excl_saved.x[1] == 41, "exclusivo: A fez ldxr (x1=41) antes de migrar");
+
+    hb_jit_load_context(b, &excl_saved);
+    HbGuestContext excl_after{};
+    bool finished = false;
+    for (int attempt = 0; attempt < 8 && !finished; ++attempt) {
+        (void)hb_jit_run(b, 100000);
+        hb_jit_save_context(b, &excl_after);
+        uint64_t cell = 0;
+        std::memcpy(&cell, mem.data() + 0x2000, 8);
+        std::printf("B tentativa %d: pc=%#llx x1=%llu w3=%llu mem=%llu\n", attempt,
+                    static_cast<unsigned long long>(excl_after.pc),
+                    static_cast<unsigned long long>(excl_after.x[1]),
+                    static_cast<unsigned long long>(excl_after.x[3] & 0xFFFFFFFFULL),
+                    static_cast<unsigned long long>(cell));
+        finished = excl_after.pc == 0x1118;
+        if (!finished) hb_jit_load_context(b, &excl_after);
+    }
+    uint64_t cell_final = 0;
+    std::memcpy(&cell_final, mem.data() + 0x2000, 8);
+    CHECK(finished, "exclusivo: laço ldxr/stxr do B eventualmente concluiu");
+    CHECK(cell_final == 42, "exclusivo: memória incrementou exatamente uma vez (41->42)");
+    CHECK((excl_after.x[3] & 0xFFFFFFFFULL) == 0, "exclusivo: stxr final com status w3=0");
+
+    // Diagnóstico: mesmo laço sem svc entre ldxr e stxr, só no B.
+    // 0x1200: ldxr x1,[x2] ; 0x1204: add x1,x1,#1 ; 0x1208: stxr w3,x1,[x2]
+    // 0x120C: cbnz w3,0x1200 (imm=-3) ; 0x1210: svc #0
+    put32(mem.data(), 0x1200, 0xC85F7C41);
+    put32(mem.data(), 0x1204, 0x91000421);
+    put32(mem.data(), 0x1208, 0xC8037C41);
+    put32(mem.data(), 0x120C, 0x35FFFFA3); // cbnz w3, 0x1200
+    put32(mem.data(), 0x1210, 0xD4000001);
+    {
+        uint64_t cell = 100;
+        std::memcpy(mem.data() + 0x2000, &cell, 8);
+    }
+    HbGuestContext excl2{};
+    excl2.x[2] = 0x2000;
+    excl2.pc = 0x1200;
+    excl2.sp = 0x8000;
+    hb_jit_load_context(b, &excl2);
+    (void)hb_jit_run(b, 100000);
+    HbGuestContext excl2_after{};
+    hb_jit_save_context(b, &excl2_after);
+    uint64_t cell2 = 0;
+    std::memcpy(&cell2, mem.data() + 0x2000, 8);
+    std::printf("B sem-svc: pc=%#llx w3=%llu mem=%llu\n",
+                static_cast<unsigned long long>(excl2_after.pc),
+                static_cast<unsigned long long>(excl2_after.x[3] & 0xFFFFFFFFULL),
+                static_cast<unsigned long long>(cell2));
+    CHECK(cell2 == 101, "exclusivo intra-Run (sem svc no meio) incrementa");
+
     hb_jit_destroy(b);
     hb_jit_destroy(a);
     hb_exclusive_monitor_destroy(monitor);

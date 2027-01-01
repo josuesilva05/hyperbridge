@@ -66,6 +66,34 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
         if (in_range(vaddr, 16)) std::memcpy(mem + vaddr, value.data(), 16);
     }
+    // STXR/LDXR via callbacks: o default do Dynarmic retorna sempre
+    // false; aqui gravamos somente se o valor atual == esperado
+    // (reservação do monitor já validou granule/processador).
+    bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, std::uint8_t value, std::uint8_t expected) override {
+        if (!in_range(vaddr, 1) || mem[vaddr] != expected) return false;
+        mem[vaddr] = value;
+        return true;
+    }
+    bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, std::uint16_t value, std::uint16_t expected) override {
+        if (MemoryRead16(vaddr) != expected) return false;
+        MemoryWrite16(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive32(Dynarmic::A64::VAddr vaddr, std::uint32_t value, std::uint32_t expected) override {
+        if (MemoryRead32(vaddr) != expected) return false;
+        MemoryWrite32(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::uint64_t expected) override {
+        if (MemoryRead64(vaddr) != expected) return false;
+        MemoryWrite64(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override {
+        if (MemoryRead128(vaddr) != expected) return false;
+        MemoryWrite128(vaddr, value);
+        return true;
+    }
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override {
         (void)pc;
         (void)num_instructions;
