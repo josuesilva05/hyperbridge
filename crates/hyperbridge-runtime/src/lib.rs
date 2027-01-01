@@ -55,6 +55,13 @@ mod tests {
     use super::*;
     use hyperbridge_memory::PageProtection;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn runtime_new_rejects_non_windows() {
+        assert!(Runtime::new().is_err());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn runtime_wires_memory_scheduler_and_diagnostics() {
         let mut runtime = Runtime::new().unwrap();
