@@ -119,6 +119,23 @@ impl HostProtection {
 }
 
 #[cfg(windows)]
+fn page_chunk(addr: u64, remaining: usize) -> usize {
+    let page_end = (addr | !(HOST_PAGE_SIZE as u64 - 1)).saturating_add(1);
+    ((page_end - addr) as usize).min(remaining)
+}
+
+#[cfg(windows)]
+fn host_protection_of(prot: hyperbridge_memory::PageProtection) -> HostProtection {
+    match (prot.read, prot.write, prot.exec) {
+        (true, true, true) => HostProtection::ExecuteReadWrite,
+        (true, false, true) => HostProtection::ExecuteRead,
+        (true, true, false) => HostProtection::ReadWrite,
+        (true, false, false) => HostProtection::ReadOnly,
+        _ => HostProtection::NoAccess,
+    }
+}
+
+#[cfg(windows)]
 struct RegionEntry {
     base: usize,
     len: usize,
@@ -410,6 +427,137 @@ impl FastMemRegion {
         }
     }
 
+    /// Espelha `[guest_addr, guest_addr+len)` da page table para a região
+    /// fastmem no mesmo **offset** (`host_base + guest_vaddr`, o modelo da
+    /// proposta §3.1), commitando as páginas por VEH e reaplicando a
+    /// proteção guest de cada página ao final. A page table continua
+    /// fonte da verdade; endereço não mapeado na page table é erro,
+    /// nunca commit cego.
+    pub fn sync_in(
+        &self,
+        memory: &hyperbridge_memory::GuestMemory,
+        guest_addr: u64,
+        len: usize,
+    ) -> Result<(), HostError> {
+        #[cfg(not(windows))]
+        {
+            let _ = (memory, guest_addr, len);
+            Err(host_err(
+                "unsupported_os",
+                "fastmem requires Windows".to_string(),
+            ))
+        }
+        #[cfg(windows)]
+        {
+            self.sync_in_inner(memory, guest_addr, len)
+        }
+    }
+
+    /// Espelha de volta ao `GuestMemory` (caminho inverso do `sync_in`):
+    /// drena o que um JIT escreveu na região durante uma fatia.
+    pub fn sync_out(
+        &self,
+        memory: &mut hyperbridge_memory::GuestMemory,
+        guest_addr: u64,
+        len: usize,
+    ) -> Result<(), HostError> {
+        #[cfg(not(windows))]
+        {
+            let _ = (memory, guest_addr, len);
+            Err(host_err(
+                "unsupported_os",
+                "fastmem requires Windows".to_string(),
+            ))
+        }
+        #[cfg(windows)]
+        {
+            self.sync_out_inner(memory, guest_addr, len)
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_offset(&self, guest_addr: u64, len: usize) -> Result<usize, HostError> {
+        let offset = guest_addr as usize;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| host_err("invalid_range", "fastmem sync range overflows".to_string()))?;
+        if end > self.len {
+            return Err(host_err(
+                "invalid_range",
+                format!(
+                    "fastmem sync [{offset}, {end}) exceeds region {} bytes",
+                    self.len
+                ),
+            ));
+        }
+        Ok(offset)
+    }
+
+    #[cfg(windows)]
+    fn sync_in_inner(
+        &self,
+        memory: &hyperbridge_memory::GuestMemory,
+        guest_addr: u64,
+        len: usize,
+    ) -> Result<(), HostError> {
+        let offset = self.sync_offset(guest_addr, len)?;
+        let mut done = 0usize;
+        while done < len {
+            let cur_addr = guest_addr + done as u64;
+            let chunk = page_chunk(cur_addr, len - done);
+            let chunk_offset = offset + done;
+            let prot = memory.protection(cur_addr).ok_or_else(|| {
+                host_err(
+                    "guest_unmapped",
+                    format!("guest address {cur_addr:#x} is not mapped in page table"),
+                )
+            })?;
+            let mut buf = vec![0u8; chunk];
+            memory.read_bytes(cur_addr, &mut buf).map_err(|e| {
+                host_err("guest_unmapped", format!("sync_in at {cur_addr:#x}: {e}"))
+            })?;
+            // RW temporário p/ escrever mesmo se a página já estiver com
+            // a proteção guest aplicada (ex.: RX de um sync anterior).
+            let page_start = chunk_offset & !(HOST_PAGE_SIZE - 1);
+            let _ = self.protect_range(page_start, HOST_PAGE_SIZE, HostProtection::ReadWrite);
+            self.write_bytes(chunk_offset, &buf)?;
+            self.protect_range(page_start, HOST_PAGE_SIZE, host_protection_of(prot))?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn sync_out_inner(
+        &self,
+        memory: &mut hyperbridge_memory::GuestMemory,
+        guest_addr: u64,
+        len: usize,
+    ) -> Result<(), HostError> {
+        let offset = self.sync_offset(guest_addr, len)?;
+        let mut done = 0usize;
+        while done < len {
+            let cur_addr = guest_addr + done as u64;
+            let chunk = page_chunk(cur_addr, len - done);
+            if memory.protection(cur_addr).is_none() {
+                return Err(host_err(
+                    "guest_unmapped",
+                    format!("guest address {cur_addr:#x} is not mapped in page table"),
+                ));
+            }
+            let mut buf = vec![0u8; chunk];
+            self.read_bytes(offset + done, &mut buf)?;
+            memory.write_bytes(cur_addr, &buf).map_err(|e| {
+                host_err(
+                    "guest_write_denied",
+                    format!("sync_out at {cur_addr:#x}: {e}"),
+                )
+            })?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
     /// Bytes atualmente commitados (diagnóstico/teste).
     pub fn committed_bytes(&self) -> usize {
         #[cfg(not(windows))]
@@ -509,6 +657,41 @@ mod tests {
         assert!(region.write_bytes(region.len() - 2, b"toolong").is_err());
         assert!(region.read_bytes(region.len() - 2, &mut [0u8; 8]).is_err());
         assert!(FastMemRegion::reserve(0).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_mirrors_page_table_in_and_out() {
+        use hyperbridge_memory::{GuestMemory, PageProtection};
+
+        let region = FastMemRegion::reserve(8 << 20).unwrap();
+        let mut mem = GuestMemory::new();
+        mem.map_zeroed(0x400000, 4096, PageProtection::ALL).unwrap();
+        mem.write_bytes(0x400000, &[1, 2, 3, 4]).unwrap();
+        mem.protect(0x400000, 4096, PageProtection::READ_EXEC)
+            .unwrap();
+        mem.map_zeroed(0x401000, 4096, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.write_bytes(0x401000, b"data").unwrap();
+
+        assert_eq!(region.committed_bytes(), 0);
+        region.sync_in(&mem, 0x400000, 0x2000).unwrap();
+        let mut code = [0u8; 4];
+        region.read_bytes(0x400000, &mut code).unwrap();
+        assert_eq!(code, [1, 2, 3, 4]);
+        let mut data = [0u8; 4];
+        region.read_bytes(0x401000, &mut data).unwrap();
+        assert_eq!(&data, b"data");
+
+        // JIT escreve na região (página RW); sync_out drena p/ page table.
+        region.write_bytes(0x401000, b"JIT!").unwrap();
+        region.sync_out(&mut mem, 0x401000, 4).unwrap();
+        let mut back = [0u8; 4];
+        mem.read_bytes(0x401000, &mut back).unwrap();
+        assert_eq!(&back, b"JIT!");
+
+        // Endereço fora da page table: erro, nunca commit cego.
+        assert!(region.sync_in(&mem, 0x500000, 16).is_err());
     }
 
     #[cfg(not(windows))]

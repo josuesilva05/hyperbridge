@@ -7,3 +7,4 @@ repository.workspace = true
 
 [dependencies]
 hyperbridge-core = { workspace = true }
+hyperbridge-memory = { workspace = true }

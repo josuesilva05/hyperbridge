@@ -66,6 +66,7 @@ name = "hyperbridge-host-win"
 version = "0.1.0"
 dependencies = [
  "hyperbridge-core",
+ "hyperbridge-memory",
 ]
 
 [[package]]
