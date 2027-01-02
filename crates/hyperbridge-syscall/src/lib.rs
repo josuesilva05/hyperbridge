@@ -74,6 +74,13 @@ pub const NR_RECVFROM: u64 = 207;
 pub const NR_SETSOCKOPT: u64 = 208;
 pub const NR_GETSOCKOPT: u64 = 209;
 pub const NR_SHUTDOWN: u64 = 210;
+pub const NR_BIND: u64 = 200;
+pub const NR_LISTEN: u64 = 201;
+pub const NR_ACCEPT: u64 = 202;
+pub const NR_CONNECT: u64 = 203;
+pub const NR_GETSOCKNAME: u64 = 204;
+pub const NR_GETPEERNAME: u64 = 205;
+pub const NR_ACCEPT4: u64 = 242;
 pub const NR_UNAME: u64 = 160;
 pub const NR_PRCTL: u64 = 167;
 pub const NR_GETTIMEOFDAY: u64 = 169;
@@ -109,6 +116,12 @@ pub const ENOSYS: u64 = 38;
 pub const ENOTSOCK: u64 = 88;
 pub const EMSGSIZE: u64 = 90;
 pub const EAFNOSUPPORT: u64 = 97;
+pub const EPROTONOSUPPORT: u64 = 93;
+pub const EADDRINUSE: u64 = 98;
+pub const ENOTCONN: u64 = 107;
+pub const ECONNREFUSED: u64 = 111;
+pub const EDESTADDRREQ: u64 = 89;
+pub const EISCONN: u64 = 106;
 pub const EPIPE: u64 = 32;
 pub const ETIMEDOUT: u64 = 110;
 
@@ -126,6 +139,12 @@ const MMAP_LIMIT: u64 = 0x4000_0000;
 /// 8,25 GiB). Coberta pela page table de 16 GiB (bits=34) do executor.
 const RESERVE_START: u64 = 0x1_0000_0000;
 const RESERVE_LIMIT: u64 = 0x4_0000_0000;
+/// Reservas PROT_NONE gigantes (ex.: CFI shadow do linker, 128 GiB): só o
+/// prefixo ativo precisa caber na janela de 16 GiB da page table (páginas
+/// são materializadas sob demanda). Cada reserva gigante ganha uma janela
+/// própria de 64 MiB a partir de 2 GiB.
+const HUGE_START: u64 = 0x8000_0000;
+const HUGE_STRIDE: u64 = 0x0400_0000;
 const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 /// Capacidade do buffer de um pipe (estilo Linux: 64 KiB).
@@ -238,10 +257,31 @@ struct EpollWaiter {
 struct SocketState {
     rx_pipe: u64,
     tx_pipe: u64,
+    /// `rx_pipe`/`tx_pipe` são canais cuja ponta (leitor/escritor) é deste
+    /// socket (ao fechar o último ref, decrementa a ponta). Para dgram
+    /// vinculado, `tx_pipe` aponta para o rx do peer (não é dono).
+    rx_owned: bool,
+    tx_owned: bool,
     datagram: bool,
     refs: usize,
     read_closed: bool,
     write_closed: bool,
+    /// Caminho AF_UNIX vinculado (pathname ou "\0" + abstrato).
+    bound_path: Option<String>,
+    listening: bool,
+    backlog: usize,
+    /// Endpoints de conexões aceitas aguardando `accept`.
+    pending: VecDeque<u64>,
+    /// Tids lógicos bloqueados em `accept`.
+    accept_waiters: Vec<u64>,
+}
+
+/// `accept` bloqueado: o que fazer quando uma conexão chega.
+#[derive(Debug)]
+struct PendingAccept {
+    addr_ptr: u64,
+    addrlen_ptr: u64,
+    flags: u64,
 }
 
 /// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
@@ -564,6 +604,8 @@ pub struct MinimalKernel {
     /// Reservas `PROT_NONE` ainda sem páginas materiais: `(início, tamanho)`.
     reservations: Vec<(u64, u64)>,
     reserve_next: u64,
+    /// Próxima janela de reserva gigante (região 2 GiB..4 GiB).
+    huge_next: u64,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
     next_tid: u64,
     pending_clones: Vec<CloneRequest>,
@@ -599,6 +641,10 @@ pub struct MinimalKernel {
     /// Endpoints de socket AF_UNIX: id -> estado.
     sockets: BTreeMap<u64, SocketState>,
     next_socket_id: u64,
+    /// Bindings AF_UNIX: caminho (pathname ou "\0"+abstrato) -> id do socket.
+    unix_bindings: BTreeMap<String, u64>,
+    /// `accept` bloqueados, por tid lógico.
+    pending_accept_ops: BTreeMap<u64, PendingAccept>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -737,6 +783,7 @@ impl MinimalKernel {
             mmap_next: MMAP_START,
             reservations: Vec::new(),
             reserve_next: RESERVE_START,
+            huge_next: HUGE_START,
             next_tid: 1001,
             pending_clones: Vec::new(),
             logical_to_real: BTreeMap::new(),
@@ -757,6 +804,8 @@ impl MinimalKernel {
             next_epoll_id: 1,
             sockets: BTreeMap::new(),
             next_socket_id: 1,
+            unix_bindings: BTreeMap::new(),
+            pending_accept_ops: BTreeMap::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -1581,6 +1630,56 @@ impl MinimalKernel {
     /// SOCK_DGRAM(2), com SOCK_NONBLOCK/SOCK_CLOEXEC. Cada endpoint usa dois
     /// canais internos (rx/tx) — o mesmo modelo de bloqueio e readiness dos
     /// pipes (poll/epoll enxergam o socket).
+    fn blank_socket(&mut self, datagram: bool, nonblock: bool) -> (u64, u64) {
+        let id = self.next_socket_id;
+        self.next_socket_id += 1;
+        self.sockets.insert(
+            id,
+            SocketState {
+                rx_pipe: 0,
+                tx_pipe: 0,
+                rx_owned: false,
+                tx_owned: false,
+                datagram,
+                refs: 1,
+                read_closed: false,
+                write_closed: false,
+                bound_path: None,
+                listening: false,
+                backlog: 0,
+                pending: VecDeque::new(),
+                accept_waiters: Vec::new(),
+            },
+        );
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        let status = 2 | if nonblock { O_NONBLOCK } else { 0 };
+        self.files.insert(fd, OpenFile::socket(id, status));
+        (id, fd)
+    }
+
+    /// `socket(domain, type, protocol)`: AF_UNIX, SOCK_STREAM/SOCK_DGRAM,
+    /// com SOCK_NONBLOCK/SOCK_CLOEXEC. Socket inicialmente não conectado.
+    fn socket_syscall(&mut self, a: [u64; 6]) -> SyscallDisposition {
+        let (domain, ty, proto) = (a[0], a[1], a[2]);
+        if domain != 1 {
+            return err(EAFNOSUPPORT);
+        }
+        let base = ty & 0xFF;
+        if base != 1 && base != 2 {
+            return err(EINVAL);
+        }
+        if proto != 0 {
+            return err(EPROTONOSUPPORT);
+        }
+        let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0);
+        ok(fd)
+    }
+
+    /// `socketpair(domain, type, protocol, sv)`: AF_UNIX, SOCK_STREAM(1) ou
+    /// SOCK_DGRAM(2), com SOCK_NONBLOCK/SOCK_CLOEXEC. Cada endpoint usa dois
+    /// canais internos (rx/tx) — o mesmo modelo de bloqueio e readiness dos
+    /// pipes (poll/epoll enxergam o socket).
     fn socketpair(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (domain, ty, _proto, sv_ptr) = (a[0], a[1], a[2], a[3]);
         if domain != 1 {
@@ -1601,28 +1700,23 @@ impl MinimalKernel {
         self.next_socket_id += 1;
         let sb = self.next_socket_id;
         self.next_socket_id += 1;
-        self.sockets.insert(
-            sa,
-            SocketState {
-                rx_pipe: p_ba,
-                tx_pipe: p_ab,
-                datagram,
-                refs: 1,
-                read_closed: false,
-                write_closed: false,
-            },
-        );
-        self.sockets.insert(
-            sb,
-            SocketState {
-                rx_pipe: p_ab,
-                tx_pipe: p_ba,
-                datagram,
-                refs: 1,
-                read_closed: false,
-                write_closed: false,
-            },
-        );
+        let mk = |rx_pipe: u64, tx_pipe: u64| SocketState {
+            rx_pipe,
+            tx_pipe,
+            rx_owned: true,
+            tx_owned: true,
+            datagram,
+            refs: 1,
+            read_closed: false,
+            write_closed: false,
+            bound_path: None,
+            listening: false,
+            backlog: 0,
+            pending: VecDeque::new(),
+            accept_waiters: Vec::new(),
+        };
+        self.sockets.insert(sa, mk(p_ba, p_ab));
+        self.sockets.insert(sb, mk(p_ab, p_ba));
         let f0 = self.next_fd;
         let f1 = f0 + 1;
         self.next_fd += 2;
@@ -1642,6 +1736,397 @@ impl MinimalKernel {
             return err(EFAULT);
         }
         ok(0)
+    }
+
+    /// Lê um `sockaddr_un`: `Ok(None)` = endereço sem nome, `Some("\\0...")`
+    /// abstrato, `Some("/caminho")` pathname.
+    fn read_sockaddr_key(
+        memory: &GuestMemory,
+        addr: u64,
+        addrlen: u64,
+    ) -> Result<Option<String>, u64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let len = (addrlen as usize).min(110);
+        if len < 2 {
+            return Ok(None);
+        }
+        let mut b = vec![0u8; len];
+        if read_guest(memory, untag(addr), &mut b).is_err() {
+            return Err(EFAULT);
+        }
+        let fam = u16::from_le_bytes([b[0], b[1]]);
+        if fam != 1 {
+            return Err(EAFNOSUPPORT);
+        }
+        if len == 2 {
+            return Ok(None);
+        }
+        let path = &b[2..];
+        if path[0] == 0 {
+            let mut end = path.len();
+            while end > 0 && path[end - 1] == 0 {
+                end -= 1;
+            }
+            if end == 0 {
+                return Ok(None);
+            }
+            let mut s = String::from("\0");
+            s.push_str(&String::from_utf8_lossy(&path[..end]));
+            Ok(Some(s))
+        } else {
+            let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            Ok(Some(String::from_utf8_lossy(&path[..end]).to_string()))
+        }
+    }
+
+    /// Escreve um `sockaddr_un` no guest (respeitando `*addrlen` de entrada;
+    /// atualiza `*addrlen` com o tamanho real).
+    fn write_sockaddr_un(
+        memory: &mut GuestMemory,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        key: &str,
+    ) -> Result<(), u64> {
+        let mut lb = [0u8; 4];
+        if read_guest(memory, untag(addrlen_ptr), &mut lb).is_err() {
+            return Err(EFAULT);
+        }
+        let cap = u32::from_le_bytes(lb) as usize;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        if let Some(rest) = key.strip_prefix('\0') {
+            buf.extend_from_slice(rest.as_bytes());
+        } else if !key.is_empty() {
+            buf.extend_from_slice(key.as_bytes());
+            buf.push(0);
+        }
+        let n = cap.min(buf.len());
+        if n > 0 && write_guest(memory, untag(addr_ptr), &buf[..n]).is_err() {
+            return Err(EFAULT);
+        }
+        if write_guest(
+            memory,
+            untag(addrlen_ptr),
+            &(buf.len() as u32).to_le_bytes(),
+        )
+        .is_err()
+        {
+            return Err(EFAULT);
+        }
+        Ok(())
+    }
+
+    /// `bind(fd, addr, addrlen)`: vincula um socket AF_UNIX a um caminho
+    /// (pathname ou abstrato) no namespace virtual do kernel.
+    fn bind(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, addr, addrlen) = (a[0], a[1], a[2]);
+        let (id, datagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let key = match Self::read_sockaddr_key(memory, addr, addrlen) {
+            Ok(Some(k)) => k,
+            Ok(None) => format!("\0auto-{id}"),
+            Err(e) => return err(e),
+        };
+        if self.unix_bindings.contains_key(&key) {
+            return err(EADDRINUSE);
+        }
+        let need_rx = {
+            let Some(st) = self.sockets.get(&id) else {
+                return err(EBADF);
+            };
+            if st.bound_path.is_some() {
+                return err(EINVAL);
+            }
+            datagram && st.rx_pipe == 0
+        };
+        let rx = if need_rx { self.new_channel() } else { 0 };
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.bound_path = Some(key.clone());
+            if need_rx {
+                st.rx_pipe = rx;
+                st.rx_owned = true;
+            }
+        }
+        self.unix_bindings.insert(key, id);
+        ok(0)
+    }
+
+    /// `listen(fd, backlog)`: socket stream vinculado passa a aceitar conexões.
+    fn listen(&mut self, a: [u64; 6]) -> SyscallDisposition {
+        let (fd, backlog) = (a[0], a[1]);
+        let (id, datagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        if datagram {
+            return err(EINVAL);
+        }
+        let Some(st) = self.sockets.get_mut(&id) else {
+            return err(EBADF);
+        };
+        if st.bound_path.is_none() {
+            return err(EINVAL);
+        }
+        st.listening = true;
+        st.backlog = (backlog as usize).clamp(1, 128);
+        ok(0)
+    }
+
+    /// Entrega conexões pendentes a `accept` bloqueados (FIFO).
+    fn serve_accept(&mut self, listener: u64, memory: &mut GuestMemory) {
+        loop {
+            let (logical, op) = {
+                let Some(st) = self.sockets.get(&listener) else {
+                    return;
+                };
+                let Some(&logical) = st.accept_waiters.first() else {
+                    return;
+                };
+                if st.pending.is_empty() {
+                    return;
+                }
+                let Some(op) = self.pending_accept_ops.remove(&logical) else {
+                    if let Some(st) = self.sockets.get_mut(&listener) {
+                        st.accept_waiters.remove(0);
+                    }
+                    continue;
+                };
+                (logical, op)
+            };
+            let sid = match self.sockets.get_mut(&listener).and_then(|st| {
+                st.accept_waiters.remove(0);
+                st.pending.pop_front()
+            }) {
+                Some(sid) => sid,
+                None => return,
+            };
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            let status = 2 | if op.flags & O_NONBLOCK != 0 {
+                O_NONBLOCK
+            } else {
+                0
+            };
+            self.files.insert(fd, OpenFile::socket(sid, status));
+            if op.addr_ptr != 0 && op.addrlen_ptr != 0 {
+                let _ = Self::write_sockaddr_un(memory, op.addr_ptr, op.addrlen_ptr, "");
+            }
+            self.wake_with_x0(logical, fd as i64);
+        }
+    }
+
+    /// `accept`/`accept4(fd, addr, addrlen, flags)`.
+    fn accept_impl(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        flags: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (id, datagram, nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let (listening, pending) = match self.sockets.get_mut(&id) {
+            Some(st) if st.listening && !datagram => (true, st.pending.pop_front()),
+            Some(_) => (false, None),
+            None => return err(EBADF),
+        };
+        if !listening {
+            return err(EINVAL);
+        }
+        if let Some(sid) = pending {
+            let new_fd = self.next_fd;
+            self.next_fd += 1;
+            let status = 2 | if flags & O_NONBLOCK != 0 {
+                O_NONBLOCK
+            } else {
+                0
+            };
+            self.files.insert(new_fd, OpenFile::socket(sid, status));
+            if addr_ptr != 0 && addrlen_ptr != 0 {
+                let _ = Self::write_sockaddr_un(memory, addr_ptr, addrlen_ptr, "");
+            }
+            self.notify_pollers(memory);
+            return ok(new_fd);
+        }
+        if nonblock || flags & O_NONBLOCK != 0 {
+            return err(EAGAIN);
+        }
+        let logical = self.logical_tid(thread_id);
+        self.pending_accept_ops.insert(
+            logical,
+            PendingAccept {
+                addr_ptr,
+                addrlen_ptr,
+                flags,
+            },
+        );
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.accept_waiters.push(logical);
+        }
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `connect(fd, addr, addrlen)`: stream → enfileira endpoint no listener
+    /// (acordando `accept`); dgram → define o peer (tx aponta p/ o rx do alvo).
+    fn connect(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, addr, addrlen) = (a[0], a[1], a[2]);
+        let (id, datagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let key = match Self::read_sockaddr_key(memory, addr, addrlen) {
+            Ok(Some(k)) => k,
+            Ok(None) => return err(EINVAL),
+            Err(e) => return err(e),
+        };
+        let Some(&target_id) = self.unix_bindings.get(&key) else {
+            return err(ENOENT);
+        };
+        let Some(tst) = self.sockets.get(&target_id) else {
+            return err(ECONNREFUSED);
+        };
+        let (t_dgram, t_rx, t_listening, t_pending, t_backlog) = (
+            tst.datagram,
+            tst.rx_pipe,
+            tst.listening,
+            tst.pending.len(),
+            tst.backlog,
+        );
+        if datagram {
+            if !t_dgram || t_rx == 0 {
+                return err(ECONNREFUSED);
+            }
+            // Cria um rx próprio se o cliente ainda não tem (p/ respostas).
+            let need_rx = self
+                .sockets
+                .get(&id)
+                .map(|s| s.rx_pipe == 0)
+                .unwrap_or(false);
+            let rx = if need_rx { self.new_channel() } else { 0 };
+            let Some(st) = self.sockets.get_mut(&id) else {
+                return err(EBADF);
+            };
+            if need_rx {
+                st.rx_pipe = rx;
+                st.rx_owned = true;
+            }
+            st.tx_pipe = t_rx;
+            st.tx_owned = false;
+            st.write_closed = false;
+            return ok(0);
+        }
+        if t_dgram || !t_listening {
+            return err(ECONNREFUSED);
+        }
+        if t_pending >= t_backlog {
+            return err(ECONNREFUSED);
+        }
+        if self
+            .sockets
+            .get(&id)
+            .map(|s| s.rx_pipe != 0)
+            .unwrap_or(false)
+        {
+            return err(EISCONN);
+        }
+        let p_cs = self.new_channel();
+        let p_sc = self.new_channel();
+        let sid = self.next_socket_id;
+        self.next_socket_id += 1;
+        self.sockets.insert(
+            sid,
+            SocketState {
+                rx_pipe: p_cs,
+                tx_pipe: p_sc,
+                rx_owned: true,
+                tx_owned: true,
+                datagram: false,
+                refs: 1,
+                read_closed: false,
+                write_closed: false,
+                bound_path: None,
+                listening: false,
+                backlog: 0,
+                pending: VecDeque::new(),
+                accept_waiters: Vec::new(),
+            },
+        );
+        {
+            let Some(st) = self.sockets.get_mut(&id) else {
+                return err(EBADF);
+            };
+            st.rx_pipe = p_sc;
+            st.tx_pipe = p_cs;
+            st.rx_owned = true;
+            st.tx_owned = true;
+            st.read_closed = false;
+            st.write_closed = false;
+        }
+        if let Some(lst) = self.sockets.get_mut(&target_id) {
+            lst.pending.push_back(sid);
+        }
+        self.serve_accept(target_id, memory);
+        self.notify_pollers(memory);
+        ok(0)
+    }
+
+    fn getsockname(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, addr_ptr, addrlen_ptr) = (a[0], a[1], a[2]);
+        let (id, _, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let key = self
+            .sockets
+            .get(&id)
+            .and_then(|st| st.bound_path.clone())
+            .unwrap_or_default();
+        if addr_ptr == 0 || addrlen_ptr == 0 {
+            return err(EFAULT);
+        }
+        match Self::write_sockaddr_un(memory, addr_ptr, addrlen_ptr, &key) {
+            Ok(()) => ok(0),
+            Err(e) => err(e),
+        }
+    }
+
+    fn getpeername(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, addr_ptr, addrlen_ptr) = (a[0], a[1], a[2]);
+        let (id, datagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let connected = self
+            .sockets
+            .get(&id)
+            .map(|st| {
+                if datagram {
+                    st.tx_pipe != 0
+                } else {
+                    st.rx_pipe != 0 && st.tx_owned
+                }
+            })
+            .unwrap_or(false);
+        if !connected {
+            return err(ENOTCONN);
+        }
+        if addr_ptr == 0 || addrlen_ptr == 0 {
+            return err(EFAULT);
+        }
+        match Self::write_sockaddr_un(memory, addr_ptr, addrlen_ptr, "") {
+            Ok(()) => ok(0),
+            Err(e) => err(e),
+        }
     }
 
     /// Valida que `fd` é um socket aberto: `(id, datagram, nonblock)`.
@@ -1667,8 +2152,35 @@ impl MinimalKernel {
             return;
         }
         let st = self.sockets.remove(&id).unwrap();
-        self.pipe_close_end(st.tx_pipe, true);
-        self.pipe_close_end(st.rx_pipe, false);
+        self.unix_bindings.retain(|_, v| *v != id);
+        // Acorda accepts bloqueados deste listener com EBADF.
+        if st.listening {
+            for logical in &st.accept_waiters {
+                self.pending_accept_ops.remove(logical);
+                self.wake_with_x0(*logical, -(EBADF as i64));
+            }
+        }
+        // Descarta conexões pendentes ainda não aceitas.
+        for sid in st.pending {
+            if let Some(est) = self.sockets.remove(&sid) {
+                if est.tx_owned && est.tx_pipe != 0 {
+                    self.pipe_close_end(est.tx_pipe, true);
+                }
+                if est.rx_owned && est.rx_pipe != 0 {
+                    self.pipe_close_end(est.rx_pipe, false);
+                }
+            }
+        }
+        if st.tx_owned && st.tx_pipe != 0 {
+            self.pipe_close_end(st.tx_pipe, true);
+        }
+        if st.rx_owned && st.rx_pipe != 0 {
+            self.pipe_close_end(st.rx_pipe, false);
+            if st.datagram && !st.tx_owned {
+                // Canal rx próprio de dgram vinculado: some junto com o socket.
+                self.pipes.remove(&st.rx_pipe);
+            }
+        }
     }
 
     fn socket_read(
@@ -1689,6 +2201,9 @@ impl MinimalKernel {
         let (rx, read_closed) = (st.rx_pipe, st.read_closed);
         if read_closed {
             return ok(0);
+        }
+        if rx == 0 {
+            return err(ENOTCONN);
         }
         let d = self.pipe_read_pipe(thread_id, rx, nonblock, datagram, buf, count, memory);
         self.notify_pollers(memory);
@@ -1725,6 +2240,9 @@ impl MinimalKernel {
         if write_closed {
             return err(EPIPE);
         }
+        if tx == 0 {
+            return err(if datagram { EDESTADDRREQ } else { ENOTCONN });
+        }
         if datagram {
             // Datagrama: frame atômico [len u32][payload] no canal tx.
             if data.len() + 4 > PIPE_CAP {
@@ -1753,6 +2271,51 @@ impl MinimalKernel {
         self.pipe_write_pipe(thread_id, tx, nonblock, data, memory)
     }
 
+    /// Entrega um datagrama ao socket dgram vinculado a `key`.
+    fn dgram_send_key(
+        &mut self,
+        fd: u64,
+        key: &str,
+        data: &[u8],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if let Err(e) = self.socket_check(fd) {
+            return err(e);
+        }
+        if data.len() + 4 > PIPE_CAP {
+            return err(EMSGSIZE);
+        }
+        let Some(&tid) = self.unix_bindings.get(key) else {
+            return err(ENOENT);
+        };
+        let Some(tst) = self.sockets.get(&tid) else {
+            return err(ENOENT);
+        };
+        if !tst.datagram || tst.rx_pipe == 0 {
+            return err(ECONNREFUSED);
+        }
+        let rx = tst.rx_pipe;
+        let Some(p) = self.pipes.get_mut(&rx) else {
+            return err(ECONNREFUSED);
+        };
+        if p.readers == 0 {
+            return err(ECONNREFUSED);
+        }
+        let need = data.len() + 4;
+        if need > PIPE_CAP.saturating_sub(p.buf.len()) {
+            return err(EAGAIN);
+        }
+        for b in (data.len() as u32).to_le_bytes() {
+            p.buf.push_back(b);
+        }
+        for &b in data {
+            p.buf.push_back(b);
+        }
+        self.pipe_serve_readers(rx, memory);
+        self.notify_pollers(memory);
+        ok(data.len() as u64)
+    }
+
     fn sendto(
         &mut self,
         thread_id: GuestThreadId,
@@ -1760,13 +2323,21 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (fd, buf, len) = (a[0], a[1], a[2]);
-        if let Err(e) = self.socket_check(fd) {
-            return err(e);
-        }
+        let (_, datagram, _nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
         let len = len.min(MAX_IO_BYTES as u64) as usize;
         let mut data = vec![0u8; len];
         if len > 0 && read_guest(memory, buf, &mut data).is_err() {
             return err(EFAULT);
+        }
+        if datagram && a[4] != 0 {
+            match Self::read_sockaddr_key(memory, a[4], a[5]) {
+                Ok(Some(key)) => return self.dgram_send_key(fd, &key, &data, memory),
+                Ok(None) => {}
+                Err(e) => return err(e),
+            }
         }
         self.socket_write(thread_id, fd, data, memory)
     }
@@ -1795,6 +2366,12 @@ impl MinimalKernel {
         let Some(st) = self.sockets.get_mut(&id) else {
             return err(EBADF);
         };
+        if st.datagram {
+            return ok(0);
+        }
+        if st.rx_pipe == 0 {
+            return err(ENOTCONN);
+        }
         let rd = how == 0 || how == 2;
         let wr = how == 1 || how == 2;
         let (rx, tx) = (st.rx_pipe, st.tx_pipe);
@@ -2081,27 +2658,45 @@ impl MinimalKernel {
                         return POLLNVAL;
                     };
                     let mut r = 0u16;
-                    if let Some(rx) = self.pipes.get(&st.rx_pipe) {
-                        if st.read_closed {
-                            r |= POLLHUP;
-                        } else {
-                            let avail = if st.datagram {
-                                rx.buf.len() >= 4
-                            } else {
-                                !rx.buf.is_empty()
-                            };
-                            if avail {
-                                r |= POLLIN;
-                            }
-                            if rx.writers == 0 {
-                                r |= POLLHUP;
+                    if st.listening {
+                        if !st.pending.is_empty() {
+                            r |= POLLIN;
+                        }
+                    } else if st.rx_pipe == 0 && st.tx_pipe == 0 {
+                        // Não conectado: dgram pode enviar com endereço.
+                        if st.datagram {
+                            r |= POLLOUT;
+                        }
+                    } else {
+                        if st.rx_pipe != 0 {
+                            if let Some(rx) = self.pipes.get(&st.rx_pipe) {
+                                if st.read_closed {
+                                    r |= POLLHUP;
+                                } else {
+                                    let avail = if st.datagram {
+                                        rx.buf.len() >= 4
+                                    } else {
+                                        !rx.buf.is_empty()
+                                    };
+                                    if avail {
+                                        r |= POLLIN;
+                                    }
+                                    if rx.writers == 0 {
+                                        r |= POLLHUP;
+                                    }
+                                }
                             }
                         }
-                    }
-                    if let Some(tx) = self.pipes.get(&st.tx_pipe) {
-                        if st.write_closed || tx.readers == 0 {
-                            r |= POLLERR;
-                        } else {
+                        if st.tx_pipe != 0 {
+                            if let Some(tx) = self.pipes.get(&st.tx_pipe) {
+                                if st.write_closed || tx.readers == 0 {
+                                    r |= POLLERR;
+                                } else {
+                                    r |= POLLOUT;
+                                }
+                            }
+                        } else if st.datagram && !st.write_closed {
+                            // dgram vinculado sem connect: ainda pode enviar.
                             r |= POLLOUT;
                         }
                     }
@@ -2649,6 +3244,11 @@ impl MinimalKernel {
             .unwrap_or_else(|| thread_id.raw())
     }
 
+    /// Reservas `PROT_NONE` anotadas (diagnóstico de layout de VA).
+    pub fn reservations_snapshot(&self) -> Vec<(u64, u64)> {
+        self.reservations.clone()
+    }
+
     /// Retira os pedidos de `clone` pendentes (o driver deve criar as threads).
     pub fn take_pending_clones(&mut self) -> Vec<CloneRequest> {
         std::mem::take(&mut self.pending_clones)
@@ -3151,7 +3751,7 @@ impl MinimalKernel {
 
     fn mmap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
-        if len == 0 || len > (1 << 34) {
+        if len == 0 {
             return err(EINVAL);
         }
         let len = (len + PAGE_MASK) & !PAGE_MASK;
@@ -3161,16 +3761,36 @@ impl MinimalKernel {
         // Reserva grande PROT_NONE (ex.: arena primária do scudo): só anota,
         // sem materializar páginas; `mprotect` materializa sob demanda.
         if !map_fixed && protection == PageProtection::NONE {
-            let base = self.reserve_next;
-            let Some(next) = base.checked_add(len) else {
+            let fits_arena = len <= (1 << 34)
+                && self
+                    .reserve_next
+                    .checked_add(len)
+                    .is_some_and(|next| next <= RESERVE_LIMIT);
+            if fits_arena {
+                let base = self.reserve_next;
+                self.reserve_next = base + len;
+                self.reservations.push((base, len));
+                return ok(base);
+            }
+            // Gigante (ex.: CFI shadow do linker, 128 GiB): anota a reserva
+            // inteira mas dá a ela uma janela ativa de HUGE_STRIDE dentro dos
+            // 16 GiB cobertos pela page table do JIT.
+            if len > (1 << 46) {
+                return err(ENOMEM);
+            }
+            let base = self.huge_next;
+            let Some(next) = base.checked_add(HUGE_STRIDE) else {
                 return err(ENOMEM);
             };
             if next > RESERVE_LIMIT {
                 return err(ENOMEM);
             }
-            self.reserve_next = next;
+            self.huge_next = next;
             self.reservations.push((base, len));
             return ok(base);
+        }
+        if len > (1 << 34) {
+            return err(EINVAL);
         }
         let target = if map_fixed {
             let base = addr & !PAGE_MASK;
@@ -3391,10 +4011,16 @@ impl MinimalKernel {
                 continue;
             }
             let target = dest + off;
-            if memory.map_zeroed(target, PAGE_SIZE, *prot).is_err() {
+            // Mapeia com ALL para copiar o conteúdo (o write_guest exige
+            // WRITE) e só então aplica a proteção original da página.
+            if memory
+                .map_zeroed(target, PAGE_SIZE, PageProtection::ALL)
+                .is_err()
+            {
                 return err(ENOMEM);
             }
             let _ = write_guest(memory, target, buf);
+            let _ = memory.protect(target, PAGE_SIZE, *prot);
         }
         // Extensão além do tamanho antigo: páginas zeradas com a última proteção.
         let mut ext = old_len.min(new_len);
@@ -3520,7 +4146,14 @@ impl MinimalKernel {
                 }
                 ok(0)
             }
-            NR_SOCKET => err(EACCES), // sem netd/logd no G3 inicial
+            NR_SOCKET => self.socket_syscall(a),
+            NR_BIND => self.bind(a, memory),
+            NR_LISTEN => self.listen(a),
+            NR_CONNECT => self.connect(a, memory),
+            NR_ACCEPT => self.accept_impl(thread_id, a[0], a[1], a[2], 0, memory),
+            NR_ACCEPT4 => self.accept_impl(thread_id, a[0], a[1], a[2], a[3], memory),
+            NR_GETSOCKNAME => self.getsockname(a, memory),
+            NR_GETPEERNAME => self.getpeername(a, memory),
             NR_SOCKETPAIR => self.socketpair(a, memory),
             NR_SENDTO => self.sendto(thread_id, a, memory),
             NR_RECVFROM => self.recvfrom(thread_id, a, memory),
@@ -4625,5 +5258,122 @@ mod tests {
         let mut dg3 = [0u8; 2];
         mem.read_bytes(0x1140, &mut dg3).unwrap();
         assert_eq!(&dg3, b"xy");
+    }
+
+    fn put_sun(mem: &mut GuestMemory, at: u64, path: &str) -> u64 {
+        let mut b = vec![0u8; 2 + path.len() + 1];
+        b[0] = 1; // AF_UNIX
+        b[2..2 + path.len()].copy_from_slice(path.as_bytes());
+        mem.write_bytes(at, &b).unwrap();
+        b.len() as u64
+    }
+
+    #[test]
+    fn unix_socket_path_stream_dgram_and_accept_wakeup() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // socket(AF_UNIX, SOCK_STREAM, 0) -> fd 3; bind "/tmp/s"; listen.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 1, 0, 0, 0, 0]);
+        let srv = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let slen = put_sun(&mut mem, 0x1020, "/tmp/s");
+        let req = SyscallRequest::new(NR_BIND, [srv, 0x1020, slen, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // bind duplicado -> -EADDRINUSE.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 1, 0, 0, 0, 0]);
+        let srv2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_BIND, [srv2, 0x1020, slen, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EADDRINUSE as i64)
+        );
+        let req = SyscallRequest::new(NR_LISTEN, [srv, 4, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // accept4 nao-bloqueante sem conexoes -> -EAGAIN.
+        let req = SyscallRequest::new(NR_ACCEPT4, [srv, 0, 0, O_NONBLOCK, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // accept bloqueante da tid 1 -> Block token 1.
+        let req = SyscallRequest::new(NR_ACCEPT, [srv, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // connect da tid 2 (fd 5): entrega fd novo (6) a tid 1.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 1, 0, 0, 0, 0]);
+        let cli = ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_CONNECT, [cli, 0x1020, slen, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        let cfd = k.take_pending_x0(tid(1)).unwrap() as u64;
+        assert!(cfd >= 6);
+        // Dados fluem pelo par conectado.
+        mem.write_bytes(0x1200, b"hi").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [cli, 0x1200, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_READ, [cfd, 0x1210, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut got = [0u8; 2];
+        mem.read_bytes(0x1210, &mut got).unwrap();
+        assert_eq!(&got, b"hi");
+        // getsockname no listener devolve o caminho vinculado.
+        mem.write_bytes(0x1300, &[0u8; 110]).unwrap();
+        mem.write_bytes(0x1040, &110u32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_GETSOCKNAME, [srv, 0x1300, 0x1040, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut nm = [0u8; 8];
+        mem.read_bytes(0x1302, &mut nm).unwrap();
+        assert_eq!(&nm[..6], b"/tmp/s");
+        // DGRAM por caminho: bind no fd 7, sendto do fd 10 para "/tmp/d".
+        let req = SyscallRequest::new(NR_SOCKET, [1, 2, 0, 0, 0, 0]);
+        let d1 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_SOCKET, [1, 2, 0, 0, 0, 0]);
+        let d2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let dlen = put_sun(&mut mem, 0x1020, "/tmp/d");
+        let req = SyscallRequest::new(NR_BIND, [d1, 0x1020, dlen, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1220, b"xy").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [d2, 0x1220, 2, 0, 0x1020, dlen]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_RECVFROM, [d1, 0x1230, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut dg = [0u8; 2];
+        mem.read_bytes(0x1230, &mut dg).unwrap();
+        assert_eq!(&dg, b"xy");
+    }
+
+    #[test]
+    fn huge_prot_none_reservation_and_mremap_fixed_copy() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // Reserva PROT_NONE de 128 GiB (CFI shadow): base na janela de 16 GiB.
+        let req = SyscallRequest::new(NR_MMAP, [0, 1u64 << 37, 0, 0x22, u64::MAX, 0]);
+        let base = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!((HUGE_START..RESERVE_LIMIT).contains(&base));
+        // mprotect materializa uma página dentro da reserva gigante.
+        let req = SyscallRequest::new(NR_MPROTECT, [base + 0x4000, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.protection(base + 0x4000), Some(PageProtection::READ));
+        // Origem RW com conteúdo, mprotect READ, mremap(MAYMOVE|FIXED) sobre a
+        // página da reserva: conteúdo e proteção READ preservados (o copy do
+        // mremap não pode falhar por write_guest em página só-leitura).
+        mem.map_zeroed(0x2000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.write_bytes(0x2010, b"SHADOW").unwrap();
+        let req = SyscallRequest::new(NR_MPROTECT, [0x2000, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MREMAP, [0x2000, 0x1000, 0x1000, 3, base + 0x4000, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            (base + 0x4000) as i64
+        );
+        let mut b = [0u8; 6];
+        mem.read_bytes(base + 0x4010, &mut b).unwrap();
+        assert_eq!(&b, b"SHADOW");
+        assert_eq!(mem.protection(base + 0x4000), Some(PageProtection::READ));
+        assert!(mem.protection(0x2000).is_none());
     }
 }

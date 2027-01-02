@@ -179,6 +179,9 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
 
     let monitor = DynarmicMonitor::new(2).unwrap();
     let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
+    if std::env::var_os("HB_PROBE_TRACE").is_some() {
+        executor.set_trace(true);
+    }
     let mut kernel = MinimalKernel::new().with_sysroot(root);
     kernel.trace_calls = true;
 
@@ -278,7 +281,45 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
             eprintln!("insn dump @ {start:#x}: {w:08x?} (pc={pc:#x})");
         }
     }
-    let tail = kernel.call_log.len().saturating_sub(14);
+    if std::env::var_os("HB_PROBE_MAPS").is_some() {
+        let mut run: Option<(u64, u64, PageProtection)> = None;
+        for (addr, _ptr, prot) in runtime.memory.iter_pages() {
+            match run {
+                Some((start, end, p)) if end == addr && p == prot => {
+                    run = Some((start, addr + 0x1000, p))
+                }
+                Some((start, end, p)) => {
+                    eprintln!(
+                        "map {start:#x}-{end:#x} {}{}{}",
+                        if p.read { "r" } else { "-" },
+                        if p.write { "w" } else { "-" },
+                        if p.exec { "x" } else { "-" }
+                    );
+                    run = Some((addr, addr + 0x1000, prot));
+                }
+                None => run = Some((addr, addr + 0x1000, prot)),
+            }
+        }
+        if let Some((start, end, p)) = run {
+            eprintln!(
+                "map {start:#x}-{end:#x} {}{}{}",
+                if p.read { "r" } else { "-" },
+                if p.write { "w" } else { "-" },
+                if p.exec { "x" } else { "-" }
+            );
+        }
+        for (start, len) in kernel.reservations_snapshot() {
+            eprintln!("reserve {start:#x}+{len:#x}");
+        }
+        let pcs = executor.last_trace_pcs(40);
+        let s: Vec<String> = pcs.iter().map(|p| format!("{p:#x}")).collect();
+        eprintln!("trace tail: {}", s.join(" "));
+    }
+    let n_tail = std::env::var("HB_PROBE_TAIL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(14usize);
+    let tail = kernel.call_log.len().saturating_sub(n_tail);
     for (nr, args) in &kernel.call_log[tail..] {
         eprintln!(
             "  syscall {nr} ({:#x}, {:#x}, {:#x}, {:#x})",
@@ -954,6 +995,40 @@ fn socket_probe_exercises_unix_socketpair_stream_and_dgram() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"sock ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn unix_probe_binds_listens_accepts_and_connects_by_path_and_abstract() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // AF_UNIX por caminho: stream (bind/listen/accept bloqueante + backlog +
+    // poll), datagram (sendto por caminho + connect), namespace abstrato.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/unix_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 30
+        }),
+        "unix probe deveria sair com 30 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"unix ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

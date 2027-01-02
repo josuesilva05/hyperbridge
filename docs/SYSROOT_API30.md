@@ -305,6 +305,44 @@ socket, datagramas (3/6 bytes, truncamento), `SO_TYPE` e `SOCK_NONBLOCK`/
 `EAGAIN` → `"sock ok\n"`, exit 29 (~441 fatias, `unsupported: []`). +1 teste
 unitário no kernel.
 
+Vigésimo primeiro teste (`unix_probe_aarch64.elf`): **AF_UNIX por caminho e
+abstrato** — `socket()`/`bind`/`listen`/`connect`/`accept`/`accept4`/
+`getsockname`/`getpeername` + `sendto` com endereço para dgram vinculado.
+Modelo: `SocketState` agora tem `rx_owned`/`tx_owned` (dono das pontas dos
+canais), `bound_path`, `listening`, `backlog`, `pending` (endpoints de
+conexões prontas) e `accept_waiters`; `unix_bindings` mapeia caminho →
+socket (pathname ou `"\0"`+abstrato; `bind` duplicado → `EADDRINUSE`);
+`connect` stream cria dois canais (`p_cs`/`p_sc`) e enfileira o endpoint no
+listener (acordando `accept` bloqueado via `pending_accept_ops`; backlog cheio
+→ `ECONNREFUSED`); `connect` dgram aponta `tx_pipe` para o rx do peer
+(`tx_owned=false`); `sendto` dgram resolve o caminho destino e deposita o
+frame direto no rx do alvo; `listen` em dgram → `EINVAL`; listener aparece
+como `POLLIN` no `poll`/`epoll` quando há conexão pendente; fechar o socket
+remove o binding e descarta conexões não aceitas. O probe cobre stream com
+`accept` bloqueante + worker conectando, `accept4(O_NONBLOCK)` → `EAGAIN`,
+backlog + `poll(listener)`, dgram por caminho (`sendto` com endereço e
+`connect`+`sendto` sem endereço), `ENOENT`/`EINVAL`/`EADDRINUSE` e namespace
+abstrato → `"unix ok\n"`, exit 30 (~451 fatias, `unsupported: []`). +2 testes
+unitários no kernel (sockets por caminho; reserva gigante + `mremap`).
+
+**Lição (CFI do linker)**: o primeiro uso de `socket()`/`connect()`/`sendto()`
+via bionic passa pelo `netdClientInit` (`pthread_once` → `dlopen("libnetd_client.so")`)
+e o wrapper do netd faz uma chamada indireta validada por **CFI**
+(`__cfi_slowpath`). O linker inicializa o **CFI shadow** com
+`mmap(NULL, 2 GiB, PROT_NONE, MAP_PRIVATE|MAP_ANON|MAP_NORESERVE)` e escreve
+cada página via `mmap(RW)` + `mprotect(R)+memcpy+mremap(MAYMOVE|FIXED)`.
+Dois bugs do kernel apareceram: (1) o `mremap` mapeava o destino já com a
+proteção final (ex.: `PROT_READ`) e o `write_guest` do conteúdo falhava
+silenciosamente — as páginas do shadow ficavam zeradas (`kInvalidShadow`),
+o `__cfi_slowpath` caía em `__loader_cfi_fail` e o `__cfi_check` do
+libnetd_client abortava; agora o destino é mapeado `ALL`, copiado e depois
+re-protegido; (2) reservas `PROT_NONE` gigantes (> 12 GiB da arena) ganharam
+janela própria de 64 MiB em 2 GiB..4 GiB (`HUGE_START`/`HUGE_STRIDE`), de
+modo que o prefixo ativo do shadow (offset = `addr >> 17`, ~6,4 MiB para as
+libs em 12 GiB) cai dentro dos 16 GiB da page table do JIT. Com isso o CFI
+shadow é populado corretamente (`0x1` unchecked para libs sem `__cfi_check`,
+`0x1d` para libnetd_client) e `socket()`/`connect()` chegam ao kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
