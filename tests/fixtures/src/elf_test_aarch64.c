@@ -31,6 +31,13 @@ struct dl_phdr_info {
     void* dlpi_tls_data;
 };
 
+struct Dl_info {
+    const char* dli_fname;
+    void* dli_fbase;
+    const char* dli_sname;
+    void* dli_saddr;
+};
+
 extern long write(int fd, const void* buf, unsigned long count);
 extern long read(int fd, void* buf, unsigned long count);
 extern int open(const char* path, int flags, ...);
@@ -43,6 +50,7 @@ extern void* dlsym(void* handle, const char* symbol);
 extern char* dlerror(void);
 extern int dlclose(void* handle);
 extern int dl_iterate_phdr(int (*cb)(struct dl_phdr_info*, unsigned long, void*), void* data);
+extern int dladdr(const void* addr, struct Dl_info* info);
 
 static const char msg_ok[] = "elf-test ok\n";
 
@@ -58,6 +66,28 @@ static void out(const char* s) {
     unsigned long n = 0;
     while (s[n]) n++;
     write(1, s, n);
+}
+
+static int contains(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (; *hay; hay++) {
+        const char* h = hay;
+        const char* n = needle;
+        while (*h && *n && *h == *n) {
+            h++;
+            n++;
+        }
+        if (!*n) return 1;
+    }
+    return 0;
+}
+
+static int str_eq(const char* a, const char* b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
 }
 
 static int g_mods = 0;
@@ -133,6 +163,32 @@ void _start(void) {
     }
     if (!has_rx || !has_rw) exit(54);
     out("maps ok\n");
+
+    // 7) dlsym(RTLD_DEFAULT) + dladdr de símbolo da libc
+    void* pm = dlsym((void*)0, "malloc");
+    if (!pm) exit(55);
+    struct Dl_info di;
+    if (!dladdr((void*)&write, &di)) exit(56);
+    if (!contains(di.dli_fname, "libc.so")) exit(57);
+    if (!di.dli_sname || !str_eq(di.dli_sname, "write")) exit(58);
+    out("dladdr ok\n");
+
+    // 8) /proc/self/status e /proc/self/cmdline sintéticos
+    int sfd = open("/proc/self/status", 0);
+    if (sfd < 0) exit(59);
+    long sn = read(sfd, g_maps, sizeof(g_maps) - 1);
+    close(sfd);
+    if (sn <= 0) exit(60);
+    g_maps[sn] = 0;
+    if (!contains(g_maps, "Name:") || !contains(g_maps, "Threads:")) exit(61);
+    int cfd = open("/proc/self/cmdline", 0);
+    if (cfd < 0) exit(62);
+    long cn = read(cfd, g_maps, sizeof(g_maps) - 1);
+    close(cfd);
+    if (cn <= 0) exit(63);
+    g_maps[cn] = 0;
+    if (g_maps[0] != '/') exit(64);
+    out("proc ok\n");
 
     out(msg_ok);
     exit(0);

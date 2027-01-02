@@ -615,6 +615,27 @@ impl MinimalKernel {
                 .insert(fd, OpenFile::mem(data.into_bytes(), PathBuf::from(&path)));
             return ok(fd);
         }
+        // /proc/self/cmdline e /proc/self/status sintéticos (G3).
+        if path == "/proc/self/cmdline" {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(
+                fd,
+                OpenFile::mem(b"/system/bin/probe\0".to_vec(), PathBuf::from(&path)),
+            );
+            return ok(fd);
+        }
+        if path == "/proc/self/status" {
+            let threads = self.logical_to_real.len() + 1;
+            let data = format!(
+                "Name:\tprobe\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{threads}\n"
+            );
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files
+                .insert(fd, OpenFile::mem(data.into_bytes(), PathBuf::from(&path)));
+            return ok(fd);
+        }
         // Dispositivo nulo: o linker abre /dev/null (ou o alias selinux) O_RDWR.
         if path == "/dev/null" || path == "/sys/fs/selinux/null" {
             let dev = if cfg!(windows) { "NUL" } else { "/dev/null" };

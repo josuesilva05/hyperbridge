@@ -121,8 +121,11 @@ dinâmico (sem headers, declarações mínimas) que exercita **TLS initial-exec*
 (relocação de dados + PLT), `malloc`/`free`, `dlopen` de biblioteca inexistente
 → `dlerror()` não nulo, `dlopen("libz.so")` + `dlsym("zlibVersion")`,
 `dl_iterate_phdr` (conta módulos e acha `libc.so`), `/proc/self/maps` dinâmico
-(abre, lê e confere permissões `r-xp`/`rw-p`). Saída:
-`"OK\n1.2.11\nmaps ok\nelf-test ok\n"`, exit 0 (~416 fatias, `unsupported: []`).
+(abre, lê e confere permissões `r-xp`/`rw-p`), `dlsym(RTLD_DEFAULT, "malloc")`
++ `dladdr(&write)` (nome `write` e `libc.so`), `/proc/self/status` (`Name:`/
+`Threads:`) e `/proc/self/cmdline`. Saída:
+`"OK\n1.2.11\nmaps ok\ndladdr ok\nproc ok\nelf-test ok\n"`, exit 0 (~425
+fatias, `unsupported: []`).
 O `/proc/self/maps` é um arquivo sintético em memória gerado a partir das
 páginas do `GuestMemory` agrupadas por proteção (o kernel ganhou `FileData::
 Mem` além de `Host(File)`; `read`/`pread64`/`lseek`/`fstat`/dup funcionam nos

@@ -377,6 +377,14 @@ fn elf_test_fixture_exercises_tls_phdr_and_dlopen() {
         "faltou a linha 'maps ok' (/proc/self/maps dinâmico): {stdout:?}"
     );
     assert!(
+        stdout.contains("dladdr ok\n"),
+        "faltou a linha 'dladdr ok' (dladdr/dlsym RTLD_DEFAULT): {stdout:?}"
+    );
+    assert!(
+        stdout.contains("proc ok\n"),
+        "faltou a linha 'proc ok' (/proc/self/status e cmdline): {stdout:?}"
+    );
+    assert!(
         stdout.contains("elf-test ok\n"),
         "faltou a linha final 'elf-test ok': {stdout:?}"
     );
