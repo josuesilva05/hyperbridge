@@ -5259,11 +5259,11 @@ impl MinimalKernel {
             "/proc/self/maps" => Some(build_proc_maps(memory).into_bytes()),
             "/proc/self/cmdline" => Some(b"/system/bin/probe\0".to_vec()),
             "/proc/self/status" => Some(self.build_proc_status(memory).into_bytes()),
-            "/proc/self/stat" => Some(self.build_proc_stat(1, memory).into_bytes()),
+            "/proc/self/stat" => Some(self.build_proc_stat(self.pid as u64, memory).into_bytes()),
             "/proc/self/statm" => Some(self.build_proc_statm(memory).into_bytes()),
             "/proc/self/limits" => Some(PROC_LIMITS.as_bytes().to_vec()),
             "/proc/self/comm" | "/proc/thread-self/comm" => {
-                Some(format!("{}\n", self.thread_name(1)).into_bytes())
+                Some(format!("{}\n", self.thread_name(self.pid as u64)).into_bytes())
             }
             _ => {
                 let rest = path.strip_prefix("/proc/self/task/")?;
@@ -5287,7 +5287,7 @@ impl MinimalKernel {
         let data_kb = bytes / 2048;
         format!(
             "Name:\t{name}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t1\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \nVmSize:\t{vsize_kb} kB\nVmRSS:\t{rss_kb} kB\nVmData:\t{data_kb} kB\nVmStk:\t132 kB\nVmExe:\t{vsize_kb} kB\nVmLib:\t0 kB\nVmPTE:\t64 kB\nThreads:\t{threads}\nSigQ:\t0/15447\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t00000000000003ff\nCapEff:\t00000000000003ff\nCapBnd:\t00000000000003ff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n",
-            name = self.thread_name(1),
+            name = self.thread_name(self.pid as u64),
             pid = self.pid,
         )
     }
