@@ -229,6 +229,11 @@ def run_reference(sysroot, probe, kernel, qemu, timeout):
             except Exception:
                 pass
     text = out.decode("utf-8", "replace")
+    # O console serial pode intercalar linhas do printk do kernel no meio de um
+    # dump_file (ex.: aviso "used greatest stack depth" entre "HB_REF_OUT " e
+    # o hex), fazendo o regex casar vazio. Remove linhas com timestamp antes
+    # de extrair os marcadores.
+    text = re.sub(r"\[\s*\d+\.\d+\][^\n]*\n?", "", text)
     match_out = re.search(r"HB_REF_OUT ([0-9a-f]*)", text)
     match_err = re.search(r"HB_REF_ERR ([0-9a-f]*)", text)
     match_exit = re.search(r"HB_REF_EXIT (\d+)", text)

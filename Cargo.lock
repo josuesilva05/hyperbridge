@@ -82,6 +82,7 @@ dependencies = [
  "hyperbridge-core",
  "hyperbridge-diagnostics",
  "hyperbridge-host-win",
+ "hyperbridge-memory",
 ]
 
 [[package]]
@@ -128,6 +129,7 @@ dependencies = [
  "hyperbridge-diagnostics",
  "hyperbridge-dispatcher",
  "hyperbridge-elf",
+ "hyperbridge-graphics",
  "hyperbridge-host-win",
  "hyperbridge-memory",
  "hyperbridge-scheduler",

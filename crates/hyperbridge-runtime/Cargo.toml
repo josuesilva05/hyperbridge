@@ -22,4 +22,5 @@ hyperbridge-scheduler = { workspace = true }
 hyperbridge-dispatcher = { workspace = true }
 hyperbridge-diagnostics = { workspace = true }
 hyperbridge-elf = { workspace = true }
+hyperbridge-graphics = { workspace = true }
 hyperbridge-syscall = { workspace = true }

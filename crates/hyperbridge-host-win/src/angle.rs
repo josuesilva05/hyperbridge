@@ -1203,17 +1203,22 @@ impl AngleLib {
     }
 
     pub fn gl_gen_buffer(&self) -> u32 {
+        let mut id = [0u32; 1];
+        self.gl_gen_buffers(&mut id);
+        id[0]
+    }
+
+    pub fn gl_gen_buffers(&self, buffers: &mut [u32]) {
+        if buffers.is_empty() {
+            return;
+        }
         #[cfg(windows)]
-        {
-            let mut id = 0u32;
-            unsafe {
-                (self.gl_gen_buffers)(1, &mut id);
-            }
-            id
+        unsafe {
+            (self.gl_gen_buffers)(buffers.len() as i32, buffers.as_mut_ptr());
         }
         #[cfg(not(windows))]
         {
-            0
+            let _ = buffers;
         }
     }
 
@@ -1244,14 +1249,33 @@ impl AngleLib {
         }
     }
 
-    pub fn gl_delete_buffer(&self, buffer: u32) {
+    /// `glBufferData` com ponteiro nulo (aloca buffer sem dados iniciais).
+    pub fn gl_buffer_data_null(&self, target: u32, size: isize, usage: u32) {
         #[cfg(windows)]
         unsafe {
-            (self.gl_delete_buffers)(1, &buffer);
+            (self.gl_buffer_data)(target, size, std::ptr::null(), usage);
         }
         #[cfg(not(windows))]
         {
-            let _ = buffer;
+            let _ = (target, size, usage);
+        }
+    }
+
+    pub fn gl_delete_buffer(&self, buffer: u32) {
+        self.gl_delete_buffers(&[buffer]);
+    }
+
+    pub fn gl_delete_buffers(&self, buffers: &[u32]) {
+        if buffers.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_delete_buffers)(buffers.len() as i32, buffers.as_ptr());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = buffers;
         }
     }
 

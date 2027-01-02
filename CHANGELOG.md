@@ -25,11 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ANGLE loader (`libEGL.dll`/`libGLESv2.dll`).
 - `hyperbridge-graphics` (G4 foundation): EGL Pbuffer + GLES2 offscreen context
   via ANGLE, controlled scene (clear + shaders/VBO triangle), multi-frame
-  baseline and on-demand screenshot (RGBA8/PPM/hash).
+  baseline and on-demand screenshot (RGBA8/PPM/hash); `GfxHle` EGL/GLES2 HLE
+  for guest `svc #1` with opaque validated handles and guest memory access.
+- Guest EGL/GLES stubs (`libEGL_stub_aarch64.elf`/`libGLESv2_stub_aarch64.elf`,
+  SONAME `libEGL.so`/`libGLESv2.so`) and dynamic probe `gfx_probe_aarch64.elf`;
+  `g4_graphics_probe` runs it on real `linker64` + Dynarmic + ANGLE (`gfx ok`,
+  exit 77, 1 draw/readback) and `KernelGraphicsServices` composes graphics HLE
+  with `MinimalKernel`.
 - `hyperbridge-runtime`: minimal composition root.
 - Proposal documentation v3.4 (`docs/PROPOSTA_NUCLEO.md`), gate plan
   (`docs/GATES.md`), native Dynarmic bridge checklist, CI workflow, issue/PR
   templates, security and contribution policies.
+
+### Fixed
+
+- `tools/aosp-ref-runner`: remove kernel printk lines with timestamps before
+  parsing `HB_REF_*` markers, preventing interleaved serial console output from
+  truncating captured stdout/stderr to empty in the AOSP reference differential.
 
 ## [0.1.0] - 2027-01-01
 

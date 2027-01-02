@@ -16,6 +16,9 @@ use hyperbridge_core::HostError;
 use hyperbridge_diagnostics::{FrameProfiler, FrameStats};
 use hyperbridge_host_win::angle::AngleLib;
 
+pub mod hle;
+pub use hle::{GfxHle, GfxHleStats};
+
 // EGL 1.4/1.5 constants.
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;

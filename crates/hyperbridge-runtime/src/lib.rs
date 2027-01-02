@@ -5,13 +5,21 @@
 
 use std::fmt;
 
-use hyperbridge_core::{GuestCpuContext, GuestExecution, GuestThreadId, HostError, JitInstanceId};
+use hyperbridge_core::{
+    GuestCpuContext, GuestExecution, GuestThreadId, HostCallRequest, HostError, JitInstanceId,
+    SyscallRequest,
+};
 use hyperbridge_cpu::{CpuError, CpuExecutor, TimeSlice};
 use hyperbridge_diagnostics::Diagnostics;
-use hyperbridge_dispatcher::{DispatchError, DispatchOutcome, Dispatcher, ExitServices};
+use hyperbridge_dispatcher::{
+    DispatchError, DispatchOutcome, Dispatcher, ExitServices, HostCallDisposition,
+    MemoryFaultAction, SyscallDisposition,
+};
+use hyperbridge_graphics::GfxHle;
 use hyperbridge_host_win::HostCapabilities;
 use hyperbridge_memory::GuestMemory;
 use hyperbridge_scheduler::{Scheduler, SchedulerError, Transition};
+use hyperbridge_syscall::MinimalKernel;
 
 #[derive(Debug)]
 pub enum RuntimeError {
@@ -43,6 +51,71 @@ impl fmt::Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+/// Compõe o `MinimalKernel` real com o HLE gráfico (`svc #1` EGL/GLES).
+///
+/// Host calls de gráficos (`0x200..=0x261`) são atendidos pelo `GfxHle`; os
+/// demais ids (ex.: `HLE_HOST_LOG`) seguem para o kernel, preservando também
+/// fork/wait/sinais/falhas de memória.
+pub struct KernelGraphicsServices<'a> {
+    pub kernel: &'a mut MinimalKernel,
+    pub graphics: &'a mut GfxHle,
+}
+
+impl ExitServices for KernelGraphicsServices<'_> {
+    fn syscall(
+        &mut self,
+        thread_id: GuestThreadId,
+        request: SyscallRequest,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> Result<SyscallDisposition, HostError> {
+        ExitServices::syscall(self.kernel, thread_id, request, context, memory)
+    }
+
+    fn host_call(
+        &mut self,
+        thread_id: GuestThreadId,
+        request: HostCallRequest,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> Result<HostCallDisposition, HostError> {
+        if let Some(return_value) = self
+            .graphics
+            .handle_host_call(request.id, request.args, memory)
+        {
+            return Ok(HostCallDisposition::Complete { return_value });
+        }
+        ExitServices::host_call(self.kernel, thread_id, request, context, memory)
+    }
+
+    fn guest_memory_key(&self, thread_id: GuestThreadId) -> u64 {
+        ExitServices::guest_memory_key(self.kernel, thread_id)
+    }
+
+    fn take_fork_memory(&mut self, pid: u64) -> Option<GuestMemory> {
+        ExitServices::take_fork_memory(self.kernel, pid)
+    }
+
+    fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        ExitServices::take_pending_writes(self.kernel, thread_id)
+    }
+
+    fn take_forced_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        ExitServices::take_forced_writes(self.kernel, thread_id)
+    }
+
+    fn memory_fault(
+        &mut self,
+        thread_id: GuestThreadId,
+        addr: u64,
+        write: bool,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> MemoryFaultAction {
+        ExitServices::memory_fault(self.kernel, thread_id, addr, write, context, memory)
+    }
+}
 
 impl From<SchedulerError> for RuntimeError {
     fn from(value: SchedulerError) -> Self {
