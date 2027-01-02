@@ -60,6 +60,9 @@ pub const NR_WRITEV: u64 = 66;
 pub const NR_PREAD64: u64 = 67;
 pub const NR_PWRITE64: u64 = 68;
 pub const NR_SENDFILE: u64 = 71;
+pub const NR_VMSPLICE: u64 = 75;
+pub const NR_SPLICE: u64 = 76;
+pub const NR_TEE: u64 = 77;
 pub const NR_READLINKAT: u64 = 78;
 pub const NR_NEWFSTATAT: u64 = 79;
 pub const NR_FSTAT: u64 = 80;
@@ -5731,6 +5734,269 @@ impl MinimalKernel {
 
     /// `sendfile(out_fd, in_fd, offset, count)`: copia de arquivo/memfd/zero
     /// para arquivo/memfd/pipe/socket/console, respeitando offset opcional.
+    /// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: move bytes
+    /// entre pipe/arquivo/memfd/console/socket (flags SPLICE_F_MOVE/NONBLOCK/
+    /// MORE; `tee` duplica de pipe para pipe sem consumir). Suporta offsets
+    /// explícitos em arquivos/memfd e EOF/EAGAIN em pipes.
+    fn splice(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd_in, off_in, fd_out, off_out, len, flags) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+        if flags & !0x7 != 0 {
+            return err(EINVAL);
+        }
+        if fd_in == fd_out {
+            return err(EINVAL);
+        }
+        if (fd_in > 2 && !self.files.contains_key(&fd_in))
+            || (fd_out > 2 && !self.files.contains_key(&fd_out))
+        {
+            return err(EBADF);
+        }
+        let mut max = len.min(MAX_IO_BYTES as u64) as usize;
+        if max == 0 {
+            return ok(0);
+        }
+        let explicit_in = if off_in != 0 {
+            match read_guest_u64(memory, off_in) {
+                Ok(v) => Some(v),
+                Err(_) => return err(EFAULT),
+            }
+        } else {
+            None
+        };
+        let explicit_out = if off_out != 0 {
+            match read_guest_u64(memory, off_out) {
+                Ok(v) => Some(v),
+                Err(_) => return err(EFAULT),
+            }
+        } else {
+            None
+        };
+        // Limita pela capacidade do pipe de destino (sem bloquear/perder).
+        let out_pipe = match self.files.get(&fd_out).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => Some((*pipe_id, *write)),
+            Some(FileData::Console { .. })
+            | Some(FileData::Host(_))
+            | Some(FileData::Mem { .. })
+            | Some(FileData::Memfd { .. })
+            | Some(FileData::Zero)
+            | Some(FileData::Socket { .. }) => None,
+            None if fd_out <= 2 => None,
+            _ => return err(EINVAL),
+        };
+        if let Some((pid, write)) = out_pipe {
+            if !write {
+                return err(EBADF);
+            }
+            let Some(p) = self.pipes.get(&pid) else {
+                return err(EBADF);
+            };
+            let avail = PIPE_CAP.saturating_sub(p.buf.len());
+            if avail == 0 {
+                if flags & 2 != 0 {
+                    return err(EAGAIN);
+                }
+                return err(EAGAIN);
+            }
+            max = max.min(avail);
+        }
+        // Lê a origem.
+        let mut data = vec![0u8; max];
+        let source_pipe = match self.files.get(&fd_in).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => {
+                if *write {
+                    return err(EBADF);
+                }
+                Some(Some(*pipe_id))
+            }
+            Some(FileData::Host(_))
+            | Some(FileData::Mem { .. })
+            | Some(FileData::Memfd { .. })
+            | Some(FileData::Zero) => Some(None),
+            _ => None,
+        };
+        let n = match source_pipe {
+            Some(Some(pipe_id)) => {
+                let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                    return err(EBADF);
+                };
+                if p.buf.is_empty() {
+                    if p.writers == 0 {
+                        return ok(0);
+                    }
+                    return err(EAGAIN);
+                }
+                let n = max.min(p.buf.len());
+                for i in 0..n {
+                    data[i] = p.buf[i];
+                }
+                p.buf.drain(..n);
+                self.pipe_serve_writers(pipe_id);
+                n
+            }
+            Some(None) => {
+                let Some(of) = self.files.get_mut(&fd_in) else {
+                    return err(EBADF);
+                };
+                let n = match of.read_for_sendfile(explicit_in, &mut data) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return err(EINVAL),
+                    Err(e) => return err(Self::io_errno(&e)),
+                };
+                n
+            }
+            None => return err(EINVAL),
+        };
+        if let Some(off) = explicit_in {
+            if source_pipe == Some(None) {
+                let new_off = off.saturating_add(n as u64);
+                if write_guest(memory, off_in, &new_off.to_le_bytes()).is_err() {
+                    return err(EFAULT);
+                }
+            }
+        }
+        if n == 0 {
+            return ok(0);
+        }
+        data.truncate(n);
+        // Escreve no destino.
+        let written = if let Some((pipe_id, _)) = out_pipe {
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return err(EBADF);
+            };
+            p.buf.extend(data.iter().copied());
+            let r = data.len() as u64;
+            self.pipe_serve_readers(pipe_id, self.active_pid, memory);
+            self.notify_pollers(memory);
+            r
+        } else {
+            match self.files.get(&fd_out).map(|o| &o.data) {
+                Some(FileData::Socket { .. }) => {
+                    match self.socket_write(thread_id, fd_out, data, context, memory) {
+                        SyscallDisposition::Complete { return_value } => return_value,
+                        other => return other,
+                    }
+                }
+                Some(FileData::Console { fd }) => {
+                    if *fd == 2 {
+                        self.stderr.extend_from_slice(&data);
+                    } else if *fd == 1 {
+                        self.stdout.extend_from_slice(&data);
+                    }
+                    data.len() as u64
+                }
+                None if fd_out <= 2 => {
+                    if fd_out == 2 {
+                        self.stderr.extend_from_slice(&data);
+                    } else {
+                        self.stdout.extend_from_slice(&data);
+                    }
+                    data.len() as u64
+                }
+                Some(FileData::Host(_))
+                | Some(FileData::Mem { .. })
+                | Some(FileData::Memfd { .. })
+                | Some(FileData::Zero) => {
+                    let Some(of) = self.files.get_mut(&fd_out) else {
+                        return err(EBADF);
+                    };
+                    if let Some(off) = explicit_out {
+                        let cur = match of.position() {
+                            Ok(v) => v,
+                            Err(_) => return err(ESPIPE),
+                        };
+                        if of.seek_to(off).is_err() {
+                            return err(EINVAL);
+                        }
+                        let r = of.write_data(&data);
+                        let _ = of.seek_to(cur);
+                        match r {
+                            Ok(n) => n as u64,
+                            Err(e) => return err(Self::io_errno(&e)),
+                        }
+                    } else {
+                        match of.write_data(&data) {
+                            Ok(n) => n as u64,
+                            Err(e) => return err(Self::io_errno(&e)),
+                        }
+                    }
+                }
+                _ => return err(EINVAL),
+            }
+        };
+        if let Some(off) = explicit_out {
+            if out_pipe.is_none() && fd_out > 2 {
+                let new_off = off.saturating_add(written);
+                if write_guest(memory, off_out, &new_off.to_le_bytes()).is_err() {
+                    return err(EFAULT);
+                }
+            }
+        }
+        ok(written)
+    }
+
+    /// `tee(fd_in, fd_out, len, flags)`: duplica bytes de um pipe (leitura)
+    /// para outro (escrita) sem consumir a origem.
+    fn tee(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd_in, fd_out, len, flags) = (a[0], a[1], a[2], a[3]);
+        if flags & !0x7 != 0 || fd_in == fd_out {
+            return err(EINVAL);
+        }
+        let in_pipe = match self.files.get(&fd_in).map(|o| &o.data) {
+            Some(FileData::Pipe {
+                pipe_id,
+                write: false,
+            }) => *pipe_id,
+            Some(FileData::Pipe { .. }) => return err(EINVAL),
+            _ => return err(EBADF),
+        };
+        let out_pipe = match self.files.get(&fd_out).map(|o| &o.data) {
+            Some(FileData::Pipe {
+                pipe_id,
+                write: true,
+            }) => *pipe_id,
+            Some(FileData::Pipe { .. }) => return err(EINVAL),
+            _ => return err(EBADF),
+        };
+        let max = (len.min(MAX_IO_BYTES as u64) as usize).min(PIPE_CAP);
+        let Some(src) = self.pipes.get(&in_pipe) else {
+            return err(EBADF);
+        };
+        if src.buf.is_empty() {
+            return ok(0);
+        }
+        let Some(dst) = self.pipes.get(&out_pipe) else {
+            return err(EBADF);
+        };
+        let avail = PIPE_CAP.saturating_sub(dst.buf.len());
+        if avail == 0 {
+            return if flags & 2 != 0 {
+                err(EAGAIN)
+            } else {
+                err(EAGAIN)
+            };
+        }
+        let n = max.min(src.buf.len()).min(avail);
+        let bytes: Vec<u8> = (0..n).map(|i| src.buf[i]).collect();
+        let _ = thread_id;
+        if let Some(dst) = self.pipes.get_mut(&out_pipe) {
+            dst.buf.extend(bytes);
+        }
+        self.pipe_serve_readers(out_pipe, self.active_pid, memory);
+        self.notify_pollers(memory);
+        ok(n as u64)
+    }
+
     fn sendfile(
         &mut self,
         thread_id: GuestThreadId,
@@ -10531,6 +10797,8 @@ impl MinimalKernel {
             NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
             NR_PWRITE64 => self.pwrite64(a, memory),
             NR_SENDFILE => self.sendfile(thread_id, a, context, memory),
+            NR_SPLICE => self.splice(thread_id, a, context, memory),
+            NR_TEE => self.tee(thread_id, a, memory),
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),
             NR_SIGNALFD4 => self.signalfd4(a, memory),

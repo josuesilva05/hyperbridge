@@ -977,6 +977,19 @@ no kernel, 48 no total). Limitação restante: escritas num mapeamento não são
 vistas ao vivo por outro mapeamento antes da sincronização (não há cache
 compartilhado entre `GuestMemory`s).
 
+Quinquagésimo sétimo teste (`splice_probe_aarch64.elf`): **`splice` e `tee`**
+(arm64 76/77). `splice(fd_in, off_in, fd_out, off_out, len, flags)` move
+bytes entre memfd/arquivo/zero/console/socket e pipes (limita pela capacidade
+do pipe de destino; pipe origem vazio com escritor aberto devolve `EAGAIN`;
+`off_in`/`off_out` explícitos leem/escrevem na posição preservando a posição
+corrente e atualizam o ponteiro guest). `tee(fd_in, fd_out, len, flags)`
+duplica bytes de pipe leitura para pipe escrita sem consumir a origem (respeita
+`SPLICE_F_NONBLOCK`). O probe cobre memfd→pipe→memfd, `tee` repetido,
+offsets explícitos (`off_in=1`→3, `off_out=3`→5), `EAGAIN` em pipe vazio e
+erros (`EINVAL`/`EBADF`) → `"splice ok\n"`, exit 60 (~404 fatias,
+`unsupported: []`). `vmsplice`/`splice` bloqueante em pipe vazio não são
+modelados (retornam `EAGAIN`); o resto do caminho de cópia é direto.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
