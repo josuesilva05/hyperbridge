@@ -35,6 +35,7 @@ pub const NR_FSTATFS: u64 = 44;
 pub const NR_FACCESSAT: u64 = 48;
 pub const NR_OPENAT: u64 = 56;
 pub const NR_CLOSE: u64 = 57;
+pub const NR_GETDENTS64: u64 = 61;
 pub const NR_LSEEK: u64 = 62;
 pub const NR_READ: u64 = 63;
 pub const NR_WRITE: u64 = 64;
@@ -85,6 +86,7 @@ pub const EAGAIN: u64 = 11;
 pub const ENOMEM: u64 = 12;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
+pub const ENOTDIR: u64 = 20;
 pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
 pub const ENOSYS: u64 = 38;
@@ -117,6 +119,10 @@ struct SigAction {
 const SIG_FRAME_MAGIC: u64 = 0x4842_5349_4746_524D;
 const SIG_FRAME_SIZE: u64 = 0x200;
 
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
 #[derive(Debug)]
 enum FileData {
     Host(File),
@@ -124,6 +130,12 @@ enum FileData {
     Mem {
         data: Vec<u8>,
         pos: u64,
+    },
+    /// Diretório aberto (`opendir`/`getdents64`): entradas (nome, d_type)
+    /// e cursor por índice.
+    Dir {
+        entries: Vec<(String, u8)>,
+        pos: usize,
     },
 }
 
@@ -145,6 +157,13 @@ impl OpenFile {
     fn mem(data: Vec<u8>, path: PathBuf) -> Self {
         Self {
             data: FileData::Mem { data, pos: 0 },
+            path,
+        }
+    }
+
+    fn dir(entries: Vec<(String, u8)>, path: PathBuf) -> Self {
+        Self {
+            data: FileData::Dir { entries, pos: 0 },
             path,
         }
     }
@@ -173,6 +192,10 @@ impl OpenFile {
                 }
                 Ok(n)
             }
+            FileData::Dir { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a directory",
+            )),
         }
     }
 
@@ -188,6 +211,10 @@ impl OpenFile {
                 *pos = (start + buf.len()) as u64;
                 Ok(buf.len())
             }
+            FileData::Dir { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a directory",
+            )),
         }
     }
 
@@ -195,6 +222,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
+            FileData::Dir { pos, .. } => Ok(*pos as u64),
         }
     }
 
@@ -202,6 +230,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
+            FileData::Dir { entries, .. } => Ok(entries.len() as u64),
         }
     }
 
@@ -212,6 +241,10 @@ impl OpenFile {
                 *p = pos;
                 Ok(pos)
             }
+            FileData::Dir { pos: p, entries } => {
+                *p = (pos as usize).min(entries.len());
+                Ok(pos)
+            }
         }
     }
 
@@ -220,6 +253,10 @@ impl OpenFile {
             FileData::Host(f) => FileData::Host(f.try_clone()?),
             FileData::Mem { data, pos } => FileData::Mem {
                 data: data.clone(),
+                pos: *pos,
+            },
+            FileData::Dir { entries, pos } => FileData::Dir {
+                entries: entries.clone(),
                 pos: *pos,
             },
         };
@@ -240,6 +277,10 @@ impl OpenFile {
             },
             FileData::Mem { data, .. } => {
                 fill_stat_raw(data.len() as u64, false, out);
+                true
+            }
+            FileData::Dir { .. } => {
+                fill_stat_raw(4096, true, out);
                 true
             }
         }
@@ -652,6 +693,33 @@ impl MinimalKernel {
         let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
             return err(ENOENT);
         };
+        const O_DIRECTORY: u64 = 0o200000;
+        if host_path.is_dir() {
+            let mut entries: Vec<(String, u8)> =
+                vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)];
+            let Ok(rd) = std::fs::read_dir(&host_path) else {
+                return err(EACCES);
+            };
+            let mut names: Vec<(String, u8)> = Vec::new();
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let dtype = match ent.file_type() {
+                    Ok(ft) if ft.is_dir() => DT_DIR,
+                    Ok(ft) if ft.is_symlink() => DT_LNK,
+                    _ => DT_REG,
+                };
+                names.push((name, dtype));
+            }
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.extend(names);
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(fd, OpenFile::dir(entries, host_path));
+            return ok(fd);
+        }
+        if flags & O_DIRECTORY != 0 {
+            return err(ENOTDIR);
+        }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(accmode == 0 || accmode == 2 || is_path);
         if accmode == 1 || accmode == 2 {
@@ -783,6 +851,53 @@ impl MinimalKernel {
             return err(EINVAL);
         }
         ok(pos as u64)
+    }
+
+    /// `getdents64(fd, dirp, count)`: escreve registros `linux_dirent64`
+    /// (d_ino u64, d_off s64, d_reclen u16, d_type u8, d_name NUL, pad 8).
+    fn getdents64(
+        &mut self,
+        fd: u64,
+        dirp: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Dir { entries, pos } = &mut of.data else {
+            return err(ENOTDIR);
+        };
+        let mut out = Vec::new();
+        let limit = count as usize;
+        let mut idx = *pos;
+        while idx < entries.len() {
+            let (name, dtype) = &entries[idx];
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if out.len() + reclen > limit {
+                break;
+            }
+            let mut rec = vec![0u8; reclen];
+            rec[0..8].copy_from_slice(&((idx as u64) + 1).to_le_bytes()); // d_ino
+            rec[8..16].copy_from_slice(&((idx as u64) + 1).to_le_bytes()); // d_off
+            rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            rec[18] = *dtype;
+            rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
+            out.extend_from_slice(&rec);
+            idx += 1;
+        }
+        if out.is_empty() {
+            // Fim do diretório (0) ou buffer pequeno demais (EINVAL).
+            if idx < entries.len() {
+                return err(EINVAL);
+            }
+            return ok(0);
+        }
+        *pos = idx;
+        if write_guest(memory, dirp, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(out.len() as u64)
     }
 
     fn fstat(&self, fd: u64, statbuf: u64, memory: &mut GuestMemory) -> SyscallDisposition {
@@ -1480,6 +1595,7 @@ impl MinimalKernel {
             NR_READ => self.read_common(a[0], a[1], a[2], None, memory),
             NR_PREAD64 => self.read_common(a[0], a[1], a[2], Some(a[3]), memory),
             NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
+            NR_GETDENTS64 => self.getdents64(a[0], a[1], a[2], memory),
             NR_CLOSE => self.close(a[0]),
             NR_FCNTL => self.fcntl(a[0], a[1], a[2]),
             NR_DUP3 => self.dup3(a[0], a[1], a[2]),
@@ -2107,5 +2223,78 @@ mod tests {
         let d = k.syscall(real_child, req, &mut c, &mut mem).unwrap();
         assert_eq!(d, SyscallDisposition::Exit { code: 0 });
         assert_eq!(mem.read_u32(0x1108).unwrap(), 0);
+    }
+
+    #[test]
+    fn getdents64_lists_directory_and_rejects_non_dir() {
+        let root = temp_sysroot("dir");
+        std::fs::create_dir_all(root.join("system/lib64")).unwrap();
+        std::fs::write(root.join("system/lib64/libc.so"), b"c").unwrap();
+        std::fs::write(root.join("system/lib64/libm.so"), b"m").unwrap();
+        let mut k = MinimalKernel::new().with_sysroot(root.clone());
+        let mut mem = GuestMemory::new();
+        mem.map_zeroed(0x1000, 0x5000, PageProtection::ALL).unwrap();
+        let mut c = ctx();
+        // openat("/system/lib64", O_RDONLY | O_DIRECTORY)
+        let mut path = b"/system/lib64\0".to_vec();
+        path.extend_from_slice(&[0u8; 2]);
+        mem.write_bytes(0x1000, &path).unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0o200000, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+
+        // fstat no fd de diretório: S_IFDIR.
+        let req = SyscallRequest::new(NR_FSTAT, [fd, 0x3000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut st = [0u8; 128];
+        mem.read_bytes(0x3000, &mut st).unwrap();
+        let mode = u32::from_le_bytes(st[16..20].try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o040000);
+
+        // Lê todos os registros de uma vez (buffer de 4096 bytes).
+        let req = SyscallRequest::new(NR_GETDENTS64, [fd, 0x4000, 4096, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        assert!(n > 0);
+        let mut buf = vec![0u8; n];
+        mem.read_bytes(0x4000, &mut buf).unwrap();
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while off < n {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            let dtype = buf[off + 18];
+            let name_end = buf[off + 19..off + reclen]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            names.push((
+                String::from_utf8_lossy(&buf[off + 19..off + 19 + name_end]).to_string(),
+                dtype,
+            ));
+            assert_eq!(reclen % 8, 0);
+            off += reclen;
+        }
+        assert_eq!(off, n);
+        assert_eq!(names[0], (".".to_string(), DT_DIR));
+        assert_eq!(names[1], ("..".to_string(), DT_DIR));
+        assert!(names.contains(&("libc.so".to_string(), DT_REG)));
+        assert!(names.contains(&("libm.so".to_string(), DT_REG)));
+
+        // Segunda chamada: fim do diretório (0 bytes).
+        let req = SyscallRequest::new(NR_GETDENTS64, [fd, 0x4000, 4096, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // read num fd de diretório falha; getdents64 num arquivo comum -> -ENOTDIR.
+        let req = SyscallRequest::new(NR_READ, [fd, 0x4000, 16, 0, 0, 0]);
+        let r = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert!(r < 0);
+        let mut fpath = b"/system/lib64/libc.so\0".to_vec();
+        fpath.extend_from_slice(&[0u8; 2]);
+        mem.write_bytes(0x1100, &fpath).unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1100, 0, 0, 0, 0]);
+        let ffd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_GETDENTS64, [ffd, 0x4000, 4096, 0, 0, 0]);
+        let r = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert_eq!(r, -(ENOTDIR as i64));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

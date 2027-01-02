@@ -533,6 +533,40 @@ fn mutex_probe_contends_pthread_mutex_between_two_workers() {
 }
 
 #[test]
+fn dir_probe_lists_sysroot_directories_with_readdir() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // opendir/readdir/closedir (getdents64): /system/lib64 tem libc.so/libm.so/
+    // libz.so, /system/bin tem linker64, diretório inexistente devolve NULL.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dir_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 19
+        }),
+        "dir probe deveria sair com 19 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"dir ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

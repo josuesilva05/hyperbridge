@@ -162,6 +162,16 @@ lock preso força o outro a esperar no futex do mutex e o unlock a acordar —
 final 100 e join dos dois → `"mutex ok\n"`, exit 18 (~591 fatias,
 `unsupported: []`).
 
+Décimo teste (`dir_probe_aarch64.elf`): **diretórios** — `opendir`/`readdir`/
+`closedir` sobre o sysroot via `getdents64` (61) + `openat` de diretório
+(`O_DIRECTORY`, `FileData::Dir` com snapshot das entradas: `.`, `..` e nomes
+ordenados, `d_type` DT_DIR/DT_REG/DT_LNK) e `fstat` de diretório (`S_IFDIR`).
+Confere que `/system/lib64` tem `libc.so`/`libm.so`/`libz.so`, `/system/bin`
+tem `linker64` e diretório inexistente devolve `NULL` → `"dir ok\n"`, exit 19
+(~367 fatias, `unsupported: []`). Teste unitário do kernel para
+`getdents64` (registros `linux_dirent64` alinhados a 8, fim do diretório = 0,
+fd de arquivo comum → `-ENOTDIR`, `read` em diretório falha).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
