@@ -1022,6 +1022,10 @@ O caminho percorrido (e as lições que cada falha deixou):
 - `timerfd_create`/`timerfd_settime`/`timerfd_gettime` (85/86/87): one-shot e
   periódico, contador de expirações, `TFD_TIMER_ABSTIME` em MONOTONIC/REALTIME,
   poll/epoll e leitura bloqueante com deadline integrados ao pump.
+- Grupos/sessões: `setpgid`/`getpgid`/`getsid`/`setsid` (154..157), pgid/sid
+  herdados no fork, `kill(pid<0)`/`kill(0)` para grupo, `wait4(-pgid)` e
+  `waitid(P_PGID)`. Simplificação: o processo raiz do driver pode chamar
+  `setsid()` uma vez; um segundo `setsid()` do mesmo líder retorna EPERM.
 
 ## 6. Próximos passos do G3
 1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP

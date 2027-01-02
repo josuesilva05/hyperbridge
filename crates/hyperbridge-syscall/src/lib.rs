@@ -108,7 +108,9 @@ pub const NR_PRCTL: u64 = 167;
 pub const NR_GETRUSAGE: u64 = 165;
 pub const NR_SYSINFO: u64 = 179;
 pub const NR_GETTIMEOFDAY: u64 = 169;
+pub const NR_SETPGID: u64 = 154;
 pub const NR_GETPGID: u64 = 155;
+pub const NR_GETSID: u64 = 156;
 pub const NR_SETSID: u64 = 157;
 pub const NR_GETRLIMIT: u64 = 163;
 pub const NR_SETRLIMIT: u64 = 164;
@@ -1111,6 +1113,10 @@ pub struct MinimalKernel {
     thread_pid: BTreeMap<u64, u64>,
     /// Processos filhos vivos (pid -> pai).
     processes: BTreeMap<u64, ProcInfo>,
+    /// Process group id por pid; ausente = pid (grupo próprio).
+    proc_pgid: BTreeMap<u64, u64>,
+    /// Session id por pid; ausente = pid (sessão própria).
+    proc_sid: BTreeMap<u64, u64>,
     /// Eventos de filhos (saída/parada/continuação) ainda não coletados por
     /// `wait4`, por pid em ordem.
     child_events: BTreeMap<u64, VecDeque<ChildExit>>,
@@ -1531,6 +1537,8 @@ impl MinimalKernel {
             robust_heads: BTreeMap::new(),
             thread_pid: BTreeMap::new(),
             processes: BTreeMap::new(),
+            proc_pgid: BTreeMap::new(),
+            proc_sid: BTreeMap::new(),
             child_events: BTreeMap::new(),
             wait_waiters: Vec::new(),
             wait_id_waiters: Vec::new(),
@@ -6234,6 +6242,51 @@ impl MinimalKernel {
             .unwrap_or(self.pid as u64)
     }
 
+    /// Process group id de um processo (padrão: o próprio pid).
+    fn pgid_of(&self, pid: u64) -> u64 {
+        self.proc_pgid.get(&pid).copied().unwrap_or(pid)
+    }
+
+    /// Session id de um processo (padrão: o próprio pid).
+    fn sid_of(&self, pid: u64) -> u64 {
+        self.proc_sid.get(&pid).copied().unwrap_or(pid)
+    }
+
+    /// Pids vivos (o processo principal do driver + filhos ainda não
+    /// coletados por wait4/waitid).
+    fn live_pids(&self) -> Vec<u64> {
+        let mut out = vec![self.pid as u64];
+        for &pid in self.processes.keys() {
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+
+    /// Se o alvo de `wait4`/`waitid` casa com o filho `pid`.
+    /// `-1` = qualquer filho; `0` = mesmo grupo do chamador; `< -1` = grupo
+    /// `-target`; `> 0` = pid específico.
+    fn wait_target_matches(target: i64, pid: u64, child_pgid: u64, parent_pgid: u64) -> bool {
+        match target {
+            t if t > 0 => pid == t as u64,
+            -1 => true,
+            0 => child_pgid == parent_pgid,
+            t => child_pgid == t.unsigned_abs(),
+        }
+    }
+
+    /// Filhos do processo `parent` que casam com o alvo `target`.
+    fn matching_children(&self, parent: u64, target: i64) -> Vec<u64> {
+        let parent_pgid = self.pgid_of(parent);
+        self.processes
+            .iter()
+            .filter(|(_, info)| info.parent == parent)
+            .map(|(pid, _)| *pid)
+            .filter(|&pid| Self::wait_target_matches(target, pid, self.pgid_of(pid), parent_pgid))
+            .collect()
+    }
+
     fn is_process_leader(&self, logical: u64) -> bool {
         logical == self.pid_of(logical)
     }
@@ -6363,6 +6416,8 @@ impl MinimalKernel {
     fn cleanup_reaped_child(&mut self, pid: u64) {
         self.processes.remove(&pid);
         self.proc_mm.remove(&pid);
+        self.proc_pgid.remove(&pid);
+        self.proc_sid.remove(&pid);
         self.proc_stops.remove(&pid);
         self.proc_cmdline.remove(&pid);
         self.proc_exe.remove(&pid);
@@ -6443,9 +6498,13 @@ impl MinimalKernel {
     /// Acorda um `waitid` bloqueado cujo alvo/options aceita o evento da
     /// frente da fila do filho `pid`.
     fn wake_waitid_waiters(&mut self, pid: u64, parent: u64) {
+        let child_pgid = self.pgid_of(pid);
+        let parent_pgid = self.pgid_of(parent);
         let mut chosen: Option<usize> = None;
         for (idx, w) in self.wait_id_waiters.iter().enumerate() {
-            if w.parent != parent || (w.target > 0 && w.target as u64 != pid) {
+            if w.parent != parent
+                || !Self::wait_target_matches(w.target, pid, child_pgid, parent_pgid)
+            {
                 continue;
             }
             if let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
@@ -6483,9 +6542,13 @@ impl MinimalKernel {
     /// Acorda um `wait4` bloqueado do pai se o evento da frente da fila do
     /// filho for reportável para as `options` dele.
     fn wake_child_waiters(&mut self, pid: u64, parent: u64, memory: &mut GuestMemory) {
+        let child_pgid = self.pgid_of(pid);
+        let parent_pgid = self.pgid_of(parent);
         let mut chosen: Option<usize> = None;
         for (idx, w) in self.wait_waiters.iter().enumerate() {
-            if w.parent != parent || !(w.target == 0 || w.target == -1 || w.target == pid as i64) {
+            if w.parent != parent
+                || !Self::wait_target_matches(w.target, pid, child_pgid, parent_pgid)
+            {
                 continue;
             }
             if let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
@@ -6640,25 +6703,14 @@ impl MinimalKernel {
         let (status_ptr, options, rusage_ptr) = (a[1], a[2], a[3]);
         let logical = self.logical_tid(thread_id);
         let caller_pid = self.pid_of(logical);
-        let children: Vec<u64> = self
-            .processes
-            .iter()
-            .filter(|(_, info)| info.parent == caller_pid)
-            .map(|(pid, _)| *pid)
-            .collect();
+        let children = self.matching_children(caller_pid, target);
         if children.is_empty() {
-            return err(ECHILD);
-        }
-        if target > 0 && !children.contains(&(target as u64)) {
             return err(ECHILD);
         }
         // Procura um evento reportável; eventos não reportáveis para estas
         // options (ex.: parada sem WUNTRACED) são descartados.
         let mut picked: Option<(u64, ChildExit)> = None;
         for &pid in &children {
-            if target > 0 && pid != target as u64 {
-                continue;
-            }
             while let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
                 if let Some(q) = self.child_events.get_mut(&pid) {
                     q.pop_front();
@@ -6722,15 +6774,6 @@ impl MinimalKernel {
         }
         let logical = self.logical_tid(thread_id);
         let caller_pid = self.pid_of(logical);
-        let children: Vec<u64> = self
-            .processes
-            .iter()
-            .filter(|(_, info)| info.parent == caller_pid)
-            .map(|(pid, _)| *pid)
-            .collect();
-        if children.is_empty() {
-            return err(ECHILD);
-        }
         let target: i64 = match which {
             0 => -1, // P_ALL
             1 => {
@@ -6742,24 +6785,25 @@ impl MinimalKernel {
                 pid
             }
             2 => {
-                // P_PGID: modelo sem grupos reais; casa pid do filho.
+                // P_PGID: id 0 usa o grupo do chamador; alvo vira -pgid.
                 let pg = (id as u32 as i32) as i64;
-                if pg == 0 {
-                    caller_pid as i64
-                } else {
+                let group = if pg == 0 {
+                    self.pgid_of(caller_pid) as i64
+                } else if pg > 0 {
                     pg
-                }
+                } else {
+                    return err(ECHILD);
+                };
+                -group
             }
             _ => return err(EINVAL),
         };
-        if target > 0 && !children.contains(&(target as u64)) {
+        let children = self.matching_children(caller_pid, target);
+        if children.is_empty() {
             return err(ECHILD);
         }
         let mut picked: Option<(u64, ChildExit)> = None;
         for &pid in &children {
-            if target > 0 && pid != target as u64 {
-                continue;
-            }
             while let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
                 if Self::waitid_event_allowed(front, options) {
                     picked = Some((pid, front));
@@ -7821,6 +7865,11 @@ impl MinimalKernel {
             self.processes
                 .insert(logical, ProcInfo { parent: parent_pid });
             self.thread_pid.insert(logical, logical);
+            // Filho herda grupo de processos e sessão do pai.
+            let parent_pgid = self.pgid_of(parent_pid);
+            let parent_sid = self.sid_of(parent_pid);
+            self.proc_pgid.insert(logical, parent_pgid);
+            self.proc_sid.insert(logical, parent_sid);
         } else {
             // Thread de qualquer processo pertence ao pid do chamador.
             self.thread_pid.insert(logical, parent_pid);
@@ -8515,7 +8564,107 @@ impl MinimalKernel {
         self.deliver_to_tid(thread_id, a[0], a[1], context, memory)
     }
 
-    /// `kill(pid, sig)`: entrega ao processo `pid` (próprio, filho ou pai).
+    /// `setpgid(pid, pgid)`: muda o grupo de processos do próprio processo ou
+    /// de um filho (mesma sessão). `pid`/`pgid` 0 usam o chamador/o próprio
+    /// alvo. Líder de sessão não pode trocar de grupo.
+    fn setpgid(&mut self, thread_id: GuestThreadId, a: [u64; 6]) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let pid = (a[0] as u32 as i32) as i64;
+        let pg = (a[1] as u32 as i32) as i64;
+        let target = if pid == 0 {
+            caller_pid
+        } else if pid > 0 {
+            pid as u64
+        } else {
+            return err(ESRCH);
+        };
+        if !self.live_pids().contains(&target) {
+            return err(ESRCH);
+        }
+        if target != caller_pid {
+            let is_child = self
+                .processes
+                .get(&target)
+                .is_some_and(|i| i.parent == caller_pid);
+            if !is_child {
+                return err(EPERM);
+            }
+        }
+        if pg < 0 {
+            return err(EINVAL);
+        }
+        if self.sid_of(target) == target {
+            return err(EPERM); // líder de sessão
+        }
+        let new_pg = if pg == 0 { target } else { pg as u64 };
+        if new_pg != target {
+            let target_sid = self.sid_of(target);
+            let exists = self
+                .live_pids()
+                .iter()
+                .any(|&p| self.pgid_of(p) == new_pg && self.sid_of(p) == target_sid);
+            if !exists {
+                return err(EPERM);
+            }
+        }
+        self.proc_pgid.insert(target, new_pg);
+        ok(0)
+    }
+
+    /// `getpgid(pid)`: grupo de processos do pid (0 = chamador).
+    fn getpgid(&self, thread_id: GuestThreadId, a: [u64; 6]) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let pid = (a[0] as u32 as i32) as i64;
+        let target = if pid == 0 {
+            caller_pid
+        } else if pid > 0 {
+            pid as u64
+        } else {
+            return err(ESRCH);
+        };
+        if !self.live_pids().contains(&target) {
+            return err(ESRCH);
+        }
+        ok(self.pgid_of(target))
+    }
+
+    /// `getsid(pid)`: sessão do pid (0 = chamador).
+    fn getsid(&self, thread_id: GuestThreadId, a: [u64; 6]) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let pid = (a[0] as u32 as i32) as i64;
+        let target = if pid == 0 {
+            caller_pid
+        } else if pid > 0 {
+            pid as u64
+        } else {
+            return err(ESRCH);
+        };
+        if !self.live_pids().contains(&target) {
+            return err(ESRCH);
+        }
+        ok(self.sid_of(target))
+    }
+
+    /// `setsid()`: cria nova sessão/grupo com id do processo. Um processo que
+    /// já lidera a própria sessão recebe EPERM (o processo raiz do driver pode
+    /// chamar setsid uma vez, mantendo compatibilidade com o probe misc).
+    fn setsid(&mut self, thread_id: GuestThreadId) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let pid = self.pid_of(logical);
+        if self.proc_sid.get(&pid) == Some(&pid) {
+            return err(EPERM);
+        }
+        self.proc_pgid.insert(pid, pid);
+        self.proc_sid.insert(pid, pid);
+        ok(pid)
+    }
+
+    /// `kill(pid, sig)`: pid > 0 processo; 0 grupo do chamador; -1 demais
+    /// processos; < -1 grupo `-pid`. Entrega ao líder (ou local se o chamador
+    /// é o líder) e devolve ESRCH se nenhum alvo existe.
     fn kill(
         &mut self,
         thread_id: GuestThreadId,
@@ -8530,36 +8679,65 @@ impl MinimalKernel {
         }
         let logical = self.logical_tid(thread_id);
         let caller_pid = self.pid_of(logical);
-        let target_pid = if pid > 0 {
-            pid as u64
-        } else if pid == 0 || pid == -1 {
-            caller_pid
-        } else {
-            return err(ESRCH);
-        };
-        let known = target_pid == self.pid as u64
-            || target_pid == caller_pid
-            || self.processes.contains_key(&target_pid)
-            || self.processes.values().any(|i| i.parent == target_pid);
-        if !known {
-            return err(ESRCH);
-        }
-        let leader = if target_pid == self.pid as u64 {
-            self.pid as u64
-        } else {
-            target_pid
-        };
-        if logical == leader {
-            match self.sig_deliver(logical, sig, 0, 0, 0, caller_pid as u32, context, memory) {
-                SigDelivery::Frame(s) => ok(s),
-                SigDelivery::Terminate(s) => SyscallDisposition::Exit {
-                    code: 128 + s as i32,
-                },
-                SigDelivery::Ignored | SigDelivery::Stop(_) => ok(0),
+        let caller_pgid = self.pgid_of(caller_pid);
+        let live = self.live_pids();
+        let targets: Vec<u64> = if pid > 0 {
+            let t = pid as u64;
+            if !live.contains(&t) {
+                return err(ESRCH);
             }
+            vec![t]
+        } else if pid == 0 {
+            live.iter()
+                .copied()
+                .filter(|&p| self.pgid_of(p) == caller_pgid)
+                .collect()
+        } else if pid == -1 {
+            live.iter().copied().filter(|&p| p != caller_pid).collect()
         } else {
-            self.send_pending_signal(leader, sig, 0, caller_pid as u32, memory)
+            let pg = (pid as i64).unsigned_abs();
+            live.iter()
+                .copied()
+                .filter(|&p| self.pgid_of(p) == pg)
+                .collect()
+        };
+        if targets.is_empty() {
+            return err(ESRCH);
         }
+        if sig == 0 {
+            return ok(0);
+        }
+        let mut result: Option<SyscallDisposition> = None;
+        for target_pid in targets {
+            let leader = target_pid;
+            if target_pid == caller_pid && logical == leader {
+                let d = match self.sig_deliver(
+                    logical,
+                    sig,
+                    0,
+                    0,
+                    0,
+                    caller_pid as u32,
+                    context,
+                    memory,
+                ) {
+                    SigDelivery::Frame(s) => ok(s),
+                    SigDelivery::Terminate(s) => SyscallDisposition::Exit {
+                        code: 128 + s as i32,
+                    },
+                    SigDelivery::Ignored | SigDelivery::Stop(_) => ok(0),
+                };
+                if result.is_none() || matches!(d, SyscallDisposition::Exit { .. }) {
+                    result = Some(d);
+                }
+            } else {
+                let d = self.send_pending_signal(leader, sig, 0, caller_pid as u32, memory);
+                if result.is_none() {
+                    result = Some(d);
+                }
+            }
+        }
+        result.unwrap_or(ok(0))
     }
 
     /// `rt_sigprocmask(how, set, oldset, sigsetsize)`: máscara por thread;
@@ -9464,8 +9642,10 @@ impl MinimalKernel {
             NR_WAIT4 => self.wait4(thread_id, a, memory),
             NR_WAITID => self.waitid(thread_id, a, memory),
             NR_EXECVE => self.execve(thread_id, a, context, memory),
-            NR_GETPGID => ok(self.pid as u64),
-            NR_SETSID => ok(self.pid as u64),
+            NR_SETPGID => self.setpgid(thread_id, a),
+            NR_GETPGID => self.getpgid(thread_id, a),
+            NR_GETSID => self.getsid(thread_id, a),
+            NR_SETSID => self.setsid(thread_id),
             NR_GETCWD => self.getcwd(a, memory),
             NR_CHDIR => self.chdir(a, memory),
             NR_FCHDIR => ok(0),
@@ -11391,9 +11571,9 @@ mod tests {
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block { .. }
         ));
-        // Filho para a si mesmo (kill(0, SIGSTOP)): ok(0), pedido Stop, pai
+        // Filho para a si mesmo (kill(1001, SIGSTOP)): ok(0), pedido Stop, pai
         // acordado com x0=1001 e status de parada (19<<8)|0x7f.
-        let req = SyscallRequest::new(NR_KILL, [0, 19, 0, 0, 0, 0]);
+        let req = SyscallRequest::new(NR_KILL, [1001, 19, 0, 0, 0, 0]);
         assert_eq!(
             ret(k
                 .syscall(tid(2), req, &mut child_c, &mut child_mem)
@@ -11438,7 +11618,7 @@ mod tests {
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block { .. }
         ));
-        let req = SyscallRequest::new(NR_KILL, [0, 19, 0, 0, 0, 0]);
+        let req = SyscallRequest::new(NR_KILL, [1002, 19, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(3), req, &mut c2, &mut m2).unwrap()), 0);
         k.take_job_requests();
         let _ = k.take_wake_requests();
@@ -12452,5 +12632,108 @@ mod tests {
         let writes = k.take_pending_writes(tid(1));
         assert_eq!(writes.len(), 1);
         assert_eq!(u64::from_le_bytes(writes[0].1[..8].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn process_groups_setpgid_setsid_kill_group_and_group_waits() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x2000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        c.pc = 0x4000;
+        c.sp = 0x3F00;
+        // Cria dois filhos 1001 (tid2) e 1002 (tid3).
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut c1 = ctx();
+        c1.pc = 0x4000;
+        let mut m1 = mem.snapshot();
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1002);
+        k.take_pending_clones();
+        k.bind_clone(1002, tid(3));
+        let mut c2 = ctx();
+        c2.pc = 0x4000;
+        let mut m2 = mem.snapshot();
+        // Filho 1001 herda pgid/sid 1000 e entra em novo grupo (1001).
+        let req = SyscallRequest::new(NR_GETPGID, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c1, &mut m1).unwrap()), 1000);
+        let req = SyscallRequest::new(NR_SETPGID, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c1, &mut m1).unwrap()), 0);
+        // Pai move 1002 para o grupo 1001.
+        let req = SyscallRequest::new(NR_SETPGID, [1002, 1001, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_GETPGID, [1002, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        // Sessão herdada do pai (1000).
+        let req = SyscallRequest::new(NR_GETSID, [1002, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1000);
+        // Pai espera pelo grupo -1001 (bloqueia).
+        let req = SyscallRequest::new(NR_WAIT4, [(-1001i64) as u64, 0x2010, 0, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        // kill(-1001, SIGTERM): pendente nos dois filhos do grupo.
+        let req = SyscallRequest::new(NR_KILL, [(-1001i64) as u64, 15, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let wakes = k.take_wake_requests();
+        assert!(wakes.contains(&tid(2)) && wakes.contains(&tid(3)));
+        assert_eq!(
+            k.try_deliver_pending(tid(2), &mut c1, &mut m1),
+            Some(SigDelivery::Terminate(15))
+        );
+        assert_eq!(
+            k.try_deliver_pending(tid(3), &mut c2, &mut m2),
+            Some(SigDelivery::Terminate(15))
+        );
+        // Pai acordado com um filho; o segundo evento fica na fila do grupo.
+        let parent_wakes = k.take_wake_requests();
+        assert!(parent_wakes.contains(&tid(1)));
+        let first_pid = k.take_pending_x0(tid(1)).unwrap();
+        assert!(first_pid == 1001 || first_pid == 1002);
+        let writes = k.take_pending_writes(tid(1));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(u32::from_le_bytes(writes[0].1[..4].try_into().unwrap()), 15);
+        let req = SyscallRequest::new(NR_WAIT4, [(-1001i64) as u64, 0x2020, 0, 0, 0, 0]);
+        let second = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert!(second == 1001 || second == 1002);
+        assert_ne!(second as u64, first_pid as u64);
+        assert_eq!(mem.read_u32(0x2020).unwrap(), 15);
+        let req = SyscallRequest::new(NR_KILL, [(-1001i64) as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ESRCH as i64)
+        );
+        // Filho 1003 em grupo próprio; waitid(P_PGID) reporta exit 7.
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1003);
+        k.take_pending_clones();
+        k.bind_clone(1003, tid(4));
+        let mut c3 = ctx();
+        c3.pc = 0x4000;
+        let mut m3 = mem.snapshot();
+        let req = SyscallRequest::new(NR_SETPGID, [1003, 1003, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_SETSID, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1000);
+        let req = SyscallRequest::new(NR_SETSID, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_EXIT_GROUP, [7, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(4), req, &mut c3, &mut m3).unwrap(),
+            SyscallDisposition::Exit { code: 7 }
+        );
+        let req = SyscallRequest::new(NR_WAITID, [2, 1003, 0x2030, 4, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u32(0x2030).unwrap(), 17);
+        assert_eq!(mem.read_u32(0x2038).unwrap() as i32, 1);
+        assert_eq!(mem.read_u32(0x2040).unwrap(), 1003);
+        assert_eq!(mem.read_u32(0x2048).unwrap() as i32, 7);
     }
 }

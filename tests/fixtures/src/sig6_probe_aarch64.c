@@ -19,6 +19,7 @@ extern long syscall(long number, ...);
 extern void _exit(int code) __attribute__((noreturn));
 extern void exit(int code) __attribute__((noreturn));
 extern void* signal(int sig, void* handler);
+extern int getpid(void);
 
 #define SYS_kill 129
 #define SYS_wait4 260
@@ -57,7 +58,7 @@ void _start(void) {
     // 1) SIGSTOP -> WUNTRACED -> SIGCONT -> WCONTINUED -> exit 5.
     pid = fork();
     if (pid == 0) {
-        syscall(SYS_kill, 0, SIGSTOP);
+        syscall(SYS_kill, getpid(), SIGSTOP);
         write(1, "cont\n", 5);
         _exit(5);
     }
@@ -76,7 +77,7 @@ void _start(void) {
     // 2) SIGKILL em filho parado.
     pid = fork();
     if (pid == 0) {
-        syscall(SYS_kill, 0, SIGSTOP);
+        syscall(SYS_kill, getpid(), SIGSTOP);
         _exit(91);
     }
     if (pid < 0) exit(468);
@@ -90,7 +91,7 @@ void _start(void) {
     // 3) SIGTSTP default para; SIGCONT retoma -> exit 6.
     pid = fork();
     if (pid == 0) {
-        syscall(SYS_kill, 0, SIGTSTP);
+        syscall(SYS_kill, getpid(), SIGTSTP);
         write(1, "tstp\n", 5);
         _exit(6);
     }
@@ -107,7 +108,7 @@ void _start(void) {
     pid = fork();
     if (pid == 0) {
         signal(SIGTSTP, (void*)1); /* SIG_IGN */
-        syscall(SYS_kill, 0, SIGTSTP);
+        syscall(SYS_kill, getpid(), SIGTSTP);
         write(1, "ign\n", 4);
         _exit(7);
     }
