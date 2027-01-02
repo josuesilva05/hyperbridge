@@ -9,3 +9,4 @@ repository.workspace = true
 hyperbridge-core = { workspace = true }
 hyperbridge-scheduler = { workspace = true }
 hyperbridge-diagnostics = { workspace = true }
+hyperbridge-memory = { workspace = true }

@@ -13,6 +13,7 @@ use hyperbridge_core::{
     HostCallRequest, HostError, PendingOpId, SyscallRequest,
 };
 use hyperbridge_diagnostics::Diagnostics;
+use hyperbridge_memory::GuestMemory;
 use hyperbridge_scheduler::{RunLease, Scheduler, SchedulerError, Transition, WaitReason};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub trait ExitServices {
         thread_id: GuestThreadId,
         request: SyscallRequest,
         context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
     ) -> Result<SyscallDisposition, HostError>;
 
     fn host_call(
@@ -45,6 +47,7 @@ pub trait ExitServices {
         thread_id: GuestThreadId,
         request: HostCallRequest,
         context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
     ) -> Result<HostCallDisposition, HostError>;
 }
 
@@ -58,6 +61,7 @@ impl ExitServices for UnsupportedServices {
         _thread_id: GuestThreadId,
         request: SyscallRequest,
         _context: &mut GuestCpuContext,
+        _memory: &mut GuestMemory,
     ) -> Result<SyscallDisposition, HostError> {
         Err(HostError::new(
             "dispatcher",
@@ -71,6 +75,7 @@ impl ExitServices for UnsupportedServices {
         _thread_id: GuestThreadId,
         request: HostCallRequest,
         _context: &mut GuestCpuContext,
+        _memory: &mut GuestMemory,
     ) -> Result<HostCallDisposition, HostError> {
         Err(HostError::new(
             "dispatcher",
@@ -181,6 +186,7 @@ impl Dispatcher {
         scheduler: &mut Scheduler,
         lease: RunLease,
         execution: GuestExecution,
+        memory: &mut GuestMemory,
         services: &mut dyn ExitServices,
     ) -> Result<DispatchOutcome, DispatchError> {
         if lease.thread_id != execution.thread_id {
@@ -197,7 +203,7 @@ impl Dispatcher {
 
         let (transition, outcome) = match reason {
             ExitReason::Syscall(request) => {
-                match services.syscall(thread_id, request, &mut context) {
+                match services.syscall(thread_id, request, &mut context, memory) {
                     Ok(SyscallDisposition::Complete { return_value }) => {
                         context.set_x0(return_value);
                         (Transition::Ready, DispatchOutcome::Ready { thread_id })
@@ -230,7 +236,7 @@ impl Dispatcher {
                 }
             }
             ExitReason::HostCall(request) => {
-                match services.host_call(thread_id, request, &mut context) {
+                match services.host_call(thread_id, request, &mut context, memory) {
                     Ok(HostCallDisposition::Complete { return_value }) => {
                         context.set_x0(return_value);
                         (Transition::Ready, DispatchOutcome::Ready { thread_id })
@@ -333,6 +339,7 @@ mod tests {
             _thread_id: GuestThreadId,
             request: SyscallRequest,
             _context: &mut GuestCpuContext,
+            _memory: &mut GuestMemory,
         ) -> Result<SyscallDisposition, HostError> {
             match request.number {
                 SIM_ADD => Ok(SyscallDisposition::Complete {
@@ -360,6 +367,7 @@ mod tests {
             _thread_id: GuestThreadId,
             request: HostCallRequest,
             _context: &mut GuestCpuContext,
+            _memory: &mut GuestMemory,
         ) -> Result<HostCallDisposition, HostError> {
             match request.id {
                 1 => Ok(HostCallDisposition::Complete {
@@ -396,11 +404,12 @@ mod tests {
     fn complete_syscall_sets_x0_and_returns_thread_ready() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let req = SyscallRequest::new(SIM_ADD, [20, 22, 0, 0, 0, 0]);
         let execution = execution_for(&lease, ExitReason::Syscall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(outcome, DispatchOutcome::Ready { thread_id: id });
         assert_eq!(sched.state(id).unwrap(), ThreadState::Ready);
@@ -414,11 +423,12 @@ mod tests {
     fn blocking_syscall_releases_instance_until_wakeup() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let req = SyscallRequest::new(SIM_BLOCK, [0; 6]);
         let execution = execution_for(&lease, ExitReason::Syscall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(
             outcome,
@@ -439,11 +449,12 @@ mod tests {
     fn waiting_syscall_and_host_call_use_distinct_reasons() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let req = SyscallRequest::new(SIM_WAIT, [0; 6]);
         let execution = execution_for(&lease, ExitReason::Syscall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(
             outcome,
@@ -459,11 +470,12 @@ mod tests {
     fn host_call_complete_and_wait() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let req = HostCallRequest::new(1, [21, 0, 0, 0, 0, 0]);
         let execution = execution_for(&lease, ExitReason::HostCall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(outcome, DispatchOutcome::Ready { thread_id: id });
         assert_eq!(sched.context(id).unwrap().x0(), 42);
@@ -472,7 +484,7 @@ mod tests {
         let req = HostCallRequest::new(2, [0; 6]);
         let execution = execution_for(&lease, ExitReason::HostCall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert!(matches!(outcome, DispatchOutcome::Waiting { .. }));
     }
@@ -481,10 +493,11 @@ mod tests {
     fn timeslice_code_invalidation_and_exit() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let execution = execution_for(&lease, ExitReason::TimesliceExpired);
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(outcome, DispatchOutcome::Ready { thread_id: id });
 
@@ -492,7 +505,7 @@ mod tests {
         let range = CodeRange::new(0x2000, 64);
         let execution = execution_for(&lease, ExitReason::CodeInvalidated(range));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(
             outcome,
@@ -506,7 +519,7 @@ mod tests {
         let req = SyscallRequest::new(SIM_EXIT, [9, 0, 0, 0, 0, 0]);
         let execution = execution_for(&lease, ExitReason::Syscall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(
             outcome,
@@ -523,11 +536,12 @@ mod tests {
     fn unsupported_services_stop_thread_and_record_fault() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = UnsupportedServices;
         let req = SyscallRequest::new(999, [0; 6]);
         let execution = execution_for(&lease, ExitReason::Syscall(req));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert!(matches!(outcome, DispatchOutcome::HostFault { .. }));
         assert_eq!(sched.state(id).unwrap(), ThreadState::Stopped);
@@ -542,11 +556,12 @@ mod tests {
     fn guest_exception_stops_thread_with_diagnostic() {
         let (mut sched, lease, id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let ex = GuestException::Breakpoint { pc: 0x1000 };
         let execution = execution_for(&lease, ExitReason::GuestException(ex.clone()));
         let outcome = disp
-            .dispatch(&mut sched, lease, execution, &mut services)
+            .dispatch(&mut sched, lease, execution, &mut mem, &mut services)
             .unwrap();
         assert_eq!(
             outcome,
@@ -562,12 +577,13 @@ mod tests {
     fn thread_mismatch_and_missing_reason_are_errors() {
         let (mut sched, lease, _id) = setup();
         let mut disp = Dispatcher::new();
+        let mut mem = GuestMemory::new();
         let mut services = SimServices::default();
         let other = GuestThreadId::from_raw(999);
         let exec = GuestExecution::new(other, lease.context.clone())
             .with_exit_reason(ExitReason::TimesliceExpired);
         assert_eq!(
-            disp.dispatch(&mut sched, lease.clone(), exec, &mut services),
+            disp.dispatch(&mut sched, lease.clone(), exec, &mut mem, &mut services),
             Err(DispatchError::ThreadMismatch {
                 lease: lease.thread_id,
                 execution: other
@@ -577,7 +593,7 @@ mod tests {
         assert_eq!(sched.state(lease.thread_id).unwrap(), ThreadState::Running);
         let exec = GuestExecution::new(lease.thread_id, lease.context.clone());
         assert_eq!(
-            disp.dispatch(&mut sched, lease.clone(), exec, &mut services),
+            disp.dispatch(&mut sched, lease.clone(), exec, &mut mem, &mut services),
             Err(DispatchError::MissingExitReason {
                 thread_id: lease.thread_id
             })
@@ -585,7 +601,7 @@ mod tests {
         // Now finish properly so scheduler isn't left with a running thread.
         let exec = execution_for(&lease, ExitReason::TimesliceExpired);
         assert_eq!(
-            disp.dispatch(&mut sched, lease, exec, &mut services),
+            disp.dispatch(&mut sched, lease, exec, &mut mem, &mut services),
             Ok(DispatchOutcome::Ready {
                 thread_id: GuestThreadId::from_raw(1)
             })

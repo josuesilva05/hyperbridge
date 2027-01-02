@@ -63,6 +63,7 @@ version = "0.1.0"
 dependencies = [
  "hyperbridge-core",
  "hyperbridge-diagnostics",
+ "hyperbridge-memory",
  "hyperbridge-scheduler",
 ]
 
@@ -125,6 +126,7 @@ dependencies = [
  "hyperbridge-host-win",
  "hyperbridge-memory",
  "hyperbridge-scheduler",
+ "hyperbridge-syscall",
 ]
 
 [[package]]
@@ -137,6 +139,11 @@ dependencies = [
 [[package]]
 name = "hyperbridge-syscall"
 version = "0.1.0"
+dependencies = [
+ "hyperbridge-core",
+ "hyperbridge-dispatcher",
+ "hyperbridge-memory",
+]
 
 [[package]]
 name = "hyperbridge-vfs"

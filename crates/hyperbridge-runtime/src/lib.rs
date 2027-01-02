@@ -128,9 +128,13 @@ impl Runtime {
         let mut execution = GuestExecution::new(thread_id, context);
         match executor.run_slice(&mut execution, &mut self.memory, TimeSlice::new(ticks)) {
             Ok(_) => {
-                let outcome =
-                    self.dispatcher
-                        .dispatch(&mut self.scheduler, lease, execution, services)?;
+                let outcome = self.dispatcher.dispatch(
+                    &mut self.scheduler,
+                    lease,
+                    execution,
+                    &mut self.memory,
+                    services,
+                )?;
                 Ok(Some(outcome))
             }
             Err(err) => {
@@ -247,6 +251,7 @@ mod tests {
                 _id: GuestThreadId,
                 request: SyscallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<SyscallDisposition, HostError> {
                 match request.number {
                     64 => Ok(SyscallDisposition::Complete {
@@ -268,6 +273,7 @@ mod tests {
                 _id: GuestThreadId,
                 _request: HostCallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
                 Err(HostError::new("test", "unsupported", "host call"))
             }
@@ -347,6 +353,7 @@ mod tests {
                 _id: GuestThreadId,
                 request: SyscallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<SyscallDisposition, HostError> {
                 match request.number {
                     93 => Ok(SyscallDisposition::Exit {
@@ -365,6 +372,7 @@ mod tests {
                 _id: GuestThreadId,
                 _request: HostCallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
                 Err(HostError::new("test", "unsupported", "host call"))
             }
@@ -442,6 +450,117 @@ mod tests {
         assert_eq!(runtime2.scheduler.state(tid2).unwrap(), ThreadState::Ready);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn minimal_kernel_write_and_exit_through_runtime() {
+        use hyperbridge_core::JitInstanceId;
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_syscall::MinimalKernel;
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x1000, 8192, PageProtection::ALL)
+            .unwrap();
+        runtime.memory.write_bytes(0x2000, b"hello").unwrap();
+        // movz x8,#64 ; movz x0,#1 ; movz x1,#0x2000 ; movz x2,#5 ; svc #0
+        // movz x8,#93 ; movz x0,#0 ; svc #0
+        for (i, w) in [
+            0xD280_0808u32,
+            0xD280_0020,
+            0xD284_0001,
+            0xD280_00A2,
+            0xD400_0001,
+            0xD280_0BA8,
+            0xD280_0000,
+            0xD400_0001,
+        ]
+        .iter()
+        .enumerate()
+        {
+            runtime.memory.write_u32(0x1000 + 4 * i as u64, *w).unwrap();
+        }
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(0x1000));
+        let mut kernel = MinimalKernel::new();
+        let mut executor = MiniStepExecutor;
+        let burst = runtime
+            .run_burst(
+                &mut executor,
+                JitInstanceId::from_raw(1),
+                64,
+                16,
+                &mut kernel,
+            )
+            .unwrap();
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 0
+            })
+        );
+        assert_eq!(kernel.stdout, b"hello");
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scheduler_dispatcher_stress_many_threads_round_robin() {
+        use hyperbridge_core::JitInstanceId;
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_syscall::MinimalKernel;
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x1000, 4096, PageProtection::ALL)
+            .unwrap();
+        // movz x9,#1 ; movz x10,#2 ; movz x8,#93 ; svc #0
+        // (os dois primeiros forçam múltiplas fatias; nop não é decodificado pelo spike)
+        for (i, w) in [0xD280_0029u32, 0xD280_004A, 0xD280_0BA8, 0xD400_0001]
+            .iter()
+            .enumerate()
+        {
+            runtime.memory.write_u32(0x1000 + 4 * i as u64, *w).unwrap();
+        }
+        let count = 24u64;
+        for i in 0..count {
+            let mut ctx = GuestCpuContext::with_pc(0x1000);
+            ctx.set_x0(i);
+            runtime.spawn_thread(ctx);
+        }
+        let mut kernel = MinimalKernel::new();
+        let mut executor = MiniStepExecutor;
+        let mut exited = 0u64;
+        let mut results: Vec<(GuestThreadId, i32)> = Vec::new();
+        // 4 instâncias em rodízio; ticks=2 garante TimesliceExpired antes do svc.
+        let mut rounds = 0u64;
+        while exited < count {
+            for slot in 1..=4u32 {
+                let inst = JitInstanceId::from_raw(slot);
+                if let Some(DispatchOutcome::Exited { thread_id, code }) = runtime
+                    .run_one_slice(&mut executor, inst, 2, &mut kernel)
+                    .unwrap()
+                {
+                    results.push((thread_id, code));
+                    exited += 1;
+                }
+            }
+            rounds += 1;
+            assert!(rounds < 1000, "threads não terminaram em 1000 rodadas");
+        }
+        // Cada thread saiu com o código = x0 inicial (0..count), sem duplicatas.
+        let mut codes: Vec<i32> = results.iter().map(|(_, c)| *c).collect();
+        codes.sort_unstable();
+        assert_eq!(codes, (0..count as i32).collect::<Vec<_>>());
+        for (thread_id, code) in &results {
+            assert_eq!(runtime.scheduler.reap(*thread_id).unwrap(), *code);
+        }
+        assert!(runtime.scheduler.ready_len() == 0);
+    }
+
     #[cfg(all(windows, feature = "dynarmic"))]
     #[test]
     fn static_elf_runs_on_real_dynarmic_to_exit() {
@@ -458,6 +577,7 @@ mod tests {
                 _id: GuestThreadId,
                 request: SyscallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<SyscallDisposition, HostError> {
                 match request.number {
                     93 => Ok(SyscallDisposition::Exit {
@@ -475,6 +595,7 @@ mod tests {
                 _id: GuestThreadId,
                 _request: HostCallRequest,
                 _ctx: &mut GuestCpuContext,
+                _memory: &mut hyperbridge_memory::GuestMemory,
             ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
                 Err(HostError::new("test", "unsupported", "host call"))
             }

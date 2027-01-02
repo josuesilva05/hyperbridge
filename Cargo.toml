@@ -54,3 +54,4 @@ hyperbridge-scheduler = { path = "crates/hyperbridge-scheduler" }
 hyperbridge-dispatcher = { path = "crates/hyperbridge-dispatcher" }
 hyperbridge-diagnostics = { path = "crates/hyperbridge-diagnostics" }
 hyperbridge-elf = { path = "crates/hyperbridge-elf" }
+hyperbridge-syscall = { path = "crates/hyperbridge-syscall" }
