@@ -74,6 +74,8 @@ pub const NR_SOCKET: u64 = 198;
 pub const NR_SOCKETPAIR: u64 = 199;
 pub const NR_SENDTO: u64 = 206;
 pub const NR_RECVFROM: u64 = 207;
+pub const NR_SENDMSG: u64 = 211;
+pub const NR_RECVMSG: u64 = 212;
 pub const NR_SETSOCKOPT: u64 = 208;
 pub const NR_GETSOCKOPT: u64 = 209;
 pub const NR_SHUTDOWN: u64 = 210;
@@ -225,6 +227,15 @@ struct PipeState {
     write_waiters: Vec<u64>,
 }
 
+/// Destino de um `recvmsg` (scatter pelos iovecs + controle no msghdr).
+#[derive(Debug, Clone)]
+struct RecvMsgTarget {
+    msg_ptr: u64,
+    iovs: Vec<(u64, u64)>,
+    /// Canal (pipe) de onde vem o controle `SCM_RIGHTS` pendente.
+    chan: u64,
+}
+
 /// Operação de pipe bloqueada, por tid lógico.
 #[derive(Debug)]
 enum PendingPipeOp {
@@ -234,6 +245,8 @@ enum PendingPipeOp {
         /// Leitura de datagrama (socket SOCK_DGRAM): buffer tem frames
         /// `[len u32][payload]`.
         framed: bool,
+        /// Se for `recvmsg`: entrega espalhada nos iovecs + controle.
+        msg: Option<RecvMsgTarget>,
     },
     Write {
         remaining: Vec<u8>,
@@ -684,6 +697,8 @@ pub struct MinimalKernel {
     pending_accept_ops: BTreeMap<u64, PendingAccept>,
     /// Nome de thread (`prctl(PR_SET_NAME)`), por tid lógico; padrão "probe".
     thread_names: BTreeMap<u64, String>,
+    /// Controle pendente por canal (fds enviados via `SCM_RIGHTS` em sendmsg).
+    ancillary: BTreeMap<u64, VecDeque<Vec<i32>>>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -849,6 +864,7 @@ impl MinimalKernel {
             unix_bindings: BTreeMap::new(),
             pending_accept_ops: BTreeMap::new(),
             thread_names: BTreeMap::new(),
+            ancillary: BTreeMap::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -1298,8 +1314,12 @@ impl MinimalKernel {
                 Some(p) => p.read_waiters.remove(0),
                 None => return,
             };
-            let Some(PendingPipeOp::Read { buf, count, framed }) =
-                self.pending_pipe_ops.remove(&logical)
+            let Some(PendingPipeOp::Read {
+                buf,
+                count,
+                framed,
+                msg,
+            }) = self.pending_pipe_ops.remove(&logical)
             else {
                 continue;
             };
@@ -1309,12 +1329,21 @@ impl MinimalKernel {
             if framed && p.buf.len() < 4 && p.writers > 0 {
                 // Frame ainda incompleto: devolve o waiter para a frente.
                 p.read_waiters.insert(0, logical);
-                self.pending_pipe_ops
-                    .insert(logical, PendingPipeOp::Read { buf, count, framed });
+                self.pending_pipe_ops.insert(
+                    logical,
+                    PendingPipeOp::Read {
+                        buf,
+                        count,
+                        framed,
+                        msg,
+                    },
+                );
                 return;
             }
             let (tmp, n) = Self::pipe_take_data(p, count, framed);
-            let rv = if n > 0 && write_guest(memory, buf, &tmp).is_err() {
+            let rv = if let Some(target) = &msg {
+                self.deliver_recvmsg(&tmp, target, memory)
+            } else if n > 0 && write_guest(memory, buf, &tmp).is_err() {
                 -(EFAULT as i64)
             } else {
                 n as i64
@@ -1516,8 +1545,15 @@ impl MinimalKernel {
             if nonblock {
                 return err(EAGAIN);
             }
-            self.pending_pipe_ops
-                .insert(logical, PendingPipeOp::Read { buf, count, framed });
+            self.pending_pipe_ops.insert(
+                logical,
+                PendingPipeOp::Read {
+                    buf,
+                    count,
+                    framed,
+                    msg: None,
+                },
+            );
             p.read_waiters.push(logical);
             return SyscallDisposition::Block {
                 token: PendingOpId::from_raw(logical),
@@ -1529,6 +1565,325 @@ impl MinimalKernel {
         }
         self.pipe_serve_writers(pipe_id);
         ok(n as u64)
+    }
+
+    /// `recvmsg`: como `pipe_read_pipe`, mas entrega nos iovecs do msghdr via
+    /// `deliver_recvmsg` (inclusive quando acorda de um bloqueio).
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_read_pipe_msg(
+        &mut self,
+        thread_id: GuestThreadId,
+        pipe_id: u64,
+        nonblock: bool,
+        framed: bool,
+        max_len: usize,
+        target: RecvMsgTarget,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let Some(p) = self.pipes.get_mut(&pipe_id) else {
+            return err(EBADF);
+        };
+        let avail = if framed {
+            p.buf.len() >= 4
+        } else {
+            !p.buf.is_empty()
+        };
+        if !avail {
+            if p.writers == 0 && (!framed || p.buf.len() < 4) {
+                let rv = self.deliver_recvmsg(&[], &target, memory);
+                return ok(rv as u64);
+            }
+            if nonblock {
+                return err(EAGAIN);
+            }
+            self.pending_pipe_ops.insert(
+                logical,
+                PendingPipeOp::Read {
+                    buf: 0,
+                    count: max_len,
+                    framed,
+                    msg: Some(target),
+                },
+            );
+            p.read_waiters.push(logical);
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
+        }
+        let (tmp, _n) = Self::pipe_take_data(p, max_len, framed);
+        let rv = self.deliver_recvmsg(&tmp, &target, memory);
+        self.pipe_serve_writers(pipe_id);
+        ok(rv as u64)
+    }
+
+    /// Espalha `data` nos iovecs do `msghdr` do guest, converte fds pendentes
+    /// do canal (`SCM_RIGHTS`) em fds novos e atualiza `msg_flags`/
+    /// `msg_controllen`. Devolve a quantidade de bytes entregue (ou -EFAULT).
+    fn deliver_recvmsg(
+        &mut self,
+        data: &[u8],
+        target: &RecvMsgTarget,
+        memory: &mut GuestMemory,
+    ) -> i64 {
+        let mut off = 0usize;
+        for &(base, len) in &target.iovs {
+            if off >= data.len() {
+                break;
+            }
+            let take = (len as usize).min(data.len() - off);
+            if take > 0 && write_guest(memory, base, &data[off..off + take]).is_err() {
+                return -(EFAULT as i64);
+            }
+            off += take;
+        }
+        let mut mh = [0u8; 56];
+        if read_guest(memory, target.msg_ptr, &mut mh).is_err() {
+            return -(EFAULT as i64);
+        }
+        let ctrl_ptr = u64::from_le_bytes(mh[32..40].try_into().unwrap());
+        let ctrl_len = u64::from_le_bytes(mh[40..48].try_into().unwrap()) as usize;
+        let mut flags: i32 = 0;
+        let mut written_ctrl = 0usize;
+        let sent = self
+            .ancillary
+            .get_mut(&target.chan)
+            .and_then(|q| q.pop_front());
+        if let Some(fds) = sent {
+            let mut newfds: Vec<i32> = Vec::new();
+            for sent_fd in fds {
+                let Some(of) = self.files.get(&(sent_fd as u64)) else {
+                    continue;
+                };
+                let Ok(clone) = of.try_clone() else {
+                    continue;
+                };
+                self.note_dup(&clone);
+                let nfd = self.next_fd;
+                self.next_fd += 1;
+                self.files.insert(nfd, clone);
+                newfds.push(nfd as i32);
+            }
+            let need = 16 + 4 * newfds.len();
+            if ctrl_ptr != 0 && ctrl_len >= need {
+                let mut buf = vec![0u8; (need + 7) & !7];
+                buf[0..8].copy_from_slice(&(need as u64).to_le_bytes());
+                buf[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+                buf[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+                for (i, fd) in newfds.iter().enumerate() {
+                    buf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
+                }
+                if write_guest(memory, ctrl_ptr, &buf).is_err() {
+                    return -(EFAULT as i64);
+                }
+                written_ctrl = need;
+            } else if need > 0 {
+                flags |= 0x8; // MSG_CTRUNC
+            }
+        }
+        let _ = write_guest(memory, target.msg_ptr + 48, &flags.to_le_bytes());
+        let _ = write_guest(
+            memory,
+            target.msg_ptr + 40,
+            &(written_ctrl as u64).to_le_bytes(),
+        );
+        off as i64
+    }
+
+    /// `sendmsg(fd, msg, flags)`: iovecs + controle `SCM_RIGHTS` (fds
+    /// enviados). `msg_name` em dgram entrega direto no socket vinculado.
+    fn sendmsg(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd, msg_ptr) = (a[0], a[1]);
+        let (id, datagram, _nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let mut mh = [0u8; 56];
+        if read_guest(memory, msg_ptr, &mut mh).is_err() {
+            return err(EFAULT);
+        }
+        let name_ptr = u64::from_le_bytes(mh[0..8].try_into().unwrap());
+        let namelen = u32::from_le_bytes(mh[8..12].try_into().unwrap()) as u64;
+        let iov_ptr = u64::from_le_bytes(mh[16..24].try_into().unwrap());
+        let iovlen = u64::from_le_bytes(mh[24..32].try_into().unwrap()).min(64) as usize;
+        let ctrl_ptr = u64::from_le_bytes(mh[32..40].try_into().unwrap());
+        let ctrl_len = u64::from_le_bytes(mh[40..48].try_into().unwrap()).min(4096) as usize;
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..iovlen {
+            let base = iov_ptr + (i as u64) * 16;
+            let Some(b) = read_guest_u64(memory, base).ok() else {
+                return err(EFAULT);
+            };
+            let Some(l) = read_guest_u64(memory, base + 8).ok() else {
+                return err(EFAULT);
+            };
+            let take = (l as usize).min(MAX_IO_BYTES.saturating_sub(data.len()));
+            if take == 0 {
+                continue;
+            }
+            let start = data.len();
+            data.resize(start + take, 0);
+            if read_guest(memory, b, &mut data[start..]).is_err() {
+                return err(EFAULT);
+            }
+        }
+        let mut sent_fds: Vec<i32> = Vec::new();
+        if ctrl_ptr != 0 && ctrl_len >= 16 {
+            let mut cbuf = vec![0u8; ctrl_len];
+            if read_guest(memory, ctrl_ptr, &mut cbuf).is_err() {
+                return err(EFAULT);
+            }
+            let mut off = 0usize;
+            while off + 16 <= cbuf.len() {
+                let clen = u64::from_le_bytes(cbuf[off..off + 8].try_into().unwrap()) as usize;
+                let level = i32::from_le_bytes(cbuf[off + 8..off + 12].try_into().unwrap());
+                let ty = i32::from_le_bytes(cbuf[off + 12..off + 16].try_into().unwrap());
+                if clen < 16 || off + clen > cbuf.len() {
+                    break;
+                }
+                if level == 1 && ty == 1 {
+                    let n = (clen - 16) / 4;
+                    for k in 0..n {
+                        sent_fds.push(i32::from_le_bytes(
+                            cbuf[off + 16 + k * 4..off + 20 + k * 4].try_into().unwrap(),
+                        ));
+                    }
+                }
+                off += (clen + 7) & !7;
+            }
+        }
+        let len = data.len();
+        if datagram && name_ptr != 0 {
+            match Self::read_sockaddr_key(memory, name_ptr, namelen) {
+                Ok(Some(key)) => {
+                    let Some(&tid) = self.unix_bindings.get(&key) else {
+                        return err(ENOENT);
+                    };
+                    let Some(tst) = self.sockets.get(&tid) else {
+                        return err(ENOENT);
+                    };
+                    if !tst.datagram || tst.rx_pipe == 0 {
+                        return err(ECONNREFUSED);
+                    }
+                    let rx = tst.rx_pipe;
+                    if len + 4 > PIPE_CAP {
+                        return err(EMSGSIZE);
+                    }
+                    let Some(p) = self.pipes.get_mut(&rx) else {
+                        return err(ECONNREFUSED);
+                    };
+                    if p.readers == 0 {
+                        return err(ECONNREFUSED);
+                    }
+                    if len + 4 > PIPE_CAP.saturating_sub(p.buf.len()) {
+                        return err(EAGAIN);
+                    }
+                    for b in (len as u32).to_le_bytes() {
+                        p.buf.push_back(b);
+                    }
+                    for &b in &data {
+                        p.buf.push_back(b);
+                    }
+                    if !sent_fds.is_empty() {
+                        self.ancillary.entry(rx).or_default().push_back(sent_fds);
+                    }
+                    self.pipe_serve_readers(rx, memory);
+                    self.notify_pollers(memory);
+                    return ok(len as u64);
+                }
+                Ok(None) => {}
+                Err(e) => return err(e),
+            }
+        }
+        let tx = self.sockets.get(&id).map(|s| s.tx_pipe).unwrap_or(0);
+        let pushed = if !sent_fds.is_empty() && tx != 0 {
+            self.ancillary
+                .entry(tx)
+                .or_default()
+                .push_back(sent_fds.clone());
+            true
+        } else {
+            false
+        };
+        let d = self.socket_write(thread_id, fd, data, memory);
+        if pushed {
+            if let SyscallDisposition::Complete { return_value } = &d {
+                if (*return_value as i64) < 0 {
+                    if let Some(q) = self.ancillary.get_mut(&tx) {
+                        q.pop_back();
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    /// `recvmsg(fd, msg, flags)`: leitura com scatter nos iovecs e recepção de
+    /// `SCM_RIGHTS` (fds enviados viram fds novos no receptor).
+    fn recvmsg(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd, msg_ptr) = (a[0], a[1]);
+        let (id, datagram, nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let Some(st) = self.sockets.get(&id) else {
+            return err(EBADF);
+        };
+        let (rx, read_closed) = (st.rx_pipe, st.read_closed);
+        let mut mh = [0u8; 56];
+        if read_guest(memory, msg_ptr, &mut mh).is_err() {
+            return err(EFAULT);
+        }
+        let iov_ptr = u64::from_le_bytes(mh[16..24].try_into().unwrap());
+        let iovlen = u64::from_le_bytes(mh[24..32].try_into().unwrap()).min(64) as usize;
+        let mut iovs: Vec<(u64, u64)> = Vec::new();
+        let mut total = 0u64;
+        for i in 0..iovlen {
+            let base = iov_ptr + (i as u64) * 16;
+            let Some(b) = read_guest_u64(memory, base).ok() else {
+                return err(EFAULT);
+            };
+            let Some(l) = read_guest_u64(memory, base + 8).ok() else {
+                return err(EFAULT);
+            };
+            let take = l.min((MAX_IO_BYTES as u64).saturating_sub(total));
+            iovs.push((b, take));
+            total += take;
+        }
+        if read_closed {
+            let _ = write_guest(memory, msg_ptr + 40, &0u64.to_le_bytes());
+            let _ = write_guest(memory, msg_ptr + 48, &0i32.to_le_bytes());
+            return ok(0);
+        }
+        if rx == 0 {
+            return err(ENOTCONN);
+        }
+        let target = RecvMsgTarget {
+            msg_ptr,
+            iovs,
+            chan: rx,
+        };
+        let d = self.pipe_read_pipe_msg(
+            thread_id,
+            rx,
+            nonblock,
+            datagram,
+            total as usize,
+            target,
+            memory,
+        );
+        self.notify_pollers(memory);
+        d
     }
 
     fn pipe_write(
@@ -4517,6 +4872,8 @@ impl MinimalKernel {
             NR_SOCKETPAIR => self.socketpair(a, memory),
             NR_SENDTO => self.sendto(thread_id, a, memory),
             NR_RECVFROM => self.recvfrom(thread_id, a, memory),
+            NR_SENDMSG => self.sendmsg(thread_id, a, memory),
+            NR_RECVMSG => self.recvmsg(thread_id, a, memory),
             NR_SETSOCKOPT => ok(0),
             NR_GETSOCKOPT => self.getsockopt(a, memory),
             NR_SHUTDOWN => self.shutdown(a[0], a[1], memory),
@@ -5897,5 +6254,107 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ESRCH as i64)
         );
+    }
+
+    #[test]
+    fn sendmsg_recvmsg_scm_rights_and_blocking_recv() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // socketpair stream em 0x10c0 -> fds 3,4; pipe2 em 0x10d0 -> 5,6.
+        let req = SyscallRequest::new(NR_SOCKETPAIR, [1, 1, 0, 0x10c0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (sv0, sv1) = (
+            mem.read_u32(0x10c0).unwrap() as u64,
+            mem.read_u32(0x10c4).unwrap() as u64,
+        );
+        let req = SyscallRequest::new(NR_PIPE2, [0x10d0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (pr, pw) = (
+            mem.read_u32(0x10d0).unwrap() as u64,
+            mem.read_u32(0x10d4).unwrap() as u64,
+        );
+        // msghdr de envio em 0x1000: iov 0x1040 -> 0x1060 ("a"),
+        // controle 0x1080 (SCM_RIGHTS com pw).
+        mem.write_bytes(0x1060, b"a").unwrap();
+        mem.write_bytes(0x1040, &0x1060u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1048, &1u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1080, &20u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1088, &1i32.to_le_bytes()).unwrap();
+        mem.write_bytes(0x108c, &1i32.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1090, &(pw as u32).to_le_bytes()).unwrap();
+        let mut mh = [0u8; 56];
+        mh[16..24].copy_from_slice(&0x1040u64.to_le_bytes());
+        mh[24..32].copy_from_slice(&1u64.to_le_bytes());
+        mh[32..40].copy_from_slice(&0x1080u64.to_le_bytes());
+        mh[40..48].copy_from_slice(&24u64.to_le_bytes());
+        mem.write_bytes(0x1000, &mh).unwrap();
+        let req = SyscallRequest::new(NR_SENDMSG, [sv0, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+
+        // msghdr de recepcao em 0x1100: iov 0x1140 -> 0x1160, controle 0x1180.
+        mem.write_bytes(0x1100, &[0u8; 56]).unwrap();
+        mem.write_bytes(0x1140, &0x1160u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1148, &16u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1100 + 16, &0x1140u64.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1100 + 24, &1u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1100 + 32, &0x1180u64.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1100 + 40, &64u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RECVMSG, [sv1, 0x1100, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let mut b = [0u8; 1];
+        mem.read_bytes(0x1160, &mut b).unwrap();
+        assert_eq!(b[0], b'a');
+        assert_eq!(mem.read_u64(0x1100 + 40).unwrap(), 20);
+        assert_eq!(mem.read_u64(0x1180).unwrap(), 20);
+        assert_eq!(mem.read_u32(0x1188).unwrap(), 1);
+        assert_eq!(mem.read_u32(0x118c).unwrap(), 1);
+        let newfd = mem.read_u32(0x1190).unwrap() as u64;
+        assert!(newfd >= 7 && newfd != pw);
+        // O fd recebido aponta para a mesma ponta de escrita do pipe.
+        mem.write_bytes(0x1064, b"z").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [newfd, 0x1064, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let req = SyscallRequest::new(NR_READ, [pr, 0x1068, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        mem.read_bytes(0x1068, &mut b).unwrap();
+        assert_eq!(b[0], b'z');
+
+        // recvmsg bloqueante (sem controle): acorda com os dados nos iovecs.
+        let req = SyscallRequest::new(NR_SOCKETPAIR, [1, 1, 0, 0x10e0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (sa, sb) = (
+            mem.read_u32(0x10e0).unwrap() as u64,
+            mem.read_u32(0x10e4).unwrap() as u64,
+        );
+        mem.write_bytes(0x1200, &[0u8; 56]).unwrap();
+        mem.write_bytes(0x1240, &0x1260u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1248, &8u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1200 + 16, &0x1240u64.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1200 + 24, &1u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RECVMSG, [sb, 0x1200, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // sendmsg "b" sem controle da tid 2 (msghdr 0x1400, iovec 0x1440,
+        // dados 0x1450 — sem sobrepor o msghdr).
+        mem.write_bytes(0x1450, b"b").unwrap();
+        mem.write_bytes(0x1400, &[0u8; 56]).unwrap();
+        mem.write_bytes(0x1440, &0x1450u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1448, &1u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1400 + 16, &0x1440u64.to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1400 + 24, &1u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SENDMSG, [sa, 0x1400, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(1));
+        mem.read_bytes(0x1260, &mut b).unwrap();
+        assert_eq!(b[0], b'b');
     }
 }

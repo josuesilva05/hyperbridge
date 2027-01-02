@@ -1105,6 +1105,40 @@ fn sig2_probe_checks_masks_pending_kill_and_altstack() {
 }
 
 #[test]
+fn scm_probe_sends_and_receives_fds_with_sendmsg_recvmsg() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // sendmsg/recvmsg com SCM_RIGHTS (1 e 2 fds), scatter/gather por iovecs,
+    // controle por mensagem (stream e dgram), sem vazar entre mensagens.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/scm_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 33
+        }),
+        "scm probe deveria sair com 33 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"scm ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

@@ -386,6 +386,29 @@ lida de volta pode ter bits além dos pedidos; e o bionic já instala uma
 pilha alternativa padrão na main thread no startup (logo `sigaltstack(NULL,
 &old)` devolve `ss_flags = 0`, não `SS_DISABLE`).
 
+Vigésimo quarto teste (`scm_probe_aarch64.elf`): **`sendmsg`/`recvmsg` com
+`SCM_RIGHTS`** (passagem de file descriptors por sockets AF_UNIX). Kernel
+ganhou `sendmsg` (211) e `recvmsg` (212): leitura de `struct msghdr` arm64 (56
+bytes: `msg_name`, `msg_namelen`, `msg_iov`, `msg_iovlen`, `msg_control`,
+`msg_controllen`, `msg_flags`), iovecs para envio e recepção (scatter/gather
+até 1 MiB), parsing de `cmsghdr` (`SOL_SOCKET`/`SCM_RIGHTS`, vários fds por
+cmsg) e uma fila `ancillary: channel(pipe_id) -> VecDeque<Vec<i32>>` com os
+fds enviados por mensagem. No `recvmsg` cada fd enviado é duplicado
+(`try_clone` + `note_dup`, como um `dup`) para um fd novo no receptor e o
+`cmsghdr` é reconstruído no buffer de controle (sem espaço → `MSG_CTRUNC`);
+`msg_controllen`/`msg_flags` são atualizados no `msghdr` do guest. Leituras
+bloqueantes de `recvmsg` guardam o alvo (`RecvMsgTarget`: `msg_ptr`, iovecs,
+canal) no `PendingPipeOp::Read` e o `pipe_serve_readers` faz a entrega
+espalhada + controle ao acordar (mesmo caminho de datagramas framed). No
+`sendmsg`, `msg_name` em dgram entrega direto no rx do socket vinculado
+(`unix_bindings`). O probe cobre: stream com 1 fd (`/system/build.prop` lido
+pelo fd recebido via `pread`, comparado ao original), stream sem controle
+(`msg_controllen == 0`), dgram com fd da ponta de escrita de um pipe (escrita
+no fd recebido chega na leitura) e mensagem seguinte sem herdar controle,
+scatter/gather com 2 iovecs no envio e 2 na recepção, e 2 fds num único cmsg
+→ `"scm ok\n"`, exit 33 (~379 fatias, `unsupported: []`). +1 teste unitário
+no kernel (inclui `recvmsg` bloqueante acordado por `sendmsg`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
