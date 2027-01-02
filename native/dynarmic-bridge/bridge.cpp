@@ -133,7 +133,8 @@ struct HbExclusiveMonitor {
 
 extern "C" {
 
-HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monitor, size_t processor_id) {
+HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monitor, size_t processor_id,
+                     void** page_table, size_t page_table_bits) {
     auto hb = std::make_unique<HbJit>();
     hb->callbacks.mem = static_cast<uint8_t*>(mem_base);
     hb->callbacks.mem_size = mem_size;
@@ -144,6 +145,16 @@ HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monito
     conf.global_monitor = monitor ? &monitor->monitor : nullptr;
     conf.tpidr_el0 = &hb->callbacks.tpidr_el0;
     conf.enable_cycle_counting = true;
+    if (page_table != nullptr && page_table_bits >= 12) {
+        // Fastmem por page table: hits viram acesso direto [page + off];
+        // nulos/misalinhados/fora do espaço caem nos callbacks.
+        conf.page_table = page_table;
+        conf.separate_page_table_for_writes = true;
+        conf.page_table_address_space_bits = page_table_bits;
+        conf.silently_mirror_page_table = false;
+        conf.detect_misaligned_access_via_page_table = 0xF8; // 8|16|32|64|128
+        conf.recompile_on_fastmem_failure = true;
+    }
 
     hb->monitor = monitor;
     hb->jit = std::make_unique<Dynarmic::A64::Jit>(conf);

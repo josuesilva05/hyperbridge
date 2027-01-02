@@ -6,7 +6,12 @@ callbacks de memória/SVC e conversão de contexto.
 
 ## API mínima a expor
 
-- `hb_jit_create(config) -> *mut Jit`
+Assinatura atual em `hb_dynarmic_bridge.h` (`hb_jit_create(mem_base, mem_size,
+monitor, processor_id, page_table, page_table_bits)`; ver `bridge.cpp`):
+
+- `hb_jit_create(...) -> *mut Jit` — `page_table` (2 tabelas contíguas:
+  leitura + escrita) dá fastmem direto ao JIT (`[página_host + off]`);
+  entrada nula/fora do espaço/misalinhada cai nos callbacks do buffer.
 - `hb_jit_destroy(*mut Jit)`
 - `hb_jit_load_context(jit, *const GuestCpuContext)`
 - `hb_jit_save_context(jit, *mut GuestCpuContext)`
@@ -75,6 +80,8 @@ cargo test -p hyperbridge-cpu --features dynarmic --target x86_64-pc-windows-gnu
 ```
 
 O executor (`DynarmicExecutor`) sincroniza `GuestMemory` ↔ buffer plano
-por fatia; monitor exclusivo global via `DynarmicMonitor`. Limitação do
-spike: buffer plano cobre vaddrs até 256 MiB; a integração final usa a
-região fastmem (offset = vaddr) em vez de cópia por fatia.
+alinhado a 4 KB por fatia e deriva a page table leitura/escrita (2^30 de
+espaço, `silently_mirror=false`) da `GuestMemory`; monitor exclusivo
+global via `DynarmicMonitor`. Limitação do spike: buffer plano cobre
+vaddrs até 256 MiB; a integração final usa a região fastmem
+(`sync_in`/`sync_out`) em vez de cópia por fatia.

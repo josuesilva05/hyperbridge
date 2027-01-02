@@ -47,8 +47,8 @@ int main() {
     put32(mem.data(), 0x1014, 0x14000000);
 
     HbExclusiveMonitor* monitor = hb_exclusive_monitor_create(2);
-    HbJit* a = hb_jit_create(mem.data(), MEM_SIZE, monitor, 0);
-    HbJit* b = hb_jit_create(mem.data(), MEM_SIZE, monitor, 1);
+    HbJit* a = hb_jit_create(mem.data(), MEM_SIZE, monitor, 0, nullptr, 0);
+    HbJit* b = hb_jit_create(mem.data(), MEM_SIZE, monitor, 1, nullptr, 0);
     CHECK(hb_jit_monitor_ptr(a) == hb_jit_monitor_ptr(b) && hb_jit_monitor_ptr(a) != nullptr,
           "A e B compartilham o ExclusiveMonitor global");
 

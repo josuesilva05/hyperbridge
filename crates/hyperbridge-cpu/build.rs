@@ -18,6 +18,12 @@ fn run() {
     let bridge_cpp = root.join("../../native/dynarmic-bridge/bridge.cpp");
     let dynarmic_src = root.join("../../third_party/dynarmic/src");
     let externals = root.join("../../third_party/dynarmic/externals");
+    println!("cargo:rerun-if-changed={}", bridge_cpp.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("../../native/dynarmic-bridge/hb_dynarmic_bridge.h")
+            .display()
+    );
 
     let mut cmd = cc::Build::new();
     cmd.cpp(true)
