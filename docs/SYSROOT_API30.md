@@ -95,6 +95,12 @@ o executor liga `ignore_top_byte` no Dynarmic (page table ignora o top byte,
 como o hardware), os callbacks da bridge mascaram o endereço e o kernel aplica
 `untag` nas syscalls.
 
+Terceiro teste (`dyn_multi_probe_aarch64.elf`): **DT_NEEDED múltiplos**
+(`libc.so`, `libm.so`, `libdl.so`, `liblog.so`) — chama `sin(0.0)` da libm,
+`dlopen("libz.so", RTLD_NOW)` + `dlsym("zlibVersion")` da libdl (carrega a
+`libz.so` em runtime, chama a função resolvida por `blr`), imprime a versão
+(`"1.2.11"`) e sai com 11 (~412 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

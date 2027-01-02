@@ -286,3 +286,41 @@ fn linker64_loads_libc_probe_using_malloc_write_exit() {
         out.unsupported
     );
 }
+
+#[test]
+fn linker64_loads_multi_needed_probe_with_dlopen() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // DT_NEEDED: libc.so, libm.so, libdl.so, liblog.so; chama sin() da libm,
+    // dlopen("libz.so") + dlsym("zlibVersion") via libdl, imprime a versão e
+    // sai com 11 (98/97/96 = falha em sin/dlopen/dlsym).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dyn_multi_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    eprintln!(
+        "slices={} exit={:?} stdout={stdout:?}",
+        out.slices, out.exit_code
+    );
+
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 11
+        }),
+        "probe multi-NEEDED deveria sair com 11 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert!(
+        !stdout.is_empty() && stdout.contains('.') && stdout.len() < 40,
+        "zlibVersion() deveria imprimir a versão (ex.: 1.2.x), veio {stdout:?}"
+    );
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
