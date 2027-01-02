@@ -8,6 +8,11 @@ repository.workspace = true
 [features]
 dynarmic = ["hyperbridge-cpu/dynarmic"]
 
+[[example]]
+name = "run_static"
+path = "examples/run_static.rs"
+required-features = ["dynarmic"]
+
 [dependencies]
 hyperbridge-core = { workspace = true }
 hyperbridge-host-win = { workspace = true }
