@@ -234,7 +234,17 @@ struct SigAction {
 
 /// Magic no início do frame de sinal na pilha do guest (`"HBSIGFRM"`).
 const SIG_FRAME_MAGIC: u64 = 0x4842_5349_4746_524D;
-const SIG_FRAME_SIZE: u64 = 0x200;
+const SIG_FRAME_SIZE: u64 = 0x1400;
+/// Offsets dentro do frame de sinal (a partir do SP do frame).
+/// 0x000..0x200: contexto compacto do kernel (magic, regs, sp, pc, pcl,
+/// fpcr/fpsr); 0x180..0x200: `siginfo_t`; 0x200..0x13D0: `ucontext_t` do
+/// bionic/Linux arm64 (`uc_mcontext` em +176; mcontext: fault_address +0,
+/// regs[31] +8, sp +256, pc +264, pstate +272, fpsimd em __reserved +288).
+const SIG_UCONTEXT_OFF: u64 = 0x200;
+const SIG_UCONTEXT_MCONTEXT: usize = 176;
+const SIG_UCONTEXT_SIZE: usize = 4560;
+const FPSIMD_MAGIC: u32 = 0x4650_8001;
+const FPSIMD_CONTEXT_SIZE: u32 = 0x210;
 /// `SA_ONSTACK`: entrega na pilha alternativa (`sigaltstack`).
 const SA_ONSTACK: u64 = 0x0800_0000;
 /// Flags de `stack_t`.
@@ -6241,6 +6251,41 @@ impl MinimalKernel {
         frame[272..276].copy_from_slice(&saved.nzcv.to_le_bytes());
         frame[276..280].copy_from_slice(&saved.fpcr.to_le_bytes());
         frame[280..284].copy_from_slice(&saved.fpsr.to_le_bytes());
+        // ucontext_t do bionic/Linux (layout fixo; ver comentário do
+        // SIG_UCONTEXT_OFF). O handler pode inspecionar/alterar uc_mcontext
+        // (regs/sp/pc/pstate); rt_sigreturn restaura de lá.
+        let uco = SIG_UCONTEXT_OFF as usize;
+        debug_assert!(uco + SIG_UCONTEXT_SIZE <= frame.len());
+        // uc_stack: pilha alternativa registrada (ou SS_DISABLE).
+        if let Some(&(asp, asize, _)) = self.sig_altstacks.get(&logical) {
+            frame[uco + 16..uco + 24].copy_from_slice(&asp.to_le_bytes());
+            frame[uco + 32..uco + 40].copy_from_slice(&asize.to_le_bytes());
+        } else {
+            frame[uco + 24..uco + 28].copy_from_slice(&SS_DISABLE.to_le_bytes());
+        }
+        // uc_sigmask (máscara atual da thread).
+        let cur_mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
+        frame[uco + 40..uco + 48].copy_from_slice(&cur_mask.to_le_bytes());
+        // uc_mcontext.
+        let mc = uco + SIG_UCONTEXT_MCONTEXT;
+        frame[mc..mc + 8].copy_from_slice(&fault_addr.unwrap_or(0).to_le_bytes());
+        for (i, reg) in saved.x.iter().enumerate() {
+            let off = mc + 8 + i * 8;
+            frame[off..off + 8].copy_from_slice(&reg.to_le_bytes());
+        }
+        frame[mc + 256..mc + 264].copy_from_slice(&saved.sp.to_le_bytes());
+        frame[mc + 264..mc + 272].copy_from_slice(&saved.pc.to_le_bytes());
+        frame[mc + 272..mc + 280].copy_from_slice(&(saved.nzcv as u64).to_le_bytes());
+        // __reserved: registro fpsimd_context (fpsr/fpcr + v0..v31) + terminador.
+        let res = mc + 288;
+        frame[res..res + 4].copy_from_slice(&FPSIMD_MAGIC.to_le_bytes());
+        frame[res + 4..res + 8].copy_from_slice(&FPSIMD_CONTEXT_SIZE.to_le_bytes());
+        frame[res + 8..res + 12].copy_from_slice(&saved.fpsr.to_le_bytes());
+        frame[res + 12..res + 16].copy_from_slice(&saved.fpcr.to_le_bytes());
+        for (i, vreg) in saved.v.iter().enumerate() {
+            let off = res + 16 + i * 16;
+            frame[off..off + 16].copy_from_slice(&vreg.to_le_bytes());
+        }
         if write_guest(memory, frame_sp, &frame).is_err() {
             return SigDelivery::Ignored;
         }
@@ -6290,7 +6335,11 @@ impl MinimalKernel {
         context.pc = act.handler;
         context.x[30] = restorer;
         context.x[1] = if sa_siginfo { frame_sp + 0x180 } else { 0 };
-        context.x[2] = if sa_siginfo { frame_sp + 0x1c0 } else { 0 };
+        context.x[2] = if sa_siginfo {
+            frame_sp + SIG_UCONTEXT_OFF
+        } else {
+            0
+        };
         if fault_addr.is_some() {
             // Falta síncrona: o handler recebe o nº do sinal em x0 (o
             // dispatcher não passa por `SyscallDisposition::Complete`).
@@ -6922,14 +6971,29 @@ impl MinimalKernel {
         if u64::from_le_bytes(frame[0..8].try_into().unwrap()) != SIG_FRAME_MAGIC {
             return err(EINVAL);
         }
+        // Restaura do uc_mcontext do ucontext (o handler pode ter alterado
+        // regs/sp/pc/pstate para pular uma instrução que faltou etc.).
+        // fpcr/fpsr vêm do fpsimd_context em __reserved (ou do frame compacto).
+        let mc = SIG_UCONTEXT_OFF as usize + SIG_UCONTEXT_MCONTEXT;
         for (i, reg) in context.x.iter_mut().enumerate() {
-            *reg = u64::from_le_bytes(frame[8 + i * 8..16 + i * 8].try_into().unwrap());
+            let off = mc + 8 + i * 8;
+            *reg = u64::from_le_bytes(frame[off..off + 8].try_into().unwrap());
         }
-        context.sp = u64::from_le_bytes(frame[256..264].try_into().unwrap());
-        context.pc = u64::from_le_bytes(frame[264..272].try_into().unwrap());
-        context.nzcv = u32::from_le_bytes(frame[272..276].try_into().unwrap());
-        context.fpcr = u32::from_le_bytes(frame[276..280].try_into().unwrap());
-        context.fpsr = u32::from_le_bytes(frame[280..284].try_into().unwrap());
+        context.sp = u64::from_le_bytes(frame[mc + 256..mc + 264].try_into().unwrap());
+        context.pc = u64::from_le_bytes(frame[mc + 264..mc + 272].try_into().unwrap());
+        context.nzcv = u64::from_le_bytes(frame[mc + 272..mc + 280].try_into().unwrap()) as u32;
+        let res = mc + 288;
+        if u32::from_le_bytes(frame[res..res + 4].try_into().unwrap()) == FPSIMD_MAGIC {
+            context.fpsr = u32::from_le_bytes(frame[res + 8..res + 12].try_into().unwrap());
+            context.fpcr = u32::from_le_bytes(frame[res + 12..res + 16].try_into().unwrap());
+            for (i, vreg) in context.v.iter_mut().enumerate() {
+                let off = res + 16 + i * 16;
+                *vreg = u128::from_le_bytes(frame[off..off + 16].try_into().unwrap());
+            }
+        } else {
+            context.fpcr = u32::from_le_bytes(frame[276..280].try_into().unwrap());
+            context.fpsr = u32::from_le_bytes(frame[280..284].try_into().unwrap());
+        }
         // O dispatcher sobrescreve x0 com o return_value: devolve o x0 salvo (0).
         ok(context.x[0])
     }
@@ -8870,7 +8934,7 @@ mod tests {
     #[test]
     fn signal_masks_pending_unblock_and_altstack_delivery() {
         let (mut k, mut mem) = setup();
-        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+        mem.map_zeroed(0x7F000, 0x2000, PageProtection::READ_WRITE)
             .unwrap();
         mem.map_zeroed(0x90000, 0x4000, PageProtection::READ_WRITE)
             .unwrap();
@@ -9059,7 +9123,7 @@ mod tests {
     #[test]
     fn signal_cross_thread_pending_and_try_deliver() {
         let (mut k, mut mem) = setup();
-        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+        mem.map_zeroed(0x7F000, 0x2000, PageProtection::READ_WRITE)
             .unwrap();
         k.bind_clone(1001, tid(2));
         k.bind_clone(1002, tid(3));
@@ -9109,7 +9173,7 @@ mod tests {
     #[test]
     fn sigtimedwait_sigsuspend_and_sigqueue_state() {
         let (mut k, mut mem) = setup();
-        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+        mem.map_zeroed(0x7F000, 0x2000, PageProtection::READ_WRITE)
             .unwrap();
         k.bind_clone(1001, tid(2)); // "outra thread" p/ tkill cross-thread
         let mut c = ctx();
@@ -9550,9 +9614,12 @@ mod tests {
         let (mut k, mut mem) = setup();
         let mut c = ctx();
         c.pc = 0x12340;
-        c.sp = 0x1E00;
+        c.sp = 0x5200;
         // Mapeia uma página RO para o fault de permissão.
         mem.map_zeroed(0x2000, PAGE_SIZE, PageProtection::READ)
+            .unwrap();
+        // Pilha para o frame de sinal (0x1400 bytes) com ucontext.
+        mem.map_zeroed(0x3000, 0x3000, PageProtection::READ_WRITE)
             .unwrap();
         // Sem handler: SIG_DFL termina pelo sinal e registra o evento.
         let mut ctx2 = c.clone();
@@ -9566,17 +9633,39 @@ mod tests {
         let req = SyscallRequest::new(NR_RT_SIGACTION, [11, 0x1000, 0, 8, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         // Leitura em endereço não mapeado -> MAPERR(1), si_addr no siginfo.
+        let saved_pc = c.pc;
         let action = k.handle_memory_fault(tid(1), 0x9000, false, &mut c, &mut mem);
         assert_eq!(action, MemoryFaultAction::Handled);
         assert_eq!(c.pc, 0x4000);
+        assert_eq!(c.x[0], 11);
         let info = c.sp + 0x180;
         assert_eq!(mem.read_u32(info).unwrap(), 11);
         assert_eq!(mem.read_u32(info + 8).unwrap() as i32, 1);
         assert_eq!(mem.read_u64(info + 16).unwrap(), 0x9000);
+        // ucontext_t no frame: uc_mcontext (offset 176): fault_address,
+        // regs[0..31], sp, pc, pstate; fpsimd_context em __reserved.
+        let uc = c.sp + 0x200;
+        let mc = uc + 176;
+        assert_eq!(mem.read_u64(mc).unwrap(), 0x9000);
+        assert_eq!(mem.read_u64(mc + 264).unwrap(), saved_pc);
+        assert_eq!(mem.read_u64(mc + 256).unwrap(), 0x5200);
+        assert_eq!(mem.read_u32(mc + 288).unwrap(), 0x4650_8001);
+        assert_eq!(mem.read_u32(mc + 292).unwrap(), 0x210);
+        // Handler altera regs[0] e pc+=4; rt_sigreturn restaura do ucontext.
+        mem.write_u64(mc + 8, 0xABC).unwrap();
+        mem.write_u64(mc + 264, saved_pc + 4).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            0xABC
+        );
+        assert_eq!(c.pc, saved_pc + 4);
+        assert_eq!(c.x[0], 0xABC);
+        assert_eq!(c.sp, 0x5200);
         // Escrita em página mapeada RO -> ACCERR(2).
         let mut c2 = ctx();
         c2.pc = 0x12340;
-        c2.sp = 0x1E00;
+        c2.sp = 0x5200;
         let action = k.handle_memory_fault(tid(1), 0x2018, true, &mut c2, &mut mem);
         assert_eq!(action, MemoryFaultAction::Handled);
         assert_eq!(mem.read_u32(c2.sp + 0x180).unwrap(), 11);
@@ -9746,7 +9835,7 @@ mod tests {
     #[test]
     fn sigpipe_handler_ignore_and_fatal_default_delivery() {
         let (mut k, mut mem) = setup();
-        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+        mem.map_zeroed(0x7F000, 0x2000, PageProtection::READ_WRITE)
             .unwrap();
         let mut c = ctx();
         c.pc = 0x12340;
@@ -9799,7 +9888,7 @@ mod tests {
     #[test]
     fn sa_siginfo_contents_by_origin_and_pending_storage() {
         let (mut k, mut mem) = setup();
-        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+        mem.map_zeroed(0x7F000, 0x2000, PageProtection::READ_WRITE)
             .unwrap();
         k.bind_clone(1001, tid(2));
         let mut c = ctx();

@@ -1803,3 +1803,36 @@ fn segv_probe_synchronous_memory_faults() {
         out.unsupported
     );
 }
+
+#[test]
+fn ucontext_probe_sa_siginfo_frame_allows_skip_and_reg_override() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/ucontext_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 48
+        }),
+        "ucontext probe deveria sair com 48 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"ucontext ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}

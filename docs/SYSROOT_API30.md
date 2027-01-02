@@ -713,11 +713,31 @@ mapeado (`MAPERR`), com handler `SA_SIGINFO` conferindo `sig`/`si_code`/
 `si_addr` e saindo 77 → `"segv ok\n"`, exit 47 (~391 fatias,
 `unsupported: []`; +1 teste unitário no kernel). De quebra, `wait4` passou a
 truncar o `pid_t` para 32 bits (o ABI manda `-1` zero-estendido em `w0`; sem
-isso `wait4(-1)` virava `4294967295` e retornava `ECHILD`). Limitações: o
-frame `SA_SIGINFO` ainda não preenche `ucontext` (um handler não consegue
-alterar PC/registradores para pular a instrução que faltou) e faults de
-*busca de instrução* (executar em página não mapeada) continuam virando
-`GuestException::Unhandled` no fallback do tradutor.
+isso `wait4(-1)` virava `4294967295` e retornava `ECHILD`). Na época, o
+frame `SA_SIGINFO` ainda não preenchia `ucontext` (resolvido no 39º teste) e
+faults de *busca de instrução* (executar em página não mapeada) continuam
+virando `GuestException::Unhandled` no fallback do tradutor.
+
+Trigésimo nono teste (`ucontext_probe_aarch64.elf`): **`ucontext_t` real
+no frame `SA_SIGINFO`**. O frame de sinal cresceu para `0x1400` bytes
+(`0x000..0x200` continua o contexto compacto do kernel + `siginfo_t` em
+`0x180`; `0x200..0x13D0` é o `ucontext_t` do bionic/Linux arm64:
+`uc_flags`/`uc_link`/`uc_stack` (`ss_sp`/`ss_flags`/`ss_size`)/`uc_sigmask`
+128 B/`uc_mcontext` em +176; mcontext: `fault_address` +0, `regs[31]` +8,
+`sp` +256, `pc` +264, `pstate` +272, `__reserved` +288 com o registro
+`fpsimd_context` (magic `0x46508001`, size `0x210`, fpsr/fpcr e v0..v31)).
+`sig_deliver` preenche tudo (inclusive `x2 = frame + 0x200` para handlers
+`SA_SIGINFO` e `uc_stack`/máscara atuais; `regs[0]` preserva o `x0` real em
+fault síncrono) e `rt_sigreturn` passou a restaurar `regs/sp/pc/pstate` (e
+v0..v31/fpsr/fpcr) do `uc_mcontext` — alterações feitas pelo handler valem.
+O probe instala handler `SA_SIGINFO` que confere `fault_address`/`si_addr`,
+`uc_mcontext.pc` = endereço da instrução que faltou, `uc_stack`/sp != 0 e o
+magic do `fpsimd_context`, depois altera `regs[0]=0x1234`, `regs[1]=0xBEEF`
+e `pc += 4` para pular o `ldr` que faltou; as funções asm `fault_ldr_x0`/
+`fault_ldr_x1` retornam os valores injetados (provando o retorno pelo
+`rt_sigreturn` com registradores modificados) → `"ucontext ok\n"`, exit 48
+(~356 fatias, `unsupported: []`; teste unitário do kernel ampliado cobrindo
+o layout, `fpsimd_context` e `rt_sigreturn` após editar `regs[0]`/`pc`).
 
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
