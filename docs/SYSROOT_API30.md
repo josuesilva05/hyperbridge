@@ -172,6 +172,12 @@ tem `linker64` e diretório inexistente devolve `NULL` → `"dir ok\n"`, exit 19
 `getdents64` (registros `linux_dirent64` alinhados a 8, fim do diretório = 0,
 fd de arquivo comum → `-ENOTDIR`, `read` em diretório falha).
 
+Décimo primeiro teste (`cond_probe_aarch64.elf`): **`pthread_cond`** — fase 1
+`pthread_cond_wait`/`pthread_cond_signal` com 1 waiter (main cede a vez para o
+waiter bloquear no futex do condvar), fase 2 `pthread_cond_broadcast` com 2
+waiters; o retorno do `cond_wait` re-adquire o `pthread_mutex`. Saída
+`"cond ok\n"`, exit 20 (~447 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
