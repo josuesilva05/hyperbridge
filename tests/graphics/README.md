@@ -9,6 +9,9 @@ Testes gráficos do G4 ficam junto aos crates:
   frame), baseline de frames; `examples/window_baseline.rs` imprime o JSON.
 - `crates/hyperbridge-graphics/tests/hle_validation.rs`: validação de handles
   opacos e erros do HLE EGL/GLES.
+- `crates/hyperbridge-runtime/tests/g4_unity_donor_probe.rs`: carga real de
+  `libunity.so`/`libil2cpp.so` de doador Unity externo via harness JNI mínimo
+  e VFS overlays (ver `docs/G4_UNITY_DONOR.md`).
 - `crates/hyperbridge-runtime/tests/g4_graphics_probe.rs`: probes guest PIE
   dinâmicos em AArch64 (`gfx_probe_aarch64.elf` e
   `gfx_textured_probe_aarch64.elf`) ligados aos stubs

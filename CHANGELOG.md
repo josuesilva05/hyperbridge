@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WindowedContext` EGL window surface over hidden Win32 window with
   `eglSwapInterval(0)` and per-frame `eglSwapBuffers` without readback;
   `window_angle` test and `window_baseline` example.
+- Real Unity IL2CPP donor bring-up (external, not committed): `MinimalKernel`
+  VFS overlays, `libandroid.so` native stub, minimal JNI JavaVM/JNIEnv harness
+  with 240 thunks, and `g4_unity_donor_probe` loading real
+  `libmain.so`/`libunity.so`/`libil2cpp.so` through real `linker64` + Dynarmic
+  to `NativeLoader.load -> 1` / `IL2CPP JNI_OnLoad` (13 classes, 67 native
+  methods); `madvise` now accepts reserved `PROT_NONE` ranges. Details in
+  `docs/G4_UNITY_DONOR.md`.
+- `tests/fixtures/unity_jni_probe_aarch64.elf` (NDK r21e) and JNI thunk table;
+  `tests/fixtures/libandroid_stub_aarch64.elf` and
+  `libnativehelper_stub_aarch64.elf`.
 - `hyperbridge-runtime`: minimal composition root.
 - Proposal documentation v3.4 (`docs/PROPOSTA_NUCLEO.md`), gate plan
   (`docs/GATES.md`), native Dynarmic bridge checklist, CI workflow, issue/PR

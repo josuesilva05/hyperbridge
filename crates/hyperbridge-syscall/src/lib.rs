@@ -1506,6 +1506,9 @@ pub struct MinimalKernel {
     pub trace_calls: bool,
     rng_state: u64,
     sysroot: Option<PathBuf>,
+    /// Overlays de caminhos guest (prefixo absoluto normalizado -> host path),
+    /// consultados antes do sysroot em ordem de prefixo mais longo.
+    overlays: Vec<(String, PathBuf)>,
     /// Tabela de fds do processo ativo (`active_pid`).
     files: BTreeMap<u64, OpenFile>,
     next_fd: u64,
@@ -2238,6 +2241,39 @@ fn default_terminates(sig: u64) -> bool {
     )
 }
 
+fn normalize_guest_path(base: &str, path: &str) -> Option<String> {
+    let mut comps: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        for comp in base.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." || comp.contains('\\') {
+                return None;
+            }
+            comps.push(comp);
+        }
+    }
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." || comp.contains('\\') {
+            return None;
+        }
+        comps.push(comp);
+    }
+    let mut out = String::new();
+    for comp in comps {
+        out.push('/');
+        out.push_str(comp);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
 impl MinimalKernel {
     pub fn new() -> Self {
         Self {
@@ -2251,6 +2287,7 @@ impl MinimalKernel {
             trace_calls: false,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             sysroot: None,
+            overlays: Vec::new(),
             files: BTreeMap::new(),
             next_fd: 3,
             active_pid: 1000,
@@ -2367,39 +2404,76 @@ impl MinimalKernel {
         self
     }
 
+    /// Registra um overlay de caminho guest (ex.: `/system/lib64/libmain.so`
+    /// -> `donor/lib/arm64-v8a/libmain.so`, ou `/data/app` -> diretório do
+    /// APK extraído). Prefixos são normalizados e o mais longo vence.
+    pub fn with_overlay(
+        mut self,
+        guest_prefix: impl AsRef<str>,
+        host_path: impl Into<PathBuf>,
+    ) -> Self {
+        let prefix =
+            normalize_guest_path("/", guest_prefix.as_ref()).unwrap_or_else(|| "/".to_string());
+        self.overlays.push((prefix, host_path.into()));
+        self.overlays
+            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        self
+    }
+
     /// Resolve um caminho guest absoluto (ou relativo a um fd de diretório
-    /// aberto) dentro do sysroot. Rejeita `..` e barras invertidas.
+    /// aberto) dentro do sysroot/overlays. Rejeita `..` e barras invertidas.
     fn resolve_guest_path(&self, dirfd: u64, path: &str) -> Option<PathBuf> {
         let root = self.sysroot.as_ref()?;
-        let mut out = if path.starts_with('/') {
-            root.clone()
-        } else if dirfd == AT_FDCWD || dirfd == 0xFFFF_FFFF_FFFF_FF9C {
-            // Relativo ao cwd virtual (chdir/getcwd).
-            let mut base = root.clone();
-            for comp in self.cwd.split('/') {
+        let absolute_or_cwd =
+            path.starts_with('/') || dirfd == AT_FDCWD || dirfd == 0xFFFF_FFFF_FFFF_FF9C;
+        if !absolute_or_cwd {
+            // Suporte simples: fd aberto aponta p/ arquivo/diretório real.
+            let of = self.files.get(&dirfd)?;
+            let mut out = of.path.clone();
+            if out.is_file() {
+                out.pop();
+            }
+            for comp in path.split('/') {
                 if comp.is_empty() || comp == "." {
                     continue;
                 }
-                base.push(comp);
+                if comp == ".." || comp.contains('\\') {
+                    return None;
+                }
+                out.push(comp);
             }
-            base
+            return Some(out);
+        }
+        let guest_path = if path.starts_with('/') {
+            normalize_guest_path("/", path)?
         } else {
-            // Suporte simples: fd aberto aponta p/ arquivo/diretório real.
-            let of = self.files.get(&dirfd)?;
-            let mut base = of.path.clone();
-            if base.is_file() {
-                base.pop();
-            }
-            base
+            normalize_guest_path(&self.cwd, path)?
         };
-        for comp in path.split('/') {
-            if comp.is_empty() || comp == "." {
+        for (prefix, host) in &self.overlays {
+            let suffix = if guest_path == *prefix {
+                ""
+            } else if let Some(rest) = guest_path.strip_prefix(prefix) {
+                if let Some(rest) = rest.strip_prefix('/') {
+                    rest
+                } else {
+                    continue;
+                }
+            } else {
                 continue;
+            };
+            let mut out = host.clone();
+            for comp in suffix.split('/') {
+                if !comp.is_empty() {
+                    out.push(comp);
+                }
             }
-            if comp == ".." || comp.contains('\\') {
-                return None;
+            return Some(out);
+        }
+        let mut out = root.clone();
+        for comp in guest_path.split('/') {
+            if !comp.is_empty() {
+                out.push(comp);
             }
-            out.push(comp);
         }
         Some(out)
     }
@@ -3172,10 +3246,23 @@ impl MinimalKernel {
         if !KNOWN.contains(&advice) {
             return err(EINVAL);
         }
-        match self.check_mapped_range(memory, a[0], a[1]) {
-            Ok(()) => ok(0),
-            Err(e) => err(e),
+        if a[1] == 0 {
+            return ok(0);
         }
+        let Some(end) = a[0].checked_add(a[1]) else {
+            return err(EINVAL);
+        };
+        let mut page = a[0] & !PAGE_MASK;
+        while page < end {
+            if !memory.is_mapped(page) && !self.is_reserved(self.active_pid, page) {
+                return err(ENOMEM);
+            }
+            let Some(next) = page.checked_add(PAGE_SIZE) else {
+                return err(ENOMEM);
+            };
+            page = next;
+        }
+        ok(0)
     }
 
     fn msync(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
@@ -12678,6 +12765,90 @@ mod tests {
     }
 
     #[test]
+    fn vfs_overlays_override_sysroot_paths_with_longest_prefix() {
+        let root = temp_sysroot("overlay-root");
+        let donor =
+            std::env::temp_dir().join(format!("hb-vfs-overlay-donor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&donor);
+        std::fs::create_dir_all(donor.join("lib64")).unwrap();
+        std::fs::create_dir_all(donor.join("app/assets")).unwrap();
+        std::fs::write(donor.join("lib64/libmain.so"), b"DONOR-LIB").unwrap();
+        std::fs::write(donor.join("app/assets/data.bin"), b"ASSET").unwrap();
+        let mut mem = GuestMemory::new();
+        mem.map_zeroed(0x1000, 0x4000, PageProtection::ALL).unwrap();
+        let mut k = MinimalKernel::new()
+            .with_sysroot(&root)
+            .with_overlay("/system/lib64", donor.join("lib64"))
+            .with_overlay("/data/app/hb", donor.join("app"));
+        let mut c = ctx();
+
+        let mut open_read = |k: &mut MinimalKernel, path: &[u8], out_addr: u64| -> Vec<u8> {
+            mem.write_bytes(0x1000, path).unwrap();
+            let fd = ret(k
+                .syscall(
+                    tid(1),
+                    SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]),
+                    &mut c,
+                    &mut mem,
+                )
+                .unwrap());
+            assert!(
+                fd >= 0,
+                "open falhou para {:?}",
+                String::from_utf8_lossy(path)
+            );
+            let n = ret(k
+                .syscall(
+                    tid(1),
+                    SyscallRequest::new(NR_READ, [fd as u64, out_addr, 64, 0, 0, 0]),
+                    &mut c,
+                    &mut mem,
+                )
+                .unwrap());
+            assert!(n >= 0);
+            let mut buf = vec![0u8; n as usize];
+            mem.read_bytes(out_addr, &mut buf).unwrap();
+            let _ = k.syscall(
+                tid(1),
+                SyscallRequest::new(NR_CLOSE, [fd as u64, 0, 0, 0, 0, 0]),
+                &mut c,
+                &mut mem,
+            );
+            buf
+        };
+
+        assert_eq!(
+            open_read(&mut k, b"/system/lib64/libmain.so\0", 0x2000),
+            b"DONOR-LIB"
+        );
+        assert_eq!(
+            open_read(&mut k, b"/data/app/hb/assets/data.bin\0", 0x2000),
+            b"ASSET"
+        );
+        // Sysroot original continua atendendo caminhos sem overlay.
+        assert_eq!(
+            open_read(&mut k, b"/system/bin/linker64\0", 0x2000),
+            b"ELF-LINKER-DATA"
+        );
+        // Traversal continua rejeitado mesmo com overlay.
+        mem.write_bytes(0x1000, b"/system/lib64/../bin/linker64\0")
+            .unwrap();
+        assert_eq!(
+            ret(k
+                .syscall(
+                    tid(1),
+                    SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]),
+                    &mut c,
+                    &mut mem,
+                )
+                .unwrap()),
+            -(ENOENT as i64)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&donor);
+    }
+
+    #[test]
     fn vfs_openat_read_pread_fstat_readlink_and_errors() {
         let root = temp_sysroot("vfs");
         let mut mem = GuestMemory::new();
@@ -14719,6 +14890,15 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ENOMEM as i64)
         );
+        // Reserva PROT_NONE (ainda sem páginas materiais): madvise(MADV_NORMAL)
+        // deve ser aceito como no Linux (Unity MemoryManager usa isso no boot).
+        let req = SyscallRequest::new(NR_MMAP, [0, 0x200000, 0, 0x22, u64::MAX, 0]);
+        let reserved = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_ne!(reserved, 0);
+        let req = SyscallRequest::new(NR_MADVISE, [reserved, 0x200000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MPROTECT, [reserved, 0x200000, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_MSYNC, [0x1000, 0x1000, 1, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_MLOCK, [0x1000, 0x1000, 0, 0, 0, 0]);

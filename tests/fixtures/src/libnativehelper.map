@@ -1,0 +1,6 @@
+LIBNATIVEHELPER_1 {
+    global:
+        JNI_GetCreatedJavaVMs;
+        _ZN7android20ibinderForJavaObjectEP7_JNIEnvP8_jobject;
+    local: *;
+};
