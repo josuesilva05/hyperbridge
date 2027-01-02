@@ -18,7 +18,8 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use hyperbridge_core::{
-    ExitReason, GuestCpuContext, GuestException, GuestExecution, HostCallRequest, SyscallRequest,
+    AccessType, ExitReason, GuestCpuContext, GuestException, GuestExecution, HostCallRequest,
+    SyscallRequest,
 };
 use hyperbridge_memory::GuestMemory;
 
@@ -30,6 +31,7 @@ use crate::{CpuError, CpuExecutor, TimeSlice};
 /// em 0x1_0000_0000..0x4_0000_0000.
 const PAGE_TABLE_BITS: usize = 34;
 const PAGE_TABLE_ENTRIES: usize = 1 << (PAGE_TABLE_BITS - 12);
+const HALT_MEMORY_ABORT: u32 = 0x0000_0004; // fault de memória preciso
 const HALT_USER1: u32 = 0x0100_0000; // SVC (bridge)
 const HALT_USER2: u32 = 0x0200_0000; // InterpreterFallback
 const HALT_USER3: u32 = 0x0400_0000; // ExceptionRaised
@@ -72,6 +74,8 @@ extern "C" {
     fn hb_jit_last_svc(jit: *const c_void) -> u32;
     fn hb_jit_exception_pc(jit: *const c_void) -> u64;
     fn hb_jit_fallback_pc(jit: *const c_void) -> u64;
+    fn hb_jit_memory_fault_addr(jit: *const c_void) -> u64;
+    fn hb_jit_memory_fault_write(jit: *const c_void) -> u32;
     fn hb_jit_invalidate_range(jit: *mut c_void, addr: u64, len: usize);
     fn hb_jit_clear_cache(jit: *mut c_void);
     fn hb_jit_set_trace(jit: *mut c_void, enable: i32);
@@ -323,7 +327,20 @@ impl CpuExecutor for DynarmicExecutor<'_> {
         let saved_ctx = from_hb(&saved);
         execution.context = saved_ctx.clone();
 
-        let reason = if halt & HALT_USER1 != 0 {
+        let reason = if halt & HALT_MEMORY_ABORT != 0 {
+            // Callback de dados abortou a instrução (MemoryAbort): o PC salvo
+            // aponta para a instrução que faltou.
+            let addr = unsafe { hb_jit_memory_fault_addr(self.jit) };
+            let write = unsafe { hb_jit_memory_fault_write(self.jit) } != 0;
+            ExitReason::GuestException(GuestException::MemoryFault {
+                addr,
+                access: if write {
+                    AccessType::Write
+                } else {
+                    AccessType::Read
+                },
+            })
+        } else if halt & HALT_USER1 != 0 {
             let imm = unsafe { hb_jit_last_svc(self.jit) };
             let args = [
                 saved_ctx.x[0],

@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use hyperbridge_core::{
     GuestCpuContext, GuestThreadId, HostCallRequest, HostError, PendingOpId, SyscallRequest,
 };
-use hyperbridge_dispatcher::{ExitServices, HostCallDisposition, SyscallDisposition};
+use hyperbridge_dispatcher::{
+    ExitServices, HostCallDisposition, MemoryFaultAction, SyscallDisposition,
+};
 use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
 
 /// `svc #1` — HLE de libs de vendor (proposta §3.5). Id 1: `log(ptr, len)`
@@ -5032,6 +5034,56 @@ impl MinimalKernel {
         }
     }
 
+    /// Falta de memória síncrona (SIGSEGV) na thread: entrega ao handler
+    /// (se houver, com `si_code`/`si_addr`) ou termina no default/SIG_IGN.
+    pub fn handle_memory_fault(
+        &mut self,
+        thread_id: GuestThreadId,
+        addr: u64,
+        write: bool,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> MemoryFaultAction {
+        let logical = self.logical_tid(thread_id);
+        let pid = self.pid_of(logical);
+        let page = addr & !PAGE_MASK;
+        // SEGV_MAPERR(1): sem mapeamento; SEGV_ACCERR(2): mapeado/reservado
+        // sem permissão para o acesso.
+        let si_code: i32 = if memory.is_mapped(page) || self.is_reserved(pid, page) {
+            2
+        } else {
+            1
+        };
+        let handler = self.sigactions.get(&11).map(|a| a.handler).unwrap_or(0);
+        if handler <= 1 {
+            if self.terminated_by_signal.is_none() {
+                self.terminated_by_signal = Some((logical, 11));
+            }
+            self.handle_thread_exit_robust(logical, memory);
+            self.record_process_exit_signaled(logical, 11, memory);
+            if let Some(tid_addr) = self.clear_child_tid.remove(&logical) {
+                let _ = write_guest(memory, tid_addr, &[0u8; 4]);
+                self.wake_futex(untag(tid_addr), usize::MAX, FUTEX_BITSET_MATCH_ANY);
+            }
+            return MemoryFaultAction::Terminated;
+        }
+        let _ = write;
+        match self.sig_deliver_ext(
+            logical,
+            11,
+            0,
+            si_code,
+            0,
+            pid as u32,
+            context,
+            memory,
+            Some(addr),
+        ) {
+            SigDelivery::Frame(_) => MemoryFaultAction::Handled,
+            _ => MemoryFaultAction::Terminated,
+        }
+    }
+
     /// `wait4(pid, status, options, rusage)`: coleta eventos de filhos —
     /// saída (sempre), parada (`WUNTRACED`) e continuação (`WCONTINUED`).
     fn wait4(
@@ -5040,7 +5092,9 @@ impl MinimalKernel {
         a: [u64; 6],
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
-        let (target, status_ptr, options, rusage_ptr) = (a[0] as i64, a[1], a[2], a[3]);
+        // pid_t é 32 bits (int): -1 chega zero-estendido em w0 pelo ABI.
+        let target = (a[0] as u32 as i32) as i64;
+        let (status_ptr, options, rusage_ptr) = (a[1], a[2], a[3]);
         let logical = self.logical_tid(thread_id);
         let caller_pid = self.pid_of(logical);
         let children: Vec<u64> = self
@@ -6093,6 +6147,27 @@ impl MinimalKernel {
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SigDelivery {
+        self.sig_deliver_ext(
+            logical, sig, resume_x0, si_code, si_errno, si_pid, context, memory, None,
+        )
+    }
+
+    /// Como `sig_deliver`, mas com `fault_addr` para faltas síncronas: ignora
+    /// a máscara de bloqueio, preserva `x0` no frame e grava `si_addr` no
+    /// `siginfo_t` (offset 16, u64).
+    #[allow(clippy::too_many_arguments)]
+    fn sig_deliver_ext(
+        &mut self,
+        logical: u64,
+        sig: u64,
+        resume_x0: i64,
+        si_code: i32,
+        si_errno: i32,
+        si_pid: u32,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+        fault_addr: Option<u64>,
+    ) -> SigDelivery {
         if sig == 0 || sig > 64 {
             return SigDelivery::Ignored;
         }
@@ -6112,7 +6187,7 @@ impl MinimalKernel {
         // SIGKILL(9)/SIGSTOP(19) não podem ser bloqueados.
         let unblockable = sig == 9 || sig == 19;
         let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
-        if !unblockable && mask & bit != 0 {
+        if !unblockable && fault_addr.is_none() && mask & bit != 0 {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e |= bit;
             self.sig_pending_info
@@ -6155,7 +6230,9 @@ impl MinimalKernel {
         let mut frame = vec![0u8; SIG_FRAME_SIZE as usize];
         frame[0..8].copy_from_slice(&SIG_FRAME_MAGIC.to_le_bytes());
         let mut saved = context.clone();
-        saved.x[0] = resume_x0 as u64; // retorno da syscall interrompida
+        if fault_addr.is_none() {
+            saved.x[0] = resume_x0 as u64; // retorno da syscall interrompida
+        }
         for (i, reg) in saved.x.iter().enumerate() {
             frame[8 + i * 8..16 + i * 8].copy_from_slice(&reg.to_le_bytes());
         }
@@ -6183,6 +6260,9 @@ impl MinimalKernel {
                 info[4..8].copy_from_slice(&errno_.to_le_bytes());
                 info[8..12].copy_from_slice(&code.to_le_bytes());
                 info[16..20].copy_from_slice(&pid.to_le_bytes());
+                if let Some(addr) = fault_addr {
+                    info[16..24].copy_from_slice(&addr.to_le_bytes());
+                }
                 let _ = write_guest(memory, frame_sp + 0x180, &info);
             }
         } else {
@@ -6211,6 +6291,11 @@ impl MinimalKernel {
         context.x[30] = restorer;
         context.x[1] = if sa_siginfo { frame_sp + 0x180 } else { 0 };
         context.x[2] = if sa_siginfo { frame_sp + 0x1c0 } else { 0 };
+        if fault_addr.is_some() {
+            // Falta síncrona: o handler recebe o nº do sinal em x0 (o
+            // dispatcher não passa por `SyscallDisposition::Complete`).
+            context.x[0] = sig;
+        }
         SigDelivery::Frame(sig)
     }
 
@@ -7527,6 +7612,17 @@ impl ExitServices for MinimalKernel {
     fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
         let logical = self.logical_tid(thread_id);
         self.pending_writes.remove(&logical).unwrap_or_default()
+    }
+
+    fn memory_fault(
+        &mut self,
+        thread_id: GuestThreadId,
+        addr: u64,
+        write: bool,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> MemoryFaultAction {
+        self.handle_memory_fault(thread_id, addr, write, context, memory)
     }
 
     fn host_call(
@@ -9447,6 +9543,45 @@ mod tests {
         let req = SyscallRequest::new(NR_WAIT4, [1002, 0x1200, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1002);
         assert_eq!(mem.read_u32(0x1200).unwrap(), 9);
+    }
+
+    #[test]
+    fn memory_fault_delivers_sigsegv_with_siginfo_or_terminates() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        c.pc = 0x12340;
+        c.sp = 0x1E00;
+        // Mapeia uma página RO para o fault de permissão.
+        mem.map_zeroed(0x2000, PAGE_SIZE, PageProtection::READ)
+            .unwrap();
+        // Sem handler: SIG_DFL termina pelo sinal e registra o evento.
+        let mut ctx2 = c.clone();
+        let action = k.handle_memory_fault(tid(1), 0x9000, false, &mut ctx2, &mut mem);
+        assert_eq!(action, MemoryFaultAction::Terminated);
+        assert_eq!(k.terminated_by_signal, Some((1000, 11)));
+        // Instala handler SA_SIGINFO (flags=4) em 0x4000.
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &4u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [11, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Leitura em endereço não mapeado -> MAPERR(1), si_addr no siginfo.
+        let action = k.handle_memory_fault(tid(1), 0x9000, false, &mut c, &mut mem);
+        assert_eq!(action, MemoryFaultAction::Handled);
+        assert_eq!(c.pc, 0x4000);
+        let info = c.sp + 0x180;
+        assert_eq!(mem.read_u32(info).unwrap(), 11);
+        assert_eq!(mem.read_u32(info + 8).unwrap() as i32, 1);
+        assert_eq!(mem.read_u64(info + 16).unwrap(), 0x9000);
+        // Escrita em página mapeada RO -> ACCERR(2).
+        let mut c2 = ctx();
+        c2.pc = 0x12340;
+        c2.sp = 0x1E00;
+        let action = k.handle_memory_fault(tid(1), 0x2018, true, &mut c2, &mut mem);
+        assert_eq!(action, MemoryFaultAction::Handled);
+        assert_eq!(mem.read_u32(c2.sp + 0x180).unwrap(), 11);
+        assert_eq!(mem.read_u32(c2.sp + 0x180 + 8).unwrap() as i32, 2);
+        assert_eq!(mem.read_u64(c2.sp + 0x180 + 16).unwrap(), 0x2018);
     }
 
     #[test]

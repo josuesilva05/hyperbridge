@@ -9,8 +9,8 @@
 use std::fmt;
 
 use hyperbridge_core::{
-    CodeRange, ExitReason, GuestCpuContext, GuestException, GuestExecution, GuestThreadId,
-    HostCallRequest, HostError, PendingOpId, SyscallRequest,
+    AccessType, CodeRange, ExitReason, GuestCpuContext, GuestException, GuestExecution,
+    GuestThreadId, HostCallRequest, HostError, PendingOpId, SyscallRequest,
 };
 use hyperbridge_diagnostics::Diagnostics;
 use hyperbridge_memory::GuestMemory;
@@ -28,6 +28,17 @@ pub enum SyscallDisposition {
 pub enum HostCallDisposition {
     Complete { return_value: u64 },
     Wait { token: PendingOpId },
+}
+
+/// Resultado do tratamento de uma falta de memória síncrona (ex.: SIGSEGV).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryFaultAction {
+    /// Handler de sinal rodou; o contexto já aponta para ele: thread READY.
+    Handled,
+    /// Sem handler (SIG_DFL/SIG_IGN): thread/processo terminou pelo sinal.
+    Terminated,
+    /// Serviço não trata (mantém a exceção do convidado como terminal).
+    Unhandled,
 }
 
 /// Serviços externos chamados pelo dispatcher (kernel simulado no G1,
@@ -66,6 +77,19 @@ pub trait ExitServices {
     /// pelo runtime no início da próxima fatia dela.
     fn take_pending_writes(&mut self, _thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
         Vec::new()
+    }
+
+    /// Falta de memória síncrona (SIGSEGV): o serviço pode entregar o sinal
+    /// no `context` (handler) ou terminar a thread no default.
+    fn memory_fault(
+        &mut self,
+        _thread_id: GuestThreadId,
+        _addr: u64,
+        _write: bool,
+        _context: &mut GuestCpuContext,
+        _memory: &mut GuestMemory,
+    ) -> MemoryFaultAction {
+        MemoryFaultAction::Unhandled
     }
 }
 
@@ -294,17 +318,43 @@ impl Dispatcher {
                 DispatchOutcome::CodeInvalidated { thread_id, range },
             ),
             ExitReason::GuestException(exception) => {
-                self.diagnostics.record(
-                    "fault",
-                    format!("thread {thread_id} guest exception: {exception:?}"),
-                );
-                (
-                    Transition::Stopped,
-                    DispatchOutcome::GuestException {
-                        thread_id,
-                        exception,
-                    },
-                )
+                let handled = if let GuestException::MemoryFault { addr, access } = &exception {
+                    let write = *access == AccessType::Write;
+                    match services.memory_fault(thread_id, *addr, write, &mut context, memory) {
+                        MemoryFaultAction::Handled => {
+                            self.diagnostics.record(
+                                "signal",
+                                format!("thread {thread_id} SIGSEGV at {addr:#x} handled"),
+                            );
+                            Some((Transition::Ready, DispatchOutcome::Ready { thread_id }))
+                        }
+                        MemoryFaultAction::Terminated => {
+                            let code = 128 + 11;
+                            Some((
+                                Transition::Exited(code),
+                                DispatchOutcome::Exited { thread_id, code },
+                            ))
+                        }
+                        MemoryFaultAction::Unhandled => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(result) = handled {
+                    result
+                } else {
+                    self.diagnostics.record(
+                        "fault",
+                        format!("thread {thread_id} guest exception: {exception:?}"),
+                    );
+                    (
+                        Transition::Stopped,
+                        DispatchOutcome::GuestException {
+                            thread_id,
+                            exception,
+                        },
+                    )
+                }
             }
             ExitReason::GuestExited(code) => (
                 Transition::Exited(code),

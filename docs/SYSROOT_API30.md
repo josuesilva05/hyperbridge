@@ -688,6 +688,37 @@ quebra `clone` de thread dentro de processo forkado passou a gravar
 `thread_pid` do pid do chamador (antes caía no pid principal) e
 `default_terminates` incluiu SIGKILL (9), que antes não matava via `kill`.
 
+Trigésimo oitavo teste (`segv_probe_aarch64.elf`): **faults de memória
+síncronos (SIGSEGV) precisos**. A bridge C++ liga
+`precise_memory_callbacks`: nos callbacks de dados (`MemoryRead*`/`MemoryWrite*`)
+a page table é validada antes de qualquer efeito (leitura na tabela de leitura,
+escrita na de escrita); página ausente ou sem permissão registra o primeiro
+byte inválido (`fault_addr`/`fault_write`) e chama
+`HaltExecution(HaltReason::MemoryAbort)`, que aborta a instrução com o PC nela
+(`hb_jit_memory_fault_addr/write` expõem o fault). O `DynarmicExecutor`
+converte `HALT_MEMORY_ABORT` em `ExitReason::GuestException(MemoryFault { addr,
+access })`; o dispatcher pergunta ao serviço (`ExitServices::memory_fault` →
+`MemoryFaultAction::{Handled, Terminated, Unhandled}`): o kernel entrega
+SIGSEGV com frame forçado (ignora a máscara, preserva `x0` no frame e põe
+`x0=11` no handler), `siginfo_t` com `si_code` (`SEGV_MAPERR=1` se a página
+não está mapeada nem reservada; `SEGV_ACCERR=2` se mapeada/reservada sem
+permissão) e `si_addr` em u64 no offset 16; sem handler (SIG_DFL/SIG_IGN)
+termina o processo pelo sinal (robust death + `wait4` sinalizado 11). O probe
+cobre: escrita em NULL e em página `PROT_READ` (SIG_DFL → filho morto com
+sinal 11; o `linker64` instala um handler de crash do bionic, então os filhos
+resetam `signal(SIGSEGV, SIG_DFL)`), leitura em NULL (`MAPERR`, `si_addr=0`),
+leitura em página `PROT_NONE` (`ACCERR`, `si_addr=p+0x10`), escrita em página
+`PROT_READ` (`ACCERR`, `si_addr=p+0x30`) e leitura em `0x50000000` não
+mapeado (`MAPERR`), com handler `SA_SIGINFO` conferindo `sig`/`si_code`/
+`si_addr` e saindo 77 → `"segv ok\n"`, exit 47 (~391 fatias,
+`unsupported: []`; +1 teste unitário no kernel). De quebra, `wait4` passou a
+truncar o `pid_t` para 32 bits (o ABI manda `-1` zero-estendido em `w0`; sem
+isso `wait4(-1)` virava `4294967295` e retornava `ECHILD`). Limitações: o
+frame `SA_SIGINFO` ainda não preenche `ucontext` (um handler não consegue
+alterar PC/registradores para pular a instrução que faltou) e faults de
+*busca de instrução* (executar em página não mapeada) continuam virando
+`GuestException::Unhandled` no fallback do tradutor.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
