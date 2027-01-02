@@ -574,8 +574,10 @@ fn sealed_error() -> std::io::Error {
 enum FileData {
     Host(File),
     /// `memfd_create`: arquivo em memória com conteúdo/posição/selos
-    /// compartilhados por `Rc`. `mmap(MAP_SHARED)` lê o conteúdo mas não
-    /// reflete escritas de volta no memfd (limitação documentada).
+    /// compartilhados por `Rc`. `mmap(MAP_SHARED)` sincroniza as páginas de
+    /// volta no memfd em `msync`/`munmap`/`mremap`/saída do processo (e o
+    /// `ProcMm` compartilha o `Rc` no fork); escritas do mapeamento não são
+    /// visíveis ao vivo em outro mapeamento antes da sincronização.
     Memfd {
         state: Rc<RefCell<MemfdState>>,
     },
@@ -1241,6 +1243,16 @@ pub struct CloneRequest {
 /// Estado de memória virtual de um processo: arenas de alocação (`brk`,
 /// `mmap`/`mremap`) e reservas `PROT_NONE` ainda sem páginas materiais.
 /// Cada processo forkado tem o seu (o filho herda uma cópia no fork).
+/// Região mmap(MAP_SHARED) de um memfd: escritas nas páginas guest são
+/// sincronizadas de volta ao `MemfdState` em msync/munmap (e no mremap).
+#[derive(Debug, Clone)]
+struct SharedMap {
+    addr: u64,
+    len: u64,
+    state: Rc<RefCell<MemfdState>>,
+    file_offset: u64,
+}
+
 #[derive(Debug, Clone)]
 struct ProcMm {
     brk: u64,
@@ -1248,6 +1260,7 @@ struct ProcMm {
     reservations: Vec<(u64, u64)>,
     reserve_next: u64,
     huge_next: u64,
+    shared_maps: Vec<SharedMap>,
 }
 
 impl Default for ProcMm {
@@ -1258,6 +1271,7 @@ impl Default for ProcMm {
             reservations: Vec::new(),
             reserve_next: RESERVE_START,
             huge_next: HUGE_START,
+            shared_maps: Vec::new(),
         }
     }
 }
@@ -2917,11 +2931,17 @@ impl MinimalKernel {
         }
     }
 
-    fn msync(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
-        match self.check_mapped_range(memory, a[0], a[1]) {
-            Ok(()) => ok(0),
-            Err(e) => err(e),
+    fn msync(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        if let Err(e) = self.check_mapped_range(memory, a[0], a[1]) {
+            return err(e);
         }
+        if a[1] != 0 {
+            let first = a[0] & !PAGE_MASK;
+            let end = (a[0].saturating_add(a[1]) + PAGE_MASK) & !PAGE_MASK;
+            let pid = self.active_pid;
+            self.sync_shared_region(pid, first, end, false, memory);
+        }
+        ok(0)
     }
 
     fn mlock(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
@@ -10067,6 +10087,9 @@ impl MinimalKernel {
         if target < 0x1_0000 || target.checked_add(len).is_none_or(|e| e > RESERVE_LIMIT) {
             return err(ENOMEM);
         }
+        if map_fixed {
+            self.sync_shared_region(pid, target, target.saturating_add(len), true, memory);
+        }
         // MAP_FIXED substitui páginas existentes no intervalo.
         let mut page = target;
         while page < target + len {
@@ -10076,6 +10099,22 @@ impl MinimalKernel {
             page += PAGE_SIZE;
         }
         if !anon && fd as i64 >= 0 {
+            let shared_state = if flags & 1 != 0 {
+                match self.files.get(&fd).map(|of| &of.data) {
+                    Some(FileData::Memfd { state }) => Some(state.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(state) = &shared_state {
+                let st = state.borrow();
+                if st.seals & F_SEAL_WRITE != 0
+                    || (st.seals & F_SEAL_FUTURE_WRITE != 0 && protection.write)
+                {
+                    return err(EPERM);
+                }
+            }
             let Some(of) = self.files.get_mut(&fd) else {
                 return err(EBADF);
             };
@@ -10107,6 +10146,18 @@ impl MinimalKernel {
                 }
             }
             let _ = memory.protect(target, len, protection);
+            if let Some(state) = shared_state {
+                self.proc_mm
+                    .entry(pid)
+                    .or_default()
+                    .shared_maps
+                    .push(SharedMap {
+                        addr: target,
+                        len,
+                        state,
+                        file_offset: offset,
+                    });
+            }
             return ok(target);
         }
         if let Err(e) = memory.map_zeroed(target, len, protection) {
@@ -10116,6 +10167,81 @@ impl MinimalKernel {
             };
         }
         ok(target)
+    }
+
+    /// Sincroniza `[start, end)` das regiões memfd MAP_SHARED com o estado
+    /// do memfd; com `unmap`, recorta/remove as regiões cobertas.
+    fn sync_shared_region(
+        &mut self,
+        pid: u64,
+        start: u64,
+        end: u64,
+        unmap: bool,
+        memory: &GuestMemory,
+    ) {
+        if start >= end {
+            return;
+        }
+        let Some(m) = self.proc_mm.get_mut(&pid) else {
+            return;
+        };
+        let maps = std::mem::take(&mut m.shared_maps);
+        let mut kept = Vec::new();
+        for map in maps {
+            let mend = map.addr.saturating_add(map.len);
+            if mend <= start || map.addr >= end {
+                kept.push(map);
+                continue;
+            }
+            let lo = map.addr.max(start);
+            let hi = mend.min(end);
+            {
+                let mut st = map.state.borrow_mut();
+                if st.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0 {
+                    let mut cur = lo;
+                    let mut off = map.file_offset + (lo - map.addr);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while cur < hi {
+                        let take = ((hi - cur) as usize).min(buf.len());
+                        if memory.read_bytes(cur, &mut buf[..take]).is_ok() {
+                            let foff = off as usize;
+                            if foff.saturating_add(take) > st.data.len() {
+                                if st.seals & F_SEAL_GROW != 0 {
+                                    break;
+                                }
+                                st.data.resize(foff + take, 0);
+                            }
+                            st.data[foff..foff + take].copy_from_slice(&buf[..take]);
+                        }
+                        cur += take as u64;
+                        off += take as u64;
+                    }
+                }
+            }
+            if unmap {
+                if map.addr < lo {
+                    kept.push(SharedMap {
+                        addr: map.addr,
+                        len: lo - map.addr,
+                        state: map.state.clone(),
+                        file_offset: map.file_offset,
+                    });
+                }
+                if hi < mend {
+                    kept.push(SharedMap {
+                        addr: hi,
+                        len: mend - hi,
+                        state: map.state.clone(),
+                        file_offset: map.file_offset + (hi - map.addr),
+                    });
+                }
+            } else {
+                kept.push(map);
+            }
+        }
+        if let Some(m) = self.proc_mm.get_mut(&pid) {
+            m.shared_maps = kept;
+        }
     }
 
     fn munmap(
@@ -10131,6 +10257,7 @@ impl MinimalKernel {
         let len = (len + PAGE_MASK) & !PAGE_MASK;
         let first = addr & !PAGE_MASK;
         let end = first.saturating_add(len);
+        self.sync_shared_region(pid, first, end, true, memory);
         if memory.unmap(first, len).is_err() {
             return err(EINVAL);
         }
@@ -10247,6 +10374,13 @@ impl MinimalKernel {
         if dest == old_addr && new_len <= old_len {
             return ok(dest);
         }
+        self.sync_shared_region(
+            pid,
+            old_addr,
+            old_addr.saturating_add(old_len),
+            false,
+            memory,
+        );
         // Lê páginas materiais antigas (conteúdo + proteção).
         let mut pages: Vec<(u64, PageProtection, Vec<u8>)> = Vec::new();
         let mut last_prot = PageProtection::READ_WRITE;
@@ -10297,6 +10431,34 @@ impl MinimalKernel {
         }
         if dest != old_addr {
             let _ = memory.unmap(old_addr, old_len);
+        }
+        // Atualiza as regiões MAP_SHARED para o novo endereço/tamanho.
+        {
+            let old_end = old_addr.saturating_add(old_len);
+            let dest_end = dest.saturating_add(new_len);
+            let m = self.proc_mm.entry(pid).or_default();
+            let maps = std::mem::take(&mut m.shared_maps);
+            let mut kept = Vec::new();
+            for map in maps {
+                let mend = map.addr.saturating_add(map.len);
+                if mend <= old_addr || map.addr >= old_end || dest == old_addr {
+                    kept.push(map);
+                    continue;
+                }
+                let lo = map.addr.max(old_addr);
+                let hi = mend.min(old_end);
+                let new_lo = dest + (lo - old_addr);
+                let new_hi = (new_lo + (hi - lo)).min(dest_end);
+                if new_hi > new_lo {
+                    kept.push(SharedMap {
+                        addr: new_lo,
+                        len: new_hi - new_lo,
+                        state: map.state,
+                        file_offset: map.file_offset + (lo - map.addr),
+                    });
+                }
+            }
+            m.shared_maps = kept;
         }
         ok(dest)
     }
@@ -10511,7 +10673,9 @@ impl MinimalKernel {
                 self.handle_thread_exit_robust(logical, memory);
                 // Saída de líder de processo filho (acorda wait4 do pai).
                 if request.number == NR_EXIT_GROUP || self.is_process_leader(logical) {
-                    self.close_all_process_fds(self.pid_of(logical), memory);
+                    let cpid = self.pid_of(logical);
+                    self.sync_shared_region(cpid, 0, u64::MAX, true, memory);
+                    self.close_all_process_fds(cpid, memory);
                 }
                 self.record_process_exit(logical, a[0] as i32, memory);
                 if let Some(addr) = self.clear_child_tid.remove(&logical) {
@@ -13010,6 +13174,50 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(EINVAL as i64)
         );
+    }
+
+    #[test]
+    fn memfd_mmap_shared_syncs_on_msync_and_munmap() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.write_bytes(0x1100, b"mf\0").unwrap();
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x1100, 0, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        mem.write_bytes(0x1200, b"AAAA").unwrap();
+        let req = SyscallRequest::new(NR_PWRITE64, [fd, 0x1200, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let req = SyscallRequest::new(NR_MMAP, [0, 4096, 3, 1, fd, 0]);
+        let addr = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(addr >= MMAP_START);
+        let mut got = [0u8; 4];
+        mem.read_bytes(addr, &mut got).unwrap();
+        assert_eq!(&got, b"AAAA");
+        // Escrita no mapeamento + msync -> visível no memfd.
+        mem.write_bytes(addr, b"ZZZZ").unwrap();
+        let req = SyscallRequest::new(NR_MSYNC, [addr, 4096, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_PREAD64, [fd, 0x1210, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        mem.read_bytes(0x1210, &mut got).unwrap();
+        assert_eq!(&got, b"ZZZZ");
+        // Escrita pendente + munmap -> sincroniza.
+        mem.write_bytes(addr, b"YYYY").unwrap();
+        let req = SyscallRequest::new(NR_MUNMAP, [addr, 4096, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_PREAD64, [fd, 0x1220, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        mem.read_bytes(0x1220, &mut got).unwrap();
+        assert_eq!(&got, b"YYYY");
+        // MAP_PRIVATE não sincroniza de volta.
+        let req = SyscallRequest::new(NR_MMAP, [0, 4096, 3, 2, fd, 0]);
+        let paddr = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        mem.write_bytes(paddr, b"XXXX").unwrap();
+        let req = SyscallRequest::new(NR_MUNMAP, [paddr, 4096, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_PREAD64, [fd, 0x1230, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        mem.read_bytes(0x1230, &mut got).unwrap();
+        assert_eq!(&got, b"YYYY");
     }
 
     #[test]

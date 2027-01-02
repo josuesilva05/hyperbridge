@@ -962,6 +962,21 @@ O cliente stream recebe os existentes, devolve `EAGAIN` quando vazio se
 não-bloqueante, e recebe novos logs do `logdw` — coberto no teste unitário
 do kernel do logd.
 
+Quinquagésimo sexto teste (`shared_probe_aarch64.elf`): **`mmap(MAP_SHARED)`
+de memfd sincronizando escritas**. `ProcMm` ganhou `shared_maps`
+(`addr/len/Rc<RefCell<MemfdState>>/file_offset`), clonado no fork junto com o
+`Rc` do memfd; `mmap` MAP_SHARED lê o snapshot e registra a região (respeita
+`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE`); `msync`, `munmap` (inclusive parcial,
+recortando a região), `mremap` (ajustando endereço/offset), `MAP_FIXED` que
+sobrescreve e a saída do processo copiam as páginas guest de volta ao
+`MemfdState` antes de desmapear (respeitando `F_SEAL_GROW`). O probe cobre
+escrita via ponteiro + `msync`, `munmap` do pai, fork onde o filho modifica e
+`munmap` sincroniza no memfd compartilhado, e `MAP_PRIVATE` que não volta →
+`"shared ok\n"`, exit 59 (~411 fatias, `unsupported: []`; +1 teste unitário
+no kernel, 48 no total). Limitação restante: escritas num mapeamento não são
+vistas ao vivo por outro mapeamento antes da sincronização (não há cache
+compartilhado entre `GuestMemory`s).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
