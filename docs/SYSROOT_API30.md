@@ -921,8 +921,8 @@ estendido para `dup(1)`/write.
 
 Quadragésimo oitavo teste (`aosp_sh_probe_aarch64.elf`): **shell real do
 AOSP** (`/system/bin/sh`, também extraído pelo `sysroot_from_super.py`) via
-fork+execve dinâmico rodando `sh -c 'echo shell ok; toybox echo inner'`
-(usa toybox real) → `"shell ok\ninner\nsh ok\n"`, exit 57 (~1604 fatias,
+fork+execve dinâmico rodando `sh -c 'echo shell ok; toybox echo inner; toybox mkdir -p /data/local/tmp/hb_sh_dir; echo data123 > /data/local/tmp/hb_sh_dir/f; toybox cat /data/local/tmp/hb_sh_dir/f; toybox rm -r /data/local/tmp/hb_sh_dir'`
+(usa toybox real, redirecionamento do shell, escrita/leitura de arquivo via VFS e remoção) → `"shell ok\ninner\ndata123\nsh ok\n"`, exit 57 (~4003 fatias,
 `unsupported: []`). O shell real (mksh) revelou duas peças de processo/sinal:
 (1) o kernel não gerava **SIGCHLD** ao terminar filho; `mksh` instala handler
 de SIGCHLD (17) e espera com `rt_sigsuspend`, então filho que sai agora

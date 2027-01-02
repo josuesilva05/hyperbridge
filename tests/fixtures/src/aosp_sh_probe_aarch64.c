@@ -1,9 +1,9 @@
 // Fixture G3 "aosp-sh": executa o shell REAL do AOSP API 30
 // (`/system/bin/sh`, extraido do system.img; fora do repo) via fork+execve
 // dinamico, rodando um script com o toybox real:
-//   sh -c 'echo shell ok; toybox echo inner'
+//   sh -c 'echo shell ok; toybox echo inner; toybox mkdir -p /data/local/tmp/hb_sh_dir; echo data123 > /data/local/tmp/hb_sh_dir/f; toybox cat /data/local/tmp/hb_sh_dir/f; toybox rm -r /data/local/tmp/hb_sh_dir'
 // exercitando shell/PATH/exec/wait/stdio herdados do kernel.
-// Saida esperada: "shell ok\ninner\nsh ok\n"; exit(57). Falhas: 571..578.
+// Saida esperada: "shell ok\ninner\ndata123\nsh ok\n"; exit(57). Falhas: 571..578.
 // Compilado/linkado com:
 //   clang --target=aarch64-linux-gnu -nostdlib -ffreestanding -O2 \
 //         -fno-stack-protector -fPIC -c aosp_sh_probe_aarch64.c -o p.o
@@ -44,7 +44,7 @@ void _start(void) {
         char* argv[4];
         argv[0] = (char*)"sh";
         argv[1] = (char*)"-c";
-        argv[2] = (char*)"echo shell ok; toybox echo inner";
+        argv[2] = (char*)"echo shell ok; toybox echo inner; toybox mkdir -p /data/local/tmp/hb_sh_dir; echo data123 > /data/local/tmp/hb_sh_dir/f; toybox cat /data/local/tmp/hb_sh_dir/f; toybox rm -r /data/local/tmp/hb_sh_dir";
         argv[3] = 0;
         char* envp[3];
         envp[0] = (char*)"PATH=/system/bin";

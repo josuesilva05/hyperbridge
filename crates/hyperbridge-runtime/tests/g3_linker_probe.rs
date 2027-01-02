@@ -2190,8 +2190,22 @@ fn aosp_sh_real_binary_runs_script_with_toybox() {
         eprintln!("skip: /system/bin/sh ou toybox ausente no sysroot (rode sysroot_from_super.py)");
         return;
     }
+    let _tmp_guard = DATA_TMP_LOCK.lock().unwrap();
+    let data_dir = root.join("data");
+    let data_existed = data_dir.exists();
+    std::fs::create_dir_all(root.join("data").join("local").join("tmp"))
+        .expect("criar /data/local/tmp do sysroot");
     let probe: &[u8] = include_bytes!("../../../tests/fixtures/aosp_sh_probe_aarch64.elf");
     let out = run_dynamic_probe(&root, probe);
+    let _ = std::fs::remove_dir_all(
+        root.join("data")
+            .join("local")
+            .join("tmp")
+            .join("hb_sh_dir"),
+    );
+    if !data_existed {
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprintln!(
         "slices={} exit={:?} stdout={:?} stderr={:?}",
@@ -2210,7 +2224,7 @@ fn aosp_sh_real_binary_runs_script_with_toybox() {
         String::from_utf8_lossy(&out.stderr),
         stdout
     );
-    assert_eq!(stdout, "shell ok\ninner\nsh ok\n");
+    assert_eq!(stdout, "shell ok\ninner\ndata123\nsh ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",
