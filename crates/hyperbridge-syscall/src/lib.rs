@@ -58,6 +58,7 @@ pub const NR_FSTAT: u64 = 80;
 pub const NR_EXIT: u64 = 93;
 pub const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
+pub const NR_WAITID: u64 = 95;
 pub const NR_FUTEX: u64 = 98;
 pub const NR_SET_ROBUST_LIST: u64 = 99;
 pub const NR_GET_ROBUST_LIST: u64 = 100;
@@ -449,6 +450,16 @@ struct WaitWaiter {
     target: i64,
     status_ptr: u64,
     rusage_ptr: u64,
+    options: u64,
+}
+
+/// Thread bloqueada em `waitid`.
+#[derive(Debug)]
+struct WaitIdWaiter {
+    logical: u64,
+    parent: u64,
+    target: i64,
+    infop: u64,
     options: u64,
 }
 
@@ -1019,6 +1030,8 @@ pub struct MinimalKernel {
     child_events: BTreeMap<u64, VecDeque<ChildExit>>,
     /// Threads bloqueadas em `wait4`.
     wait_waiters: Vec<WaitWaiter>,
+    /// Threads bloqueadas em `waitid`.
+    wait_id_waiters: Vec<WaitIdWaiter>,
     /// Processos parados por job control: pid -> sinal que parou.
     proc_stops: BTreeMap<u64, u64>,
     /// Pedidos de parada/retomada de processo para o driver (scheduler).
@@ -1428,6 +1441,7 @@ impl MinimalKernel {
             processes: BTreeMap::new(),
             child_events: BTreeMap::new(),
             wait_waiters: Vec::new(),
+            wait_id_waiters: Vec::new(),
             proc_stops: BTreeMap::new(),
             job_requests: Vec::new(),
             fork_snapshots: BTreeMap::new(),
@@ -5626,6 +5640,43 @@ impl MinimalKernel {
         }
     }
 
+    /// Evento reportável por `waitid` (options WEXITED=4, WSTOPPED=2,
+    /// WCONTINUED=8).
+    fn waitid_event_allowed(event: ChildExit, options: u64) -> bool {
+        match event {
+            ChildExit::Exited(_) | ChildExit::Signaled(_) => options & 4 != 0,
+            ChildExit::Stopped(_) => options & 2 != 0,
+            ChildExit::Continued => options & 8 != 0,
+        }
+    }
+
+    /// `siginfo_t` (128 bytes) de `waitid`: SIGCHLD com `si_code` CLD_*,
+    /// `si_pid` e `si_status`.
+    fn waitid_siginfo(event: ChildExit, pid: u64) -> [u8; 128] {
+        let (code, status): (i32, i32) = match event {
+            ChildExit::Exited(s) => (1, s),
+            ChildExit::Signaled(s) => (2, s as i32),
+            ChildExit::Stopped(s) => (5, s as i32),
+            ChildExit::Continued => (6, 18),
+        };
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+        b[8..12].copy_from_slice(&code.to_le_bytes());
+        b[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+        b[24..28].copy_from_slice(&status.to_le_bytes());
+        b
+    }
+
+    /// Remove os livros de um filho terminal já coletado (wait4/waitid).
+    fn cleanup_reaped_child(&mut self, pid: u64) {
+        self.processes.remove(&pid);
+        self.proc_mm.remove(&pid);
+        self.proc_stops.remove(&pid);
+        self.proc_cmdline.remove(&pid);
+        self.proc_exe.remove(&pid);
+        self.proc_environ.remove(&pid);
+    }
+
     /// Escreve `status` (e zera rusage) de um filho no `wait4` síncrono.
     fn write_wait_status(
         status_ptr: u64,
@@ -5681,6 +5732,7 @@ impl MinimalKernel {
         self.child_events.entry(pid).or_default().push_back(exit);
         let parent = self.processes.get(&pid).map(|i| i.parent).unwrap_or(0);
         self.wake_child_waiters(pid, parent, memory);
+        self.wake_waitid_waiters(pid, parent);
         if Self::event_is_terminal(exit) && parent != 0 {
             self.queue_sigchld(parent, pid, exit);
         }
@@ -5693,6 +5745,47 @@ impl MinimalKernel {
         };
         self.child_events.entry(pid).or_default().push_back(event);
         self.wake_child_waiters(pid, info.parent, memory);
+        self.wake_waitid_waiters(pid, info.parent);
+    }
+
+    /// Acorda um `waitid` bloqueado cujo alvo/options aceita o evento da
+    /// frente da fila do filho `pid`.
+    fn wake_waitid_waiters(&mut self, pid: u64, parent: u64) {
+        let mut chosen: Option<usize> = None;
+        for (idx, w) in self.wait_id_waiters.iter().enumerate() {
+            if w.parent != parent || (w.target > 0 && w.target as u64 != pid) {
+                continue;
+            }
+            if let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
+                if Self::waitid_event_allowed(front, w.options) {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(pos) = chosen else {
+            return;
+        };
+        let w = self.wait_id_waiters.swap_remove(pos);
+        let Some(event) = self.child_events.get(&pid).and_then(|q| q.front()).copied() else {
+            return;
+        };
+        if w.options & 0x0100_0000 == 0 {
+            if let Some(q) = self.child_events.get_mut(&pid) {
+                q.pop_front();
+            }
+            if self.child_events.get(&pid).is_some_and(|q| q.is_empty()) {
+                self.child_events.remove(&pid);
+            }
+            if Self::event_is_terminal(event) {
+                self.cleanup_reaped_child(pid);
+            }
+        }
+        if w.infop != 0 {
+            let info = Self::waitid_siginfo(event, pid);
+            self.queue_write(w.logical, w.infop, &info);
+        }
+        self.wake_with_x0(w.logical, 0);
     }
 
     /// Acorda um `wait4` bloqueado do pai se o evento da frente da fila do
@@ -5721,12 +5814,7 @@ impl MinimalKernel {
             self.child_events.remove(&pid);
         }
         if Self::event_is_terminal(event) {
-            self.processes.remove(&pid);
-            self.proc_mm.remove(&pid);
-            self.proc_stops.remove(&pid);
-            self.proc_cmdline.remove(&pid);
-            self.proc_exe.remove(&pid);
-            self.proc_environ.remove(&pid);
+            self.cleanup_reaped_child(pid);
         }
         // O wait4 dorme no pai: o status vai para a memoria DELE, aplicada no
         // inicio da proxima fatia pelo driver.
@@ -5897,12 +5985,7 @@ impl MinimalKernel {
         }
         if let Some((pid, event)) = picked {
             if Self::event_is_terminal(event) {
-                self.processes.remove(&pid);
-                self.proc_mm.remove(&pid);
-                self.proc_stops.remove(&pid);
-                self.proc_cmdline.remove(&pid);
-                self.proc_exe.remove(&pid);
-                self.proc_environ.remove(&pid);
+                self.cleanup_reaped_child(pid);
             }
             Self::write_wait_status(status_ptr, rusage_ptr, event, memory);
             return ok(pid);
@@ -5916,6 +5999,124 @@ impl MinimalKernel {
             target,
             status_ptr,
             rusage_ptr,
+            options,
+        });
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `waitid(which, id, infop, options, rusage)`: coleta estado de filho
+    /// preenchendo `siginfo_t` (SIGCHLD/CLD_*). Suporta P_ALL/P_PID,
+    /// WEXITED/WSTOPPED/WCONTINUED, WNOHANG e WNOWAIT, síncrono e bloqueante.
+    fn waitid(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (which, id, infop, options) = (a[0], a[1], a[2], a[3]);
+        if which > 2 {
+            return err(EINVAL);
+        }
+        if options & (4 | 2 | 8) == 0 {
+            return err(EINVAL);
+        }
+        if options & !(1 | 2 | 4 | 8 | 0x0100_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
+            return err(EINVAL);
+        }
+        if infop == 0 {
+            return err(EFAULT);
+        }
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let children: Vec<u64> = self
+            .processes
+            .iter()
+            .filter(|(_, info)| info.parent == caller_pid)
+            .map(|(pid, _)| *pid)
+            .collect();
+        if children.is_empty() {
+            return err(ECHILD);
+        }
+        let target: i64 = match which {
+            0 => -1, // P_ALL
+            1 => {
+                // P_PID: id é pid_t (32 bits)
+                let pid = (id as u32 as i32) as i64;
+                if pid <= 0 {
+                    return err(ECHILD);
+                }
+                pid
+            }
+            2 => {
+                // P_PGID: modelo sem grupos reais; casa pid do filho.
+                let pg = (id as u32 as i32) as i64;
+                if pg == 0 {
+                    caller_pid as i64
+                } else {
+                    pg
+                }
+            }
+            _ => return err(EINVAL),
+        };
+        if target > 0 && !children.contains(&(target as u64)) {
+            return err(ECHILD);
+        }
+        let mut picked: Option<(u64, ChildExit)> = None;
+        for &pid in &children {
+            if target > 0 && pid != target as u64 {
+                continue;
+            }
+            loop {
+                let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied()
+                else {
+                    break;
+                };
+                if Self::waitid_event_allowed(front, options) {
+                    picked = Some((pid, front));
+                    break;
+                }
+                // Descarta eventos não pedidos (ex.: parada sem WSTOPPED).
+                if let Some(q) = self.child_events.get_mut(&pid) {
+                    q.pop_front();
+                }
+                if self.child_events.get(&pid).is_some_and(|q| q.is_empty()) {
+                    self.child_events.remove(&pid);
+                }
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+        if let Some((pid, event)) = picked {
+            if options & 0x0100_0000 == 0 {
+                if let Some(q) = self.child_events.get_mut(&pid) {
+                    q.pop_front();
+                }
+                if self.child_events.get(&pid).is_some_and(|q| q.is_empty()) {
+                    self.child_events.remove(&pid);
+                }
+                if Self::event_is_terminal(event) {
+                    self.cleanup_reaped_child(pid);
+                }
+            }
+            let info = Self::waitid_siginfo(event, pid);
+            if write_guest(memory, infop, &info).is_err() {
+                return err(EFAULT);
+            }
+            return ok(0);
+        }
+        if options & 1 != 0 {
+            // WNOHANG: nenhum filho mudou; zera siginfo.
+            let _ = write_guest(memory, infop, &[0u8; 128]);
+            return ok(0);
+        }
+        self.wait_id_waiters.push(WaitIdWaiter {
+            logical,
+            parent: caller_pid,
+            target,
+            infop,
             options,
         });
         SyscallDisposition::Block {
@@ -8557,6 +8758,7 @@ impl MinimalKernel {
                 }
             }
             NR_WAIT4 => self.wait4(thread_id, a, memory),
+            NR_WAITID => self.waitid(thread_id, a, memory),
             NR_EXECVE => self.execve(thread_id, a, context, memory),
             NR_GETPGID => ok(self.pid as u64),
             NR_SETSID => ok(self.pid as u64),
@@ -10995,6 +11197,45 @@ mod tests {
         let delivery = k.try_deliver_pending(tid(1), &mut c, &mut mem);
         assert_eq!(delivery, Some(SigDelivery::Frame(17)));
         assert_eq!(c.pc, 0x4000);
+    }
+
+    #[test]
+    fn waitid_siginfo_wnowait_and_wnohang() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut cc = ctx();
+        let mut cm = mem.snapshot();
+        let req = SyscallRequest::new(NR_EXIT_GROUP, [7, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(2), req, &mut cc, &mut cm).unwrap(),
+            SyscallDisposition::Exit { code: 7 }
+        ));
+        // waitid WEXITED|WNOWAIT: preenche siginfo e mantém o filho coletável.
+        let req = SyscallRequest::new(NR_WAITID, [1, 1001, 0x1100, 4 | 0x0100_0000, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 17);
+        assert_eq!(mem.read_u32(0x1108).unwrap(), 1); // CLD_EXITED
+        assert_eq!(mem.read_u32(0x1110).unwrap(), 1001);
+        assert_eq!(mem.read_u32(0x1118).unwrap(), 7);
+        // Ainda disponível para wait4.
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 7 << 8);
+        // Sem filhos: ECHILD; options sem WEXITED/WSTOPPED/WCONTINUED: EINVAL.
+        let req = SyscallRequest::new(NR_WAITID, [0, 0, 0x1100, 4 | 1, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ECHILD as i64)
+        );
+        let req = SyscallRequest::new(NR_WAITID, [0, 0, 0x1100, 1, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
     }
 
     #[test]

@@ -936,6 +936,20 @@ muta o frame na memória do processo certo e regrava o contexto. Teste
 unitário do kernel `sigchld_queued_to_parent_handler_on_child_exit` (40 no
 total). O shell real então faz `wait4`/`SIGCHLD`/exec do toybox correto.
 
+Quadragésimo nono teste (`waitid_probe_aarch64.elf`): **`waitid`**
+(syscall 95) com `siginfo_t` de 128 B (`si_signo=SIGCHLD(17)`,
+`si_code=CLD_EXITED(1)/CLD_KILLED(2)/CLD_STOPPED(5)`, `si_pid` em +16 e
+`si_status` em +24), `P_ALL`/`P_PID`, `WEXITED`/`WSTOPPED`/`WCONTINUED`,
+`WNOHANG` (zera siginfo e devolve 0; sem filhos `ECHILD`), `WNOWAIT`
+(entrega o evento sem consumir — o filho segue para `wait4`) e espera
+bloqueante (`WaitIdWaiter`, acordada em `wake_waitid_waiters` com
+`queue_write`/`wake_with_x0(0)`). O probe cobre filho `exit(7)` (código 1,
+status 7) + `wait4(WNOHANG)` depois do `WNOWAIT`; filho morto por SIGTERM
+(código 2, status 15); filho parado com SIGSTOP (código 5, status 19) e
+depois SIGKILL (código 2, status 9); validações (`EINVAL`/`ECHILD`) →
+`"waitid ok\n"`, exit 58 (~401 fatias, `unsupported: []`; +1 teste unitário
+no kernel, 41 no total).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
