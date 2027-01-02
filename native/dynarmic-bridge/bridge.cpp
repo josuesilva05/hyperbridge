@@ -32,6 +32,9 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint64_t fault_addr = 0;
     bool fault_write = false;
     uint8_t fault_size = 0;
+    // Último ExceptionRaised foi NoExecuteFault (busca de instrução em
+    // página não executável/ausente): vira MemoryFault{Execute} no Rust.
+    bool fetch_fault = false;
     // Trace opcional dos últimos PCs de bloco (via AddTicks), p/ bring-up.
     bool trace = false;
     bool step_trace = false;
@@ -133,9 +136,20 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     }
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
-        uint8_t b[4];
-        for (size_t i = 0; i < 4; ++i) b[i] = fetch_byte(vaddr + i);
-        return static_cast<std::uint32_t>(load_le(b, 4));
+        const uint64_t a = vaddr & 0x00FFFFFFFFFFFFFFull;
+        if (page_table != nullptr) {
+            uint8_t b[4];
+            for (size_t i = 0; i < 4; ++i) {
+                const uint64_t aa = (a + i) & 0x00FFFFFFFFFFFFFFull;
+                const uint64_t idx = aa >> 12;
+                const uint8_t* pg = idx < page_table_entries ? page_table[idx] : nullptr;
+                if (pg == nullptr) return std::nullopt;
+                b[i] = pg[aa & 0xFFF];
+            }
+            return static_cast<std::uint32_t>(load_le(b, 4));
+        }
+        if (!in_range(a, 4)) return std::nullopt;
+        return static_cast<std::uint32_t>(load_le(mem + a, 4));
     }
     std::uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
         uint8_t b[1];
@@ -241,8 +255,14 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
         last_svc = swi;
         if (jit) jit->HaltExecution(Dynarmic::HaltReason::UserDefined1);
     }
-    void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception /*exception*/) override {
+    void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override {
         exception_pc = pc;
+        fetch_fault = exception == Dynarmic::A64::Exception::NoExecuteFault;
+        if (fetch_fault) {
+            faulted = true;
+            fault_addr = pc & 0x00FFFFFFFFFFFFFFull;
+            fault_write = false;
+        }
         if (jit) jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
     }
     void AddTicks(std::uint64_t ticks) override {
@@ -366,6 +386,7 @@ uint32_t hb_jit_run(HbJit* hb, uint64_t ticks) {
     hb->callbacks.fault_addr = 0;
     hb->callbacks.fault_write = false;
     hb->callbacks.fault_size = 0;
+    hb->callbacks.fetch_fault = false;
     if (hb->callbacks.step_trace) {
         uint32_t halt = 0;
         for (size_t i = 0; i < 2000000; ++i) {
@@ -398,6 +419,7 @@ uint32_t hb_jit_fallback_count(const HbJit* jit) { return jit->callbacks.fallbac
 uint64_t hb_jit_exception_pc(const HbJit* jit) { return jit->callbacks.exception_pc; }
 uint64_t hb_jit_memory_fault_addr(const HbJit* jit) { return jit->callbacks.fault_addr; }
 uint32_t hb_jit_memory_fault_write(const HbJit* jit) { return jit->callbacks.fault_write ? 1u : 0u; }
+uint32_t hb_jit_fetch_fault(const HbJit* jit) { return jit->callbacks.fetch_fault ? 1u : 0u; }
 uint64_t hb_jit_fallback_pc(const HbJit* jit) { return jit->callbacks.fallback_pc; }
 
 void hb_jit_set_step_trace(HbJit* jit, int enable) {

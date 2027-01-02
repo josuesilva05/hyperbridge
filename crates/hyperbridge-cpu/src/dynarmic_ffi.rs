@@ -76,6 +76,7 @@ extern "C" {
     fn hb_jit_fallback_pc(jit: *const c_void) -> u64;
     fn hb_jit_memory_fault_addr(jit: *const c_void) -> u64;
     fn hb_jit_memory_fault_write(jit: *const c_void) -> u32;
+    fn hb_jit_fetch_fault(jit: *const c_void) -> u32;
     fn hb_jit_invalidate_range(jit: *mut c_void, addr: u64, len: usize);
     fn hb_jit_clear_cache(jit: *mut c_void);
     fn hb_jit_set_trace(jit: *mut c_void, enable: i32);
@@ -366,9 +367,17 @@ impl CpuExecutor for DynarmicExecutor<'_> {
             })
         } else if halt & HALT_USER3 != 0 {
             let pc = unsafe { hb_jit_exception_pc(self.jit) };
-            ExitReason::GuestException(GuestException::Unhandled {
-                pc,
-                message: "dynarmic ExceptionRaised".to_string(),
+            let fetch_fault = unsafe { hb_jit_fetch_fault(self.jit) } != 0;
+            ExitReason::GuestException(if fetch_fault {
+                GuestException::MemoryFault {
+                    addr: pc,
+                    access: AccessType::Execute,
+                }
+            } else {
+                GuestException::Unhandled {
+                    pc,
+                    message: "dynarmic ExceptionRaised".to_string(),
+                }
             })
         } else {
             ExitReason::TimesliceExpired

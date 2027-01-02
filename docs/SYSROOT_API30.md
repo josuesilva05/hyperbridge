@@ -713,10 +713,24 @@ mapeado (`MAPERR`), com handler `SA_SIGINFO` conferindo `sig`/`si_code`/
 `si_addr` e saindo 77 → `"segv ok\n"`, exit 47 (~391 fatias,
 `unsupported: []`; +1 teste unitário no kernel). De quebra, `wait4` passou a
 truncar o `pid_t` para 32 bits (o ABI manda `-1` zero-estendido em `w0`; sem
-isso `wait4(-1)` virava `4294967295` e retornava `ECHILD`). Na época, o
-frame `SA_SIGINFO` ainda não preenchia `ucontext` (resolvido no 39º teste) e
-faults de *busca de instrução* (executar em página não mapeada) continuam
-virando `GuestException::Unhandled` no fallback do tradutor.
+isso `wait4(-1)` virava `4294967295` e retornava `ECHILD`). O mesmo
+teste cobre **faults de busca de instrução**: `MemoryReadCode` devolve
+`std::nullopt` quando alguma página dos 4 bytes da instrução está ausente da
+page table (não mapeada/PROT_NONE); o tradutor emite
+`Exception::NoExecuteFault`, o callback `ExceptionRaised` marca
+`fetch_fault` e o executor converte o `HALT_USER3` em
+`MemoryFault { addr: pc, access: Execute }` (demais `ExceptionRaised` seguem
+`Unhandled`). O kernel entrega SIGSEGV com `si_code` MAPERR/ACCERR e
+`si_addr=pc` (inclusive `fault_address` no mcontext). Casos 7-9: salto para
+NULL com SIG_DFL (filho morto por sinal 11), salto para `0x50000000` não
+mapeado e salto para página `PROT_NONE` com handler `SA_SIGINFO` que confere
+`si_code`/`si_addr`/`fault_address` e redireciona `uc_mcontext.pc` para uma
+função `on_recover` (que sai 77 se tudo bater). O ponteiro de função é
+`volatile` no probe porque `fn()` com função nula constante é UB e o clang
+`-O2` pode eliminar a chamada. (~412 fatias; o frame `SA_SIGINFO` passou a
+ter `ucontext` real no 39º teste). Limitação restante: executar uma página
+mapeada **sem X** (ex.: `PROT_READ`/`PROT_WRITE`) não é distinguido na page
+table de leitura (que contém páginas R ou X); NX fino fica para depois.
 
 Trigésimo nono teste (`ucontext_probe_aarch64.elf`): **`ucontext_t` real
 no frame `SA_SIGINFO`**. O frame de sinal cresceu para `0x1400` bytes

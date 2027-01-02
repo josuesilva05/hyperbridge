@@ -64,6 +64,7 @@ uint32_t hb_jit_fallback_count(const HbJit* jit); // nº de InterpreterFallback
 uint64_t hb_jit_exception_pc(const HbJit* jit);   // último ExceptionRaised (0 se nenhum)
 uint64_t hb_jit_memory_fault_addr(const HbJit* jit);  // endereço do último fault de dados
 uint32_t hb_jit_memory_fault_write(const HbJit* jit); // 1 se o fault foi escrita
+uint32_t hb_jit_fetch_fault(const HbJit* jit); // 1 se o último ExceptionRaised foi NoExecuteFault
 uint64_t hb_jit_fallback_pc(const HbJit* jit);    // PC do último InterpreterFallback (0 se nenhum)
 
 // Trace opcional dos PCs de bloco (chamados em AddTicks), p/ depuração.

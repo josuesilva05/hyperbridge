@@ -70,6 +70,53 @@ static void on_segv(int sig, void* info, void* uctx) {
     }
 }
 
+static unsigned long ld64b(const unsigned char* p) {
+    unsigned long v = 0;
+    for (int i = 0; i < 8; i++) v |= ((unsigned long)p[i]) << (8 * i);
+    return v;
+}
+
+static void st64b(unsigned char* p, unsigned long v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+
+static int ld32b(const unsigned char* p) {
+    return (int)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+}
+
+static volatile int g_fetch_code = 0;
+static volatile unsigned long g_fetch_si = 0;
+static volatile unsigned long g_fetch_fa = 0;
+
+// Handler de busca de instrucao: valida siginfo/fault_address e redireciona
+// uc_mcontext.pc para on_recover (que decide 77/88).
+static void on_recover(void) {
+    int ok = (g_expect_code != 0 && g_fetch_code == g_expect_code &&
+              g_fetch_si == g_expect_addr && g_fetch_fa == g_expect_addr);
+    syscall(SYS_exit_group, ok ? 77 : 88);
+    for (;;) {
+    }
+}
+
+static void on_segv_fetch(int sig, void* info, void* uctx) {
+    (void)sig;
+    unsigned char* i = (unsigned char*)info;
+    unsigned char* uc = (unsigned char*)uctx;
+    unsigned char* mc = uc + 176;
+    g_fetch_code = ld32b(i + 8);
+    g_fetch_si = ld64b(i + 16);
+    g_fetch_fa = ld64b(mc + 0);
+    st64b(mc + 264, (unsigned long)on_recover);
+}
+
+static int install_fetch_handler(void) {
+    struct ksigaction act;
+    for (unsigned long i = 0; i < sizeof(act); i++) ((char*)&act)[i] = 0;
+    act.sa_flags = SA_SIGINFO;
+    act.sa_handler = (void (*)(int))on_segv_fetch;
+    return sigaction(SIGSEGV, &act, 0);
+}
+
 static int install_handler(void) {
     struct ksigaction act;
     for (unsigned long i = 0; i < sizeof(act); i++) ((char*)&act)[i] = 0;
@@ -176,6 +223,46 @@ void _start(void) {
         volatile int v = *(volatile int*)0x50000000UL;
         (void)v;
         _exit(96);
+    }
+    if (pid < 0) exit(489);
+    expect_exit(77);
+
+    // 7) busca de instrucao em NULL (SIG_DFL) -> filho morto por SIGSEGV.
+    pid = fork();
+    if (pid == 0) {
+        signal(SIGSEGV, (void*)0);
+        void (*volatile fn)(void) = (void (*)(void))0;
+        fn();
+        _exit(97);
+    }
+    if (pid < 0) exit(489);
+    expect_signal(SIGSEGV);
+
+    // 8) busca em 0x50000000 (nao mapeado) -> handler redireciona o pc.
+    pid = fork();
+    if (pid == 0) {
+        if (install_fetch_handler() != 0) _exit(98);
+        g_expect_code = SEGV_MAPERR;
+        g_expect_addr = 0x50000000UL;
+        void (*volatile fn)(void) = (void (*)(void))0x50000000UL;
+        fn();
+        _exit(98);
+    }
+    if (pid < 0) exit(489);
+    expect_exit(77);
+
+    // 9) busca em pagina PROT_NONE -> ACCERR, handler redireciona o pc.
+    pid = fork();
+    if (pid == 0) {
+        if (install_fetch_handler() != 0) _exit(99);
+        unsigned long p = map_anon(PROT_WRITE);
+        if (p > (unsigned long)-4096) _exit(99);
+        if (syscall(SYS_mprotect, p, 4096, PROT_NONE) != 0) _exit(99);
+        g_expect_code = SEGV_ACCERR;
+        g_expect_addr = p;
+        void (*volatile fn)(void) = (void (*)(void))p;
+        fn();
+        _exit(99);
     }
     if (pid < 0) exit(489);
     expect_exit(77);
