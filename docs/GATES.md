@@ -17,35 +17,35 @@ camada Java só começa depois do G4 e 120 fps é meta pós-viabilidade (G7).
 
 ## Próximas fatias do G3 (ordem sugerida)
 
-1. ~~**Sockets AF_UNIX**: `socketpair`, `socket`+`bind`/`listen`/`accept`/
-   `connect` por caminho e abstrato, `sendto`/`recvfrom`, `shutdown`,
-   `getsockname`/`getpeername`, readiness em `poll`/`epoll`,
-   `sendmsg`/`recvmsg` com `SCM_RIGHTS`.~~ Feito (20º, 21º e 24º testes;
-   inclui CFI shadow do linker + `mremap` FIXED). Falta:
-   `socket(AF_INET/AF_NETLINK)` loopback, `/dev/socket/logd` de verdade (hoje
-   o namespace é virtual do kernel).
-2. ~~**Processos**: `clone` fork-like + `wait4` + `execve` estático.~~ Feito
-   (30º teste); fork com snapshot COW por processo e `fork()` da libc
-   funcional (33º teste); `execve` de dinâmicos via `PT_INTERP`/`linker64` e
-   arenas de mm por processo (34º teste), COW fino por página (`Arc` +
-   fault de escrita resolvido), fds/arquivos e `FD_CLOEXEC` por processo,
-   `/proc/self/{exe,cmdline,status,stat}` e `cwd`/`umask`/`rlimits`/
-   `sigactions` por processo (41º..44º testes).
-3. ~~**Sinais**: máscaras por thread (`rt_sigprocmask` real),
-   `rt_sigpending`, `kill`/`tkill`/`tgkill` self e cross-thread (pump entrega
-   na thread acordada via `try_deliver_pending`), `sigaltstack` real
-   (`SA_ONSTACK`/`SS_ONSTACK`).~~ Feito (23º e 25º testes). Falta:
-   ~~`rt_sigsuspend`/`rt_sigtimedwait`/`sigwait`/`sigqueue`~~ (26º teste).
-   Falta: `SIGPIPE` em pipe/socket sem leitor, terminação por `SIG_DFL`
-   (ex.: SIGSEGV/SIGABRT reais) e siginfo para `SA_SIGINFO` em sinais
-   diretos (hoje sintético).
-4. **`/proc`**: `stat`, `statm`, `limits`, mais linhas de `status`,
-   `/proc/self/task/<tid>/`.
-5. **`futex` robusto** (`set_robust_list` real, `FUTEX_ROBUST*`, `FUTEX_LOCK_PI`/
-   `FUTEX_UNLOCK_PI` p/ `pthread_mutex` robusto/PI).
-6. **Binário NDK real**: compilar com headers/toolchain do NDK (se disponível
-   offline) e rodar como `hb-elf-test` ampliado; differential com o AOSP
-   API 30 de referência.
+1. ~~**Sockets AF_UNIX**~~ (20º/21º/24º testes) e ~~**AF_INET loopback**~~
+   (29º teste); ~~**logd virtual**~~ (`/dev/socket/logdw` + leitor
+   `/dev/socket/logdr`/`logcat`, 35º/45º/47º testes). Falta:
+   `AF_NETLINK` e streaming contínuo do logd (hoje `stream` devolve o dump
+   atual e fecha).
+2. ~~**Processos**: fork/wait4/execve estático e dinâmico, arenas de mm,
+   COW fino por página, fds/`FD_CLOEXEC`, `/proc/self/{exe,cmdline,environ,
+   status,stat}`, `cwd`/`umask`/`rlimits`/`sigactions` por processo, dirs
+   sintéticos `/proc/self/{fd,task}`, fd de console duplicado~~ (30º e
+   33º..44º testes; 46º..48º com binários AOSP reais toybox/logcat/sh).
+3. ~~**Sinais**: máscaras, `kill`/`tkill`/`tgkill`, `sigaltstack`,
+   `rt_sigsuspend`/`rt_sigtimedwait`/`sigwait`/`sigqueue`, `SIGPIPE`,
+   terminação `SIG_DFL`, `SA_SIGINFO` com `siginfo`/`ucontext`, SIGSEGV
+   síncrono de dados/fetch/NX, `SIGCHLD` ao pai com handler e frame na
+   memória do processo forkado~~ (8º, 17º, 23º, 25º, 26º, 31º/32º, 37º..39º,
+   48º testes). Falta: `waitid`/grupos de processos (`setpgid` real) e
+   `SIGCHLD` com `si_status` detalhado para todos os eventos.
+4. ~~**`/proc`**: `stat`, `statm`, `limits`, `status`, `/proc/self/task/<tid>/`,
+   `comm`, `maps`, `fd/N`, `cwd`, `root` e dirs sintéticos~~ (22º, 22º.. e
+   43º/45º testes). Falta `/dev/__properties__`/área de propriedades real
+   (hoje `property_get` cai no default).
+5. ~~**`futex` robusto/PI**~~ (28º teste).
+6. ~~**Binários AOSP reais**: `/system/bin/toybox`, `/system/bin/logcat` e
+   `/system/bin/sh` rodam via linker64 + libs reais (46º..48º testes,
+   extraídos pelo `sysroot_from_super.py`)~~. Falta: binário compilado com
+   headers/toolchain oficiais do NDK (os probes dinâmicos freestanding já
+   cobrem TLS/libc++/exceções/dlopen) e um differential formal automatizado
+   contra execução AOSP API 30 de referência (os testes comparam valores
+   conhecidos do AOSP).
 
 ## Prioridades imediatas (G0/G1)
 
