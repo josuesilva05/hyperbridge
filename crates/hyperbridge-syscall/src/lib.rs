@@ -30,6 +30,8 @@ pub const NR_DUP: u64 = 23;
 pub const NR_DUP3: u64 = 24;
 pub const NR_FCNTL: u64 = 25;
 pub const NR_IOCTL: u64 = 29;
+pub const NR_STATFS: u64 = 43;
+pub const NR_FSTATFS: u64 = 44;
 pub const NR_FACCESSAT: u64 = 48;
 pub const NR_OPENAT: u64 = 56;
 pub const NR_CLOSE: u64 = 57;
@@ -48,6 +50,7 @@ pub const NR_FUTEX: u64 = 98;
 pub const NR_SET_ROBUST_LIST: u64 = 99;
 pub const NR_CLOCK_GETTIME: u64 = 113;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
+pub const NR_SCHED_GETAFFINITY: u64 = 123;
 pub const NR_SIGALTSTACK: u64 = 132;
 pub const NR_RT_SIGACTION: u64 = 134;
 pub const NR_RT_SIGPROCMASK: u64 = 135;
@@ -64,6 +67,7 @@ pub const NR_GETEGID: u64 = 177;
 pub const NR_GETTID: u64 = 178;
 pub const NR_BRK: u64 = 214;
 pub const NR_MUNMAP: u64 = 215;
+pub const NR_MREMAP: u64 = 216;
 pub const NR_MMAP: u64 = 222;
 pub const NR_MPROTECT: u64 = 226;
 pub const NR_GETRANDOM: u64 = 278;
@@ -90,6 +94,10 @@ const BRK_LIMIT: u64 = 0x7000_0000;
 /// table do `DynarmicExecutor`).
 const MMAP_START: u64 = 0x2000_0000;
 const MMAP_LIMIT: u64 = 0x4000_0000;
+/// Arena de reservas grandes PROT_NONE (ex.: região primária do scudo pede
+/// 8,25 GiB). Coberta pela page table de 16 GiB (bits=34) do executor.
+const RESERVE_START: u64 = 0x1_0000_0000;
+const RESERVE_LIMIT: u64 = 0x4_0000_0000;
 const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 
@@ -124,6 +132,9 @@ pub struct MinimalKernel {
     files: BTreeMap<u64, OpenFile>,
     next_fd: u64,
     mmap_next: u64,
+    /// Reservas `PROT_NONE` ainda sem páginas materiais: `(início, tamanho)`.
+    reservations: Vec<(u64, u64)>,
+    reserve_next: u64,
 }
 
 impl Default for MinimalKernel {
@@ -192,6 +203,8 @@ impl MinimalKernel {
             files: BTreeMap::new(),
             next_fd: 3,
             mmap_next: MMAP_START,
+            reservations: Vec::new(),
+            reserve_next: RESERVE_START,
         }
     }
 
@@ -629,6 +642,26 @@ impl MinimalKernel {
         ok(n as u64)
     }
 
+    /// `struct statfs` do aarch64 (120 bytes; campos `u64` + `f_fsid` 8 B).
+    fn statfs_into(&self, addr: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let mut out = [0u8; 120];
+        // f_type EXT4_SUPER_MAGIC; bsize/frsize 4096; namelen 255; flags ST_VALID.
+        out[0..8].copy_from_slice(&0xEF53u64.to_le_bytes());
+        out[8..16].copy_from_slice(&(PAGE_SIZE).to_le_bytes());
+        out[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes()); // f_blocks
+        out[24..32].copy_from_slice(&0x0C_0000u64.to_le_bytes()); // f_bfree
+        out[32..40].copy_from_slice(&0x0C_0000u64.to_le_bytes()); // f_bavail
+        out[40..48].copy_from_slice(&0x1000u64.to_le_bytes()); // f_files
+        out[48..56].copy_from_slice(&0x0FF0u64.to_le_bytes()); // f_ffree
+        out[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
+        out[72..80].copy_from_slice(&(PAGE_SIZE).to_le_bytes()); // f_frsize
+        out[80..88].copy_from_slice(&0x20u64.to_le_bytes()); // f_flags
+        if memory.write_bytes(addr, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
     fn faccessat(&self, dirfd: u64, pathname: u64, memory: &GuestMemory) -> SyscallDisposition {
         let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
             return err(EFAULT);
@@ -639,15 +672,35 @@ impl MinimalKernel {
         }
     }
 
+    fn is_reserved(&self, page: u64) -> bool {
+        self.reservations
+            .iter()
+            .any(|(start, len)| page >= *start && page < start.saturating_add(*len))
+    }
+
     fn mmap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
-        if len == 0 || len > (1 << 30) {
+        if len == 0 || len > (1 << 34) {
             return err(EINVAL);
         }
         let len = (len + PAGE_MASK) & !PAGE_MASK;
         let protection = PageProtection::new(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
         let map_fixed = flags & 0x10 != 0;
         let anon = flags & 0x20 != 0;
+        // Reserva grande PROT_NONE (ex.: arena primária do scudo): só anota,
+        // sem materializar páginas; `mprotect` materializa sob demanda.
+        if !map_fixed && protection == PageProtection::NONE {
+            let base = self.reserve_next;
+            let Some(next) = base.checked_add(len) else {
+                return err(ENOMEM);
+            };
+            if next > RESERVE_LIMIT {
+                return err(ENOMEM);
+            }
+            self.reserve_next = next;
+            self.reservations.push((base, len));
+            return ok(base);
+        }
         let target = if map_fixed {
             let base = addr & !PAGE_MASK;
             if base == 0 {
@@ -665,7 +718,7 @@ impl MinimalKernel {
             self.mmap_next = next;
             base
         };
-        if target < 0x1_0000 || target.checked_add(len).is_none_or(|e| e > MMAP_LIMIT) {
+        if target < 0x1_0000 || target.checked_add(len).is_none_or(|e| e > RESERVE_LIMIT) {
             return err(ENOMEM);
         }
         // MAP_FIXED substitui páginas existentes no intervalo.
@@ -726,13 +779,26 @@ impl MinimalKernel {
         }
         let len = (len + PAGE_MASK) & !PAGE_MASK;
         let first = addr & !PAGE_MASK;
-        let mut page = first;
-        while page < first + len {
-            if memory.is_mapped(page) {
-                let _ = memory.unmap(page, PAGE_SIZE);
-            }
-            page += PAGE_SIZE;
+        let end = first.saturating_add(len);
+        if memory.unmap(first, len).is_err() {
+            return err(EINVAL);
         }
+        // Remove/recorta reservas que se sobrepõem a [first, end).
+        let mut kept = Vec::new();
+        for (rs, rl) in self.reservations.drain(..) {
+            let re = rs.saturating_add(rl);
+            if re <= first || rs >= end {
+                kept.push((rs, rl));
+            } else {
+                if first > rs {
+                    kept.push((rs, first - rs));
+                }
+                if end < re {
+                    kept.push((end, re - end));
+                }
+            }
+        }
+        self.reservations = kept;
         ok(0)
     }
 
@@ -750,13 +816,14 @@ impl MinimalKernel {
             return ok(0);
         }
         let len = (len + PAGE_MASK) & !PAGE_MASK;
+        let end = addr.saturating_add(len);
         let protection = PageProtection::new(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
-        // Aplica em subintervalos mapeados (buracos são ignorados).
         let mut cursor = addr;
-        while cursor < addr + len {
+        while cursor < end {
             if memory.protection(cursor).is_some() {
+                // Run de páginas já mapeadas recebe a nova proteção de uma vez.
                 let run_start = cursor;
-                while cursor < addr + len && memory.protection(cursor).is_some() {
+                while cursor < end && memory.protection(cursor).is_some() {
                     cursor += PAGE_SIZE;
                 }
                 if memory
@@ -765,11 +832,113 @@ impl MinimalKernel {
                 {
                     return err(ENOMEM);
                 }
+            } else if self.is_reserved(cursor) {
+                if protection == PageProtection::NONE {
+                    // Continua reservada (sem páginas materiais).
+                    cursor += PAGE_SIZE;
+                    continue;
+                }
+                // Run de páginas reservadas: materializa com a proteção pedida.
+                let run_start = cursor;
+                while cursor < end
+                    && memory.protection(cursor).is_none()
+                    && self.is_reserved(cursor)
+                {
+                    cursor += PAGE_SIZE;
+                }
+                if memory
+                    .map_zeroed(run_start, cursor - run_start, protection)
+                    .is_err()
+                {
+                    return err(ENOMEM);
+                }
             } else {
-                cursor += PAGE_SIZE;
+                return err(ENOMEM);
             }
         }
         ok(0)
+    }
+
+    /// `mremap(old_addr, old_size, new_size, flags, new_addr)` — suporta
+    /// `MREMAP_MAYMOVE` (1) e `MREMAP_FIXED` (2): copia páginas materiais e a
+    /// proteção, libera a origem quando move. Usado pelo CFI shadow do linker.
+    fn mremap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (old_addr, old_size, new_size, flags, new_addr) = (a[0], a[1], a[2], a[3], a[4]);
+        if old_addr & PAGE_MASK != 0 || old_size == 0 || new_size == 0 {
+            return err(EINVAL);
+        }
+        let old_addr = old_addr & !PAGE_MASK;
+        let old_len = (old_size + PAGE_MASK) & !PAGE_MASK;
+        let new_len = (new_size + PAGE_MASK) & !PAGE_MASK;
+        let may_move = flags & 1 != 0;
+        let fixed = flags & 2 != 0;
+        let dest = if fixed {
+            if new_addr == 0 || new_addr & PAGE_MASK != 0 {
+                return err(EINVAL);
+            }
+            new_addr
+        } else if new_len <= old_len || !may_move {
+            old_addr
+        } else {
+            let base = self.mmap_next;
+            let Some(next) = base.checked_add(new_len) else {
+                return err(ENOMEM);
+            };
+            if next > MMAP_LIMIT {
+                return err(ENOMEM);
+            }
+            self.mmap_next = next;
+            base
+        };
+        if dest == old_addr && new_len <= old_len {
+            return ok(dest);
+        }
+        // Lê páginas materiais antigas (conteúdo + proteção).
+        let mut pages: Vec<(u64, PageProtection, Vec<u8>)> = Vec::new();
+        let mut last_prot = PageProtection::READ_WRITE;
+        let mut cursor = old_addr;
+        let old_end = old_addr.saturating_add(old_len);
+        while cursor < old_end {
+            if let Some(prot) = memory.protection(cursor) {
+                let mut buf = vec![0u8; PAGE_SIZE as usize];
+                let _ = memory.read_bytes(cursor, &mut buf);
+                pages.push((cursor - old_addr, prot, buf));
+                last_prot = prot;
+            }
+            cursor += PAGE_SIZE;
+        }
+        // Libera o destino e copia.
+        let mut p = dest;
+        let dest_end = dest.saturating_add(new_len);
+        while p < dest_end {
+            if memory.is_mapped(p) {
+                let _ = memory.unmap(p, PAGE_SIZE);
+            }
+            p += PAGE_SIZE;
+        }
+        for (off, prot, buf) in &pages {
+            if *off >= new_len {
+                continue;
+            }
+            let target = dest + off;
+            if memory.map_zeroed(target, PAGE_SIZE, *prot).is_err() {
+                return err(ENOMEM);
+            }
+            let _ = memory.write_bytes(target, buf);
+        }
+        // Extensão além do tamanho antigo: páginas zeradas com a última proteção.
+        let mut ext = old_len.min(new_len);
+        while ext < new_len {
+            let target = dest + ext;
+            if memory.map_zeroed(target, PAGE_SIZE, last_prot).is_err() {
+                return err(ENOMEM);
+            }
+            ext += PAGE_SIZE;
+        }
+        if dest != old_addr {
+            let _ = memory.unmap(old_addr, old_len);
+        }
+        ok(dest)
     }
 
     fn prctl(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
@@ -828,8 +997,24 @@ impl MinimalKernel {
             NR_NEWFSTATAT => self.newfstatat(a[0], a[1], a[2], a[3], memory),
             NR_READLINKAT => self.readlinkat(a[0], a[1], a[2], a[3], memory),
             NR_FACCESSAT => self.faccessat(a[0], a[1], memory),
+            NR_FSTATFS => {
+                if a[0] > 2 && !self.files.contains_key(&a[0]) {
+                    return err(EBADF);
+                }
+                self.statfs_into(a[1], memory)
+            }
+            NR_STATFS => {
+                let Some(path) = read_c_string(memory, a[0], MAX_PATH) else {
+                    return err(EFAULT);
+                };
+                if self.resolve_guest_path(AT_FDCWD, &path).is_none() {
+                    return err(ENOENT);
+                }
+                self.statfs_into(a[1], memory)
+            }
             NR_MMAP => self.mmap(a, memory),
             NR_MUNMAP => self.munmap(a[0], a[1], memory),
+            NR_MREMAP => self.mremap(a, memory),
             NR_MPROTECT => self.mprotect(a[0], a[1], a[2], memory),
             NR_PRCTL => self.prctl(a, memory),
             NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
@@ -848,7 +1033,19 @@ impl MinimalKernel {
                 ok(0)
             }
             NR_SCHED_GETSCHEDULER => ok(0), // SCHED_OTHER
-            NR_SOCKET => err(EACCES),       // sem netd/logd no G3 inicial
+            NR_SCHED_GETAFFINITY => {
+                // Máscara com só a CPU 0 (cpusetsize em a[1], máscara em a[2]).
+                if a[2] != 0 {
+                    let n = (a[1] as usize).min(8);
+                    let mut mask = [0u8; 8];
+                    mask[0] = 1;
+                    if memory.write_bytes(a[2], &mask[..n]).is_err() {
+                        return err(EFAULT);
+                    }
+                }
+                ok(0)
+            }
+            NR_SOCKET => err(EACCES), // sem netd/logd no G3 inicial
             NR_SET_ROBUST_LIST => ok(0),
             NR_CLOCK_GETTIME => {
                 let out = [0u8; 16];
@@ -1273,5 +1470,43 @@ mod tests {
         assert_eq!(mem.protection(mapped), Some(PageProtection::READ));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prot_none_reservation_materializes_on_mprotect_and_mremap_moves() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // Reserva PROT_NONE de 8 GiB (estilo scudo): só anota, sem páginas.
+        let req = SyscallRequest::new(NR_MMAP, [0, 0x2_0000_0000, 0, 0x4022, (-1i64) as u64, 0]);
+        let base = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(base, RESERVE_START);
+        assert!(!mem.is_mapped(base));
+        assert_eq!(mem.mapped_pages(), 1); // só a página 0x1000 do setup
+
+        // mprotect materializa 2 páginas RW da reserva.
+        let req = SyscallRequest::new(NR_MPROTECT, [base, 0x2000, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.protection(base), Some(PageProtection::READ_WRITE));
+        mem.write_bytes(base, b"hi").unwrap();
+
+        // mremap FIXED|MAYMOVE para outro endereço livre (dentro do limite de 16 GiB).
+        let dest = 0x3_2000_0000u64;
+        let req = SyscallRequest::new(NR_MREMAP, [base, 0x2000, 0x2000, 3, dest, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64,
+            dest
+        );
+        assert!(!mem.is_mapped(base));
+        assert_eq!(mem.protection(dest), Some(PageProtection::READ_WRITE));
+        let mut got = [0u8; 2];
+        mem.read_bytes(dest, &mut got).unwrap();
+        assert_eq!(&got, b"hi");
+
+        // mprotect em página não mapeada e fora de reserva -> -ENOMEM.
+        let req = SyscallRequest::new(NR_MPROTECT, [0x1234_0000, 0x1000, 3, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOMEM as i64)
+        );
     }
 }

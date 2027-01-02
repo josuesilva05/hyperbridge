@@ -76,16 +76,15 @@ recurso além do v8.0 é `CRC32` (obrigatório no v8.0, HWCAP_CRC32). HWCAP
 honesto do baseline: `CRC32` (demais bits 0) até aparecer algum `.so` real
 do workload usando extensões.
 
-## 5. Sonda G3 — `linker64` real no Dynarmic (em andamento)
+## 5. Sonda G3 — `linker64` real no Dynarmic ✅
 
-Teste-sonda: `crates/hyperbridge-runtime/tests/g3_linker_probe.rs` (pulado se
+Teste: `crates/hyperbridge-runtime/tests/g3_linker_probe.rs` (pulado se
 `HB_AOSP_SYSROOT` não estiver definido). Carrega `linker64` em bias
 `0x3000_0000`, o fixture dinâmico `tests/fixtures/dyn_probe_aarch64.elf`
 (`PT_INTERP=/system/bin/linker64`, `DT_NEEDED=libc.so`, `_start`: `exit(7)`)
-em `0x1000_0000`, monta pilha estilo Linux em `0x3FFF_1F00` (argc/argv/envp e
-**auxv logo após o envp**, que é como o bionic o localiza; `AT_BASE=LINKER_BIAS`
-— com `AT_BASE=0` o bionic assume "linker rodando sozinho" e não faz a
-self-relocation).
+em `0x1000_0000`, monta pilha estilo Linux em `0x3FFF_1F00` e executa:
+**o linker64 real + libc.so real carregam, realocam e chegam ao `_start` do
+probe, que sai com 7** (~344 fatias de `svc`, `unsupported: []`, stderr vazio).
 
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
@@ -94,26 +93,34 @@ $env:HB_AOSP_SYSROOT="$env:LOCALAPPDATA\hyperbridge\aosp-30\sysroot"
 cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture
 ```
 
-O que já funciona (sonda chega a ~81 fatias de `svc`, sem `unsupported`):
-- self-relocation do linker e resolução dos **ifuncs** (`IRELATIVE`/`.rela.iplt`,
-  inclusive `strlen` via GOT);
-- `getpid`, `mmap` anônimo/file-backed, `mprotect`, `munmap`, `openat` (sysroot
-  + `/dev/null`), `read`/`pread64`/`write`/`writev`, `close`, `lseek`, `fstat`/
-  `newfstatat`, `readlinkat`/`fstat` sintéticos para `/proc/self/exe` e
-  `/proc/self/fd/N`, `fcntl` (`GETFL`/`GETFD`/`F_SETFD`/dup), `dup3`, `prctl`,
-  `rt_sigaction`/`rt_sigprocmask`/`sigaltstack`, `clock_gettime`/`gettimeofday`,
-  `sched_getscheduler`, `faccessat`;
-- `GuestMemory` ganhou contador de geração: o `DynarmicExecutor` reconstrói a
-  page table quando `mmap`/`mprotect`/`unmap` mudam o mapa durante a execução.
-
-Ponto atual de falha: após carregar config/namespace (`(default)`) e mapear a
-primeira lib, há um salto para `pc=0` (`InterpreterFallback` em 0) — em
-investigação. A sonda ainda não chega ao `_start` do probe.
+O caminho percorrido (e as lições que cada falha deixou):
+1. **auxv**: fica ACIMA do SP inicial e **imediatamente após o terminador do
+   envp** (o linker o localiza caminhando argv/envp); `AT_PHDR`/`AT_PHENT`/
+   `AT_PHNUM` do probe, `AT_ENTRY`, `AT_RANDOM`, `AT_EXECFN`, `AT_HWCAP=CRC32`.
+2. **`AT_BASE` ≠ 0**: com `AT_BASE=0` o bionic assume "linker executado
+   sozinho", usa `AT_PHDR` como phdr dele mesmo e não aplica a self-relocation
+   (GOT de ifunc fica zero → salto para 0). `AT_BASE = LINKER_BIAS`.
+3. **Self-relocation + ifuncs** do linker (`IRELATIVE`/`.rela.iplt`) reservam
+   o `strlen` via GOT.
+4. **Syscalls**: sysroot (`openat`/`read`/`pread64`/`lseek`/`fstat`/
+   `newfstatat`/`readlinkat`/`faccessat`), `/dev/null`, `/proc/self/exe` e
+   `/proc/self/fd/N` sintéticos, `mmap` anônimo/file-backed/MAP_FIXED,
+   `mprotect`, `munmap`, `mremap` (CFI shadow do linker), `fcntl`, `dup`/`dup3`,
+   `writev`, `rt_sigaction`/`rt_sigprocmask`/`sigaltstack`, `clock_gettime`/
+   `gettimeofday`, `sched_getscheduler`/`sched_getaffinity`, `prctl`,
+   `statfs`/`fstatfs`, `getrandom`, `getpid`/`gettid`/`uid`/`gid`.
+5. **Pilha**: região de ~1 MiB (0x3FF0_0000..0x3FFF_4000). Com 4 páginas o SP
+   do linker saiu do mapa; frames salvos viraram zeros e o `ret` saltou p/ 0.
+6. **Reservas PROT_NONE esparsas**: o scudo (libc) reserva 8,25 GiB com
+   `mmap(PROT_NONE)`; o kernel só anota a reserva (arena 4–16 GiB) e o
+   `mprotect` materializa páginas sob demanda no `GuestMemory`.
+7. **Page table de 16 GiB** (bits=34) no executor, atualizada incrementalmente
+   quando a geração do `GuestMemory` muda (`iter_pages`, sem zerar 64 MiB).
 
 ## 6. Próximos passos do G3
-1. Investigar o salto para `pc=0` após a criação do namespace (provável ponteiro
-   de função de `soinfo`/constructor não inicializado no nosso setup de auxv).
-2. Completar o carregamento de `libc.so` (leitura de `ld.config`, relocação,
-   `.init_array`) até o `_start` do `dyn_probe_aarch64.elf` rodar e sair 7.
-3. `/proc/self/maps` dinâmico e `DT_NEEDED` recursivo (`libc.so`, `libm.so`,
-   `libdl.so`); `futex` real para `pthread`.
+1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP
+   API 30; binário NDK real com `malloc`, TLS, `pthread` (`futex` real ainda
+   é `-ENOSYS`), sinais.
+2. `/proc/self/maps` dinâmico e `DT_NEEDED` recursivo de mais libs
+   (`libm.so`, `libdl.so`, `liblog.so`, ...).
+3. `futex` real para `pthread`; `clone`/threads; `socket`/logd (hoje EACCES).

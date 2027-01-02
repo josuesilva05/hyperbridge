@@ -63,6 +63,10 @@ uint32_t hb_jit_fallback_count(const HbJit* jit); // nº de InterpreterFallback
 uint64_t hb_jit_exception_pc(const HbJit* jit);   // último ExceptionRaised (0 se nenhum)
 uint64_t hb_jit_fallback_pc(const HbJit* jit);    // PC do último InterpreterFallback (0 se nenhum)
 
+// Trace opcional dos PCs de bloco (chamados em AddTicks), p/ depuração.
+void hb_jit_set_trace(HbJit* jit, int enable);
+size_t hb_jit_trace_copy(const HbJit* jit, uint64_t* out, size_t max_n); // últimas max_n entradas, mais antiga primeiro
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
@@ -26,6 +27,9 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint32_t fallback_count = 0;
     uint64_t exception_pc = 0;
     uint64_t fallback_pc = 0;
+    // Trace opcional dos últimos PCs de bloco (via AddTicks), p/ bring-up.
+    bool trace = false;
+    std::vector<uint64_t> trace_pcs;
 
     // Acesso ao buffer fora dos callbacks (testes/spike preenchem código).
     uint8_t* ptr(uint64_t vaddr) { return mem + vaddr; }
@@ -146,6 +150,12 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     }
     void AddTicks(std::uint64_t ticks) override {
         ticks_budget = ticks >= ticks_budget ? 0 : ticks_budget - ticks;
+        if (trace && jit != nullptr) {
+            trace_pcs.push_back(jit->GetPC());
+            if (trace_pcs.size() > 8192) {
+                trace_pcs.erase(trace_pcs.begin(), trace_pcs.begin() + 4096);
+            }
+        }
     }
     std::uint64_t GetTicksRemaining() override { return ticks_budget; }
     std::uint64_t GetCNTPCT() override { return 0; }
@@ -262,5 +272,21 @@ uint32_t hb_jit_last_svc(const HbJit* jit) { return jit->callbacks.last_svc; }
 uint32_t hb_jit_fallback_count(const HbJit* jit) { return jit->callbacks.fallback_count; }
 uint64_t hb_jit_exception_pc(const HbJit* jit) { return jit->callbacks.exception_pc; }
 uint64_t hb_jit_fallback_pc(const HbJit* jit) { return jit->callbacks.fallback_pc; }
+
+void hb_jit_set_trace(HbJit* jit, int enable) {
+    jit->callbacks.trace = (enable != 0);
+    if (!jit->callbacks.trace) {
+        jit->callbacks.trace_pcs.clear();
+    }
+}
+
+size_t hb_jit_trace_copy(const HbJit* jit, uint64_t* out, size_t max_n) {
+    const auto& pcs = jit->callbacks.trace_pcs;
+    const size_t n = std::min(pcs.size(), max_n);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = pcs[pcs.size() - n + i];
+    }
+    return n;
+}
 
 } // extern "C"

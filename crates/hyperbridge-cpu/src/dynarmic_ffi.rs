@@ -24,8 +24,11 @@ use hyperbridge_memory::{GuestMemory, PAGE_SIZE};
 
 use crate::{CpuError, CpuExecutor, TimeSlice};
 
-/// Espaço de endereçamento coberto pela page table (2^30 = 1 GiB).
-const PAGE_TABLE_BITS: usize = 30;
+/// Espaço de endereçamento coberto pela page table (2^34 = 16 GiB) — cobre
+/// o probe/linker em 0x1000_0000/0x3000_0000, a arena de mmap pequena
+/// (0x2000_0000..0x4000_0000) e as reservas PROT_NONE grandes do scudo
+/// em 0x1_0000_0000..0x4_0000_0000.
+const PAGE_TABLE_BITS: usize = 34;
 const PAGE_TABLE_ENTRIES: usize = 1 << (PAGE_TABLE_BITS - 12);
 const HALT_USER1: u32 = 0x0100_0000; // SVC (bridge)
 const HALT_USER2: u32 = 0x0200_0000; // InterpreterFallback
@@ -69,6 +72,8 @@ extern "C" {
     fn hb_jit_last_svc(jit: *const c_void) -> u32;
     fn hb_jit_exception_pc(jit: *const c_void) -> u64;
     fn hb_jit_fallback_pc(jit: *const c_void) -> u64;
+    fn hb_jit_set_trace(jit: *mut c_void, enable: i32);
+    fn hb_jit_trace_copy(jit: *const c_void, out: *mut u64, max_n: usize) -> usize;
 }
 
 fn to_hb(ctx: &GuestCpuContext) -> HbGuestContext {
@@ -132,6 +137,9 @@ impl Drop for DynarmicMonitor {
 pub struct DynarmicExecutor<'m> {
     jit: *mut c_void,
     page_table: Vec<usize>,
+    /// Índices de páginas atualmente escritos na page table (p/ limpeza
+    /// incremental no próximo refresh).
+    mapped_pages: Vec<usize>,
     generation: u64,
     _monitor: PhantomData<Option<&'m DynarmicMonitor>>,
 }
@@ -155,7 +163,8 @@ impl<'m> DynarmicExecutor<'m> {
             return Err(CpuError::BackendUnavailable);
         }
         let mut page_table = vec![0usize; PAGE_TABLE_ENTRIES * 2];
-        fill_page_table(memory, &mut page_table);
+        let mut mapped_pages = Vec::new();
+        populate_page_table(memory, &mut page_table, &mut mapped_pages);
         let generation = memory.generation();
         let monitor_ptr = monitor.map_or(std::ptr::null_mut(), |m| m.ptr);
         let jit = unsafe {
@@ -174,9 +183,25 @@ impl<'m> DynarmicExecutor<'m> {
         Ok(Self {
             jit,
             page_table,
+            mapped_pages,
             generation,
             _monitor: PhantomData,
         })
+    }
+
+    /// Liga/desliga o trace de PCs de bloco (via `AddTicks`) p/ depuração
+    /// de bring-up. Custo só quando ligado.
+    pub fn set_trace(&mut self, enabled: bool) {
+        unsafe { hb_jit_set_trace(self.jit, i32::from(enabled)) };
+    }
+
+    /// Últimas `max_n` PCs de bloco registrados pelo trace (mais antigo
+    /// primeiro). Vazio se o trace nunca foi ligado.
+    pub fn last_trace_pcs(&self, max_n: usize) -> Vec<u64> {
+        let mut out = vec![0u64; max_n];
+        let n = unsafe { hb_jit_trace_copy(self.jit, out.as_mut_ptr(), max_n) };
+        out.truncate(n);
+        out
     }
 }
 
@@ -196,32 +221,40 @@ impl fmt::Debug for DynarmicExecutor<'_> {
     }
 }
 
-/// Preenche as duas tabelas (leitura depois escrita): entrada `i` =
-/// ponteiro host da página `GuestMemory` do vaddr `i << 12`, ou 0
-/// (fallback p/ callbacks). Páginas sem permissão de leitura/escrita
-/// ficam nulas na tabela respectiva.
-fn fill_page_table(memory: &GuestMemory, page_table: &mut [usize]) {
-    let Some((start, end)) = memory.mapped_range() else {
-        return;
-    };
-    let limit = 1u64 << PAGE_TABLE_BITS;
-    let mut addr = start;
-    while addr < end && addr < limit {
-        let index = (addr >> 12) as usize;
-        if index < PAGE_TABLE_ENTRIES {
-            if let (Some(host), Some(prot)) = (memory.page_host_ptr(addr), memory.protection(addr))
-            {
-                let host = host as usize;
-                if prot.read {
-                    page_table[index] = host;
-                }
-                if prot.write {
-                    page_table[PAGE_TABLE_ENTRIES + index] = host;
-                }
-            }
+/// Escreve na page table (leitura depois escrita) as entradas das páginas
+/// atuais de `memory`: entrada `i` = ponteiro host da página `i << 12`, ou 0
+/// (fallback p/ callbacks). Páginas sem permissão de leitura/escrita ficam
+/// nulas na tabela respectiva. Registra os índices tocados em `touched`.
+fn populate_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: &mut Vec<usize>) {
+    for (addr, ptr, prot) in memory.iter_pages() {
+        if addr >= (1u64 << PAGE_TABLE_BITS) {
+            continue;
         }
-        addr += PAGE_SIZE;
+        let index = (addr >> 12) as usize;
+        if index >= PAGE_TABLE_ENTRIES {
+            continue;
+        }
+        let host = ptr as usize;
+        if prot.read {
+            page_table[index] = host;
+        }
+        if prot.write {
+            page_table[PAGE_TABLE_ENTRIES + index] = host;
+        }
+        touched.push(index);
     }
+}
+
+/// Limpa só as entradas tocadas anteriormente e repopula a page table a partir
+/// do mapa atual do `GuestMemory` (O(páginas mapeadas), sem zerar a tabela
+/// inteira de 64 MiB).
+fn refresh_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: &mut Vec<usize>) {
+    for &index in touched.iter() {
+        page_table[index] = 0;
+        page_table[PAGE_TABLE_ENTRIES + index] = 0;
+    }
+    touched.clear();
+    populate_page_table(memory, page_table, touched);
 }
 
 impl CpuExecutor for DynarmicExecutor<'_> {
@@ -235,8 +268,7 @@ impl CpuExecutor for DynarmicExecutor<'_> {
             return Err(CpuError::InvalidTimeSlice);
         }
         if memory.generation() != self.generation {
-            self.page_table.fill(0);
-            fill_page_table(memory, &mut self.page_table);
+            refresh_page_table(memory, &mut self.page_table, &mut self.mapped_pages);
             self.generation = memory.generation();
         }
         let hb_ctx = to_hb(&execution.context);

@@ -220,6 +220,14 @@ impl GuestMemory {
             .map(|page| page.data.as_ptr())
     }
 
+    /// Itera páginas mapeadas: `(endereço da página, ponteiro host, proteção)`.
+    /// Ordem crescente de endereço. O ponteiro vale enquanto a página existir.
+    pub fn iter_pages(&self) -> impl Iterator<Item = (u64, *const u8, PageProtection)> + '_ {
+        self.pages
+            .iter()
+            .map(|(&addr, page)| (addr, page.data.as_ptr(), page.protection))
+    }
+
     pub fn mapped_pages(&self) -> usize {
         self.pages.len()
     }
