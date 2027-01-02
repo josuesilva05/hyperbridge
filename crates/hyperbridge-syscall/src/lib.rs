@@ -6068,11 +6068,7 @@ impl MinimalKernel {
             if target > 0 && pid != target as u64 {
                 continue;
             }
-            loop {
-                let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied()
-                else {
-                    break;
-                };
+            while let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
                 if Self::waitid_event_allowed(front, options) {
                     picked = Some((pid, front));
                     break;
