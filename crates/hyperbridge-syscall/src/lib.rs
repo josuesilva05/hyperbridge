@@ -10,10 +10,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use hyperbridge_core::{
     GuestCpuContext, GuestThreadId, HostCallRequest, HostError, PendingOpId, SyscallRequest,
@@ -106,6 +108,9 @@ pub const NR_ACCEPT4: u64 = 242;
 pub const NR_UNAME: u64 = 160;
 pub const NR_PRCTL: u64 = 167;
 pub const NR_GETRUSAGE: u64 = 165;
+pub const NR_GETCPU: u64 = 168;
+pub const NR_MEMFD_CREATE: u64 = 279;
+pub const NR_RSEQ: u64 = 293;
 pub const NR_SYSINFO: u64 = 179;
 pub const NR_GETTIMEOFDAY: u64 = 169;
 pub const NR_SETPGID: u64 = 154;
@@ -131,10 +136,12 @@ pub const NR_UNLINKAT: u64 = 35;
 pub const NR_RENAMEAT: u64 = 38;
 pub const NR_TRUNCATE: u64 = 45;
 pub const NR_FTRUNCATE: u64 = 46;
+pub const NR_FALLOCATE: u64 = 47;
 pub const NR_FCHMOD: u64 = 52;
 pub const NR_FCHMODAT: u64 = 53;
 pub const NR_FSYNC: u64 = 82;
 pub const NR_FDATASYNC: u64 = 83;
+pub const NR_SYNC_FILE_RANGE: u64 = 84;
 pub const NR_SYNC: u64 = 81;
 pub const NR_RENAMEAT2: u64 = 276;
 pub const NR_WAIT4: u64 = 260;
@@ -164,6 +171,7 @@ pub const EBADF: u64 = 9;
 pub const EAGAIN: u64 = 11;
 pub const EEXIST: u64 = 17;
 pub const ENOMEM: u64 = 12;
+pub const EOPNOTSUPP: u64 = 95;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
 pub const ENOTDIR: u64 = 20;
@@ -533,9 +541,41 @@ struct FutexWaiter {
     bitset: u32,
 }
 
+const F_SEAL_SEAL: u32 = 0x1;
+const F_SEAL_SHRINK: u32 = 0x2;
+const F_SEAL_GROW: u32 = 0x4;
+const F_SEAL_WRITE: u32 = 0x8;
+const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+const F_SEAL_ALL: u32 = 0x1F;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
+const MEMFD_CLOEXEC: u64 = 1;
+const MEMFD_ALLOW_SEALING: u64 = 2;
+
+/// Estado de um memfd: conteúdo/posição compartilhados entre dup/fork (o
+/// `Rc` garante que cópias da descrição aberta vejam os mesmos bytes) e
+/// selos (`F_ADD_SEALS`/`F_GET_SEALS`).
+#[derive(Debug)]
+struct MemfdState {
+    data: Vec<u8>,
+    pos: u64,
+    seals: u32,
+    allow_sealing: bool,
+}
+
+fn sealed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "sealed")
+}
+
 #[derive(Debug)]
 enum FileData {
     Host(File),
+    /// `memfd_create`: arquivo em memória com conteúdo/posição/selos
+    /// compartilhados por `Rc`. `mmap(MAP_SHARED)` lê o conteúdo mas não
+    /// reflete escritas de volta no memfd (limitação documentada).
+    Memfd {
+        state: Rc<RefCell<MemfdState>>,
+    },
     /// `/dev/zero`: leituras devolvem zeros; escritas são descartadas.
     Zero,
     /// Descritor padrão (0/1/2) duplicado via dup/fcntl: escreve no
@@ -654,6 +694,15 @@ impl OpenFile {
         }
     }
 
+    fn memfd(state: Rc<RefCell<MemfdState>>, name: &str) -> Self {
+        Self {
+            data: FileData::Memfd { state },
+            path: PathBuf::from(format!("/memfd:{name} (deleted)")),
+            status_flags: 2,
+            cloexec: false,
+        }
+    }
+
     fn console(fd: u64) -> Self {
         Self {
             data: FileData::Console { fd: fd as u8 },
@@ -749,6 +798,22 @@ impl OpenFile {
                 out.fill(0);
                 Ok(out.len())
             }
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                let start = offset.unwrap_or(st.pos) as usize;
+                if start >= st.data.len() {
+                    if offset.is_none() {
+                        st.pos = st.data.len() as u64;
+                    }
+                    return Ok(0);
+                }
+                let n = out.len().min(st.data.len() - start);
+                out[..n].copy_from_slice(&st.data[start..start + n]);
+                if offset.is_none() {
+                    st.pos = (start + n) as u64;
+                }
+                Ok(n)
+            }
             FileData::Console { .. } => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
@@ -785,6 +850,25 @@ impl OpenFile {
                 "is a directory",
             )),
             FileData::Zero => Ok(buf.len()),
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                if st.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return Err(sealed_error());
+                }
+                if append {
+                    st.pos = st.data.len() as u64;
+                }
+                let start = st.pos as usize;
+                if start.saturating_add(buf.len()) > st.data.len() && st.seals & F_SEAL_GROW != 0 {
+                    return Err(sealed_error());
+                }
+                if start + buf.len() > st.data.len() {
+                    st.data.resize(start + buf.len(), 0);
+                }
+                st.data[start..start + buf.len()].copy_from_slice(buf);
+                st.pos = (start + buf.len()) as u64;
+                Ok(buf.len())
+            }
             FileData::Console { .. } => Ok(buf.len()),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
@@ -805,6 +889,18 @@ impl OpenFile {
                 data.resize(len as usize, 0);
                 Ok(())
             }
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                let new_len = len as usize;
+                if new_len < st.data.len() && st.seals & F_SEAL_SHRINK != 0 {
+                    return Err(sealed_error());
+                }
+                if new_len > st.data.len() && st.seals & F_SEAL_GROW != 0 {
+                    return Err(sealed_error());
+                }
+                st.data.resize(new_len, 0);
+                Ok(())
+            }
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "ESPIPE",
@@ -812,9 +908,98 @@ impl OpenFile {
         }
     }
 
+    /// `fallocate(fd, mode, offset, len)`: aloca/estende (modo 0), honra
+    /// `KEEP_SIZE`, zera (`ZERO_RANGE`) e fura (`PUNCH_HOLE|KEEP_SIZE`).
+    fn allocate(&mut self, offset: u64, len: u64, mode: u64) -> std::io::Result<()> {
+        let keep_size = mode & 1 != 0;
+        let punch = mode & 2 != 0;
+        let zero = mode & 4 != 0;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow"))?;
+        match &mut self.data {
+            FileData::Host(f) => {
+                if punch || zero {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "punch/zero",
+                    ));
+                }
+                let cur = f.metadata()?.len();
+                if !keep_size && end > cur {
+                    f.set_len(end)?;
+                }
+                Ok(())
+            }
+            FileData::Mem { data, .. } => {
+                let end_u = usize::try_from(end).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                if punch {
+                    let a = (offset as usize).min(data.len());
+                    let b = end_u.min(data.len());
+                    if a < b {
+                        data[a..b].fill(0);
+                    }
+                } else if zero {
+                    if !keep_size && end_u > data.len() {
+                        data.resize(end_u, 0);
+                    }
+                    let a = (offset as usize).min(data.len());
+                    let b = end_u.min(data.len());
+                    if a < b {
+                        data[a..b].fill(0);
+                    }
+                } else if !keep_size && end_u > data.len() {
+                    data.resize(end_u, 0);
+                }
+                Ok(())
+            }
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                if st.seals & F_SEAL_WRITE != 0 {
+                    return Err(sealed_error());
+                }
+                let end_u = usize::try_from(end).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                if punch {
+                    let a = (offset as usize).min(st.data.len());
+                    let b = end_u.min(st.data.len());
+                    if a < b {
+                        st.data[a..b].fill(0);
+                    }
+                } else if zero {
+                    if !keep_size && end_u > st.data.len() {
+                        if st.seals & F_SEAL_GROW != 0 {
+                            return Err(sealed_error());
+                        }
+                        st.data.resize(end_u, 0);
+                    }
+                    let a = (offset as usize).min(st.data.len());
+                    let b = end_u.min(st.data.len());
+                    if a < b {
+                        st.data[a..b].fill(0);
+                    }
+                } else if !keep_size && end_u > st.data.len() {
+                    if st.seals & F_SEAL_GROW != 0 {
+                        return Err(sealed_error());
+                    }
+                    st.data.resize(end_u, 0);
+                }
+                Ok(())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "not regular",
+            )),
+        }
+    }
+
     fn sync(&mut self) -> std::io::Result<()> {
         match &mut self.data {
             FileData::Host(f) => f.sync_all(),
+            FileData::Memfd { .. } => Ok(()),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Signalfd { .. }
@@ -833,6 +1018,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
+            FileData::Memfd { state } => Ok(state.borrow().pos),
             FileData::Console { .. } => Ok(0),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
             FileData::Zero
@@ -849,6 +1035,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
+            FileData::Memfd { state } => Ok(state.borrow().data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
             FileData::Zero
             | FileData::Console { .. }
@@ -866,6 +1053,10 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::Start(pos)),
             FileData::Mem { pos: p, .. } => {
                 *p = pos;
+                Ok(pos)
+            }
+            FileData::Memfd { state } => {
+                state.borrow_mut().pos = pos;
                 Ok(pos)
             }
             FileData::Dir { pos: p, entries } => {
@@ -888,6 +1079,9 @@ impl OpenFile {
     fn try_clone(&self) -> std::io::Result<OpenFile> {
         let data = match &self.data {
             FileData::Host(f) => FileData::Host(f.try_clone()?),
+            FileData::Memfd { state } => FileData::Memfd {
+                state: Rc::clone(state),
+            },
             FileData::Mem { data, pos } => FileData::Mem {
                 data: data.clone(),
                 pos: *pos,
@@ -927,6 +1121,10 @@ impl OpenFile {
             },
             FileData::Mem { data, .. } => {
                 fill_stat_raw(data.len() as u64, false, out);
+                true
+            }
+            FileData::Memfd { state } => {
+                fill_stat_raw(state.borrow().data.len() as u64, false, out);
                 true
             }
             FileData::Dir { .. } => {
@@ -1688,7 +1886,7 @@ impl MinimalKernel {
                 };
                 match of.write_data(data) {
                     Ok(n) => ok(n as u64),
-                    Err(_) => err(EIO),
+                    Err(e) => err(Self::io_errno(&e)),
                 }
             }
         }
@@ -2229,6 +2427,35 @@ impl MinimalKernel {
                 }
                 ok(0)
             }
+            F_ADD_SEALS => {
+                let Some(of) = self.files.get(&fd) else {
+                    return err(EBADF);
+                };
+                let FileData::Memfd { state } = &of.data else {
+                    return err(EINVAL);
+                };
+                let mut st = state.borrow_mut();
+                if !st.allow_sealing {
+                    return err(EPERM);
+                }
+                if arg & !(F_SEAL_ALL as u64) != 0 {
+                    return err(EINVAL);
+                }
+                if st.seals & F_SEAL_SEAL != 0 {
+                    return err(EPERM);
+                }
+                st.seals |= arg as u32;
+                ok(0)
+            }
+            F_GET_SEALS => {
+                let Some(of) = self.files.get(&fd) else {
+                    return err(EBADF);
+                };
+                let FileData::Memfd { state } = &of.data else {
+                    return err(EINVAL);
+                };
+                ok(state.borrow().seals as u64)
+            }
             _ => ok(0),
         }
     }
@@ -2278,7 +2505,8 @@ impl MinimalKernel {
     fn io_errno(e: &std::io::Error) -> u64 {
         match e.kind() {
             std::io::ErrorKind::NotFound => ENOENT,
-            std::io::ErrorKind::PermissionDenied => EACCES,
+            std::io::ErrorKind::PermissionDenied => EPERM,
+            std::io::ErrorKind::Unsupported => EOPNOTSUPP,
             std::io::ErrorKind::AlreadyExists => EEXIST,
             _ => EIO,
         }
@@ -5079,6 +5307,167 @@ impl MinimalKernel {
         }
     }
 
+    /// `memfd_create(name, flags)`: arquivo em memória anônimo com nome; selos
+    /// opcionais via `MFD_ALLOW_SEALING`.
+    fn memfd_create(&mut self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let (name_ptr, flags) = (a[0], a[1]);
+        if flags & !(MEMFD_CLOEXEC | MEMFD_ALLOW_SEALING) != 0 {
+            return err(EINVAL);
+        }
+        let Some(name) = read_c_string(memory, name_ptr, 256) else {
+            return err(EFAULT);
+        };
+        let state = Rc::new(RefCell::new(MemfdState {
+            data: Vec::new(),
+            pos: 0,
+            seals: 0,
+            allow_sealing: flags & MEMFD_ALLOW_SEALING != 0,
+        }));
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        let mut of = OpenFile::memfd(state, &name);
+        of.cloexec = flags & MEMFD_CLOEXEC != 0;
+        self.files.insert(fd, of);
+        ok(fd)
+    }
+
+    /// `fallocate(fd, mode, offset, len)`: 0/1 (alocar/estender, KEEP_SIZE),
+    /// 2/3 (PUNCH_HOLE|KEEP_SIZE, zera o range em memória) e 4/5 (ZERO_RANGE).
+    fn fallocate(&mut self, a: [u64; 6]) -> SyscallDisposition {
+        let (fd, mode, offset, len) = (a[0], a[1], a[2], a[3]);
+        if mode & !7 != 0 || (mode & 2 != 0 && mode & 1 == 0) || (mode & 2 != 0 && mode & 4 != 0) {
+            return err(EINVAL);
+        }
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        match of.allocate(offset, len, mode) {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `sync_file_range(fd, offset, nbytes, flags)`: no-op validado.
+    fn sync_file_range(&self, a: [u64; 6]) -> SyscallDisposition {
+        let fd = a[0];
+        if fd > 2 && !self.files.contains_key(&fd) {
+            return err(EBADF);
+        }
+        if a[3] & !7 != 0 {
+            return err(EINVAL);
+        }
+        ok(0)
+    }
+
+    fn getcpu(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        if a[0] != 0 && write_guest(memory, a[0], &0u32.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        if a[1] != 0 && write_guest(memory, a[1], &0u32.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// `rseq(rseq, rseq_len, flags, sig)`: no-op (sem registro real).
+    fn rseq(&self, a: [u64; 6]) -> SyscallDisposition {
+        if a[1] != 32 || a[2] != 0 {
+            return err(EINVAL);
+        }
+        ok(0)
+    }
+
+    /// `membarrier(cmd, flags)`: QUERY devolve os comandos privados suportados;
+    /// register/barrier são no-op (execução em uma CPU lógica).
+    fn membarrier(&self, a: [u64; 6]) -> SyscallDisposition {
+        if a[1] != 0 {
+            return err(EINVAL);
+        }
+        match a[0] {
+            0 => ok(0x18), // PRIVATE_EXPEDITED | PRIVATE_EXPEDITED_SYNC_CORE
+            8 | 16 | 64 | 128 => ok(0),
+            _ => err(EINVAL),
+        }
+    }
+
+    /// `ioctl` básico: TIOCGWINSZ/TIOCSWINSZ, TCGETS no console, FIONREAD,
+    /// TIOCGPGRP.
+    fn ioctl(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, req, arg) = (a[0], a[1] & 0xFFFF_FFFF, a[2]);
+        if fd > 2 && !self.files.contains_key(&fd) {
+            return err(EBADF);
+        }
+        match req {
+            0x5413 => {
+                // TIOCGWINSZ: struct winsize (24x80).
+                if arg == 0 {
+                    return err(EFAULT);
+                }
+                let mut buf = [0u8; 8];
+                buf[0..2].copy_from_slice(&24u16.to_le_bytes());
+                buf[2..4].copy_from_slice(&80u16.to_le_bytes());
+                if write_guest(memory, arg, &buf).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            0x5414 => {
+                if arg == 0 {
+                    return err(EFAULT);
+                }
+                let mut buf = [0u8; 8];
+                if read_guest(memory, arg, &mut buf).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            0x541B => {
+                // FIONREAD: bytes disponíveis para leitura.
+                if arg == 0 {
+                    return err(EFAULT);
+                }
+                let n: u32 = match self.files.get(&fd).map(|o| &o.data) {
+                    Some(FileData::Pipe { pipe_id, .. }) => self
+                        .pipes
+                        .get(pipe_id)
+                        .map(|p| p.buf.len().min(u32::MAX as usize) as u32)
+                        .unwrap_or(0),
+                    Some(FileData::Mem { data, pos }) => {
+                        data.len().saturating_sub(*pos as usize) as u32
+                    }
+                    Some(FileData::Memfd { state }) => {
+                        let st = state.borrow();
+                        st.data.len().saturating_sub(st.pos as usize) as u32
+                    }
+                    _ => 0,
+                };
+                if write_guest(memory, arg, &n.to_le_bytes()).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            0x540F => {
+                // TIOCGPGRP: pgid do processo ativo.
+                if arg == 0 {
+                    return err(EFAULT);
+                }
+                let pg = self.pgid_of(self.active_pid) as u32;
+                if write_guest(memory, arg, &pg.to_le_bytes()).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            0x5401 if fd <= 2 => {
+                // TCGETS no console virtual: termios zerado (isatty).
+                if arg != 0 && write_guest(memory, arg, &[0u8; 36]).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            _ => err(ENOTTY),
+        }
+    }
+
     /// `signalfd4(fd, mask, sizemask, flags)`: cria (fd == -1) ou atualiza um
     /// signalfd. O fd lê `signalfd_siginfo` (128 B) dos sinais pendentes que
     /// casam com a máscara (normalmente bloqueados via `rt_sigprocmask`).
@@ -5509,6 +5898,7 @@ impl MinimalKernel {
                 }
                 FileData::Host(_)
                 | FileData::Mem { .. }
+                | FileData::Memfd { .. }
                 | FileData::Zero
                 | FileData::Console { .. } => (POLLIN | POLLOUT) & mask,
                 FileData::Dir { .. } | FileData::Epoll { .. } => POLLIN & mask,
@@ -9501,6 +9891,12 @@ impl MinimalKernel {
             NR_RENAMEAT2 => self.renameat(a, a[4], memory),
             NR_TRUNCATE => self.truncate_path(a, memory),
             NR_FTRUNCATE => self.ftruncate(a),
+            NR_FALLOCATE => self.fallocate(a),
+            NR_SYNC_FILE_RANGE => self.sync_file_range(a),
+            NR_MEMFD_CREATE => self.memfd_create(a, memory),
+            NR_GETCPU => self.getcpu(a, memory),
+            NR_RSEQ => self.rseq(a),
+            NR_MEMBARRIER => self.membarrier(a),
             NR_FCHMOD => self.fchmod(a),
             NR_FCHMODAT => self.fchmodat(a, memory),
             NR_FSYNC | NR_FDATASYNC => self.fsync_fd(a[0]),
@@ -9547,7 +9943,6 @@ impl MinimalKernel {
             NR_MLOCK | NR_MUNLOCK => self.mlock(a, memory),
             NR_MLOCKALL | NR_MUNLOCKALL => ok(0),
             NR_MINCORE => self.mincore(a, memory),
-            NR_MEMBARRIER => ok(0),
             NR_MPROTECT => self.mprotect(pid, a[0], a[1], a[2], memory),
             NR_PRCTL => self.prctl(thread_id, a, memory),
             NR_SYSINFO => self.sysinfo(a[0], memory),
@@ -9669,7 +10064,7 @@ impl MinimalKernel {
             NR_BRK => self.brk(pid, a[0]),
             NR_FUTEX => self.futex(thread_id, a, memory),
             NR_CLONE => self.clone_thread(thread_id, context, a, memory),
-            NR_IOCTL => err(ENOTTY),
+            NR_IOCTL => self.ioctl(a, memory),
             _ => {
                 self.unsupported.push(request.number);
                 err(ENOSYS)
@@ -12735,5 +13130,142 @@ mod tests {
         assert_eq!(mem.read_u32(0x2038).unwrap() as i32, 1);
         assert_eq!(mem.read_u32(0x2040).unwrap(), 1003);
         assert_eq!(mem.read_u32(0x2048).unwrap() as i32, 7);
+    }
+
+    #[test]
+    fn memfd_seals_fallocate_ioctl_getcpu_rseq_and_membarrier() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x2000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        mem.write_bytes(0x2020, b"mfd\0").unwrap();
+        // memfd_create com MFD_ALLOW_SEALING.
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2020, 2, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        mem.write_bytes(0x2100, b"abc").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd, 0x2100, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        let req = SyscallRequest::new(NR_LSEEK, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2140, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        let mut rb = [0u8; 3];
+        mem.read_bytes(0x2140, &mut rb).unwrap();
+        assert_eq!(&rb, b"abc");
+        let req = SyscallRequest::new(NR_PREAD64, [fd, 0x2160, 2, 1, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut rb2 = [0u8; 2];
+        mem.read_bytes(0x2160, &mut rb2).unwrap();
+        assert_eq!(&rb2, b"bc");
+        // Selos: GROW bloqueia extensao; SHRINK bloqueia reducao; WRITE
+        // bloqueia escrita/fallocate; SEAL trava novos selos.
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_ADD_SEALS, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_GET_SEALS, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let req = SyscallRequest::new(NR_FTRUNCATE, [fd, 10, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_FALLOCATE, [fd, 0, 0, 10, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_FTRUNCATE, [fd, 2, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_ADD_SEALS, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_FTRUNCATE, [fd, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_ADD_SEALS, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_WRITE, [fd, 0x2100, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_ADD_SEALS, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, F_ADD_SEALS, 16, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        // fallocate em outro memfd: estende, KEEP_SIZE, PUNCH e ZERO_RANGE.
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2020, 0, 0, 0, 0, 0]);
+        let fd2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_FALLOCATE, [fd2, 0, 20, 10, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_LSEEK, [fd2, 0, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 30);
+        let req = SyscallRequest::new(NR_FALLOCATE, [fd2, 1, 100, 10, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_LSEEK, [fd2, 0, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 30);
+        let req = SyscallRequest::new(NR_FALLOCATE, [fd2, 2, 0, 5, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        // sync_file_range e getcpu/rseq/membarrier.
+        let req = SyscallRequest::new(NR_SYNC_FILE_RANGE, [fd2, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_SYNC_FILE_RANGE, [fd2, 0, 0, 8, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        let req = SyscallRequest::new(NR_GETCPU, [0x2200, 0x2204, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u32(0x2200).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x2204).unwrap(), 0);
+        let req = SyscallRequest::new(NR_GETCPU, [0x9000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EFAULT as i64)
+        );
+        let req = SyscallRequest::new(NR_RSEQ, [0x2240, 32, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MEMBARRIER, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0x18);
+        let req = SyscallRequest::new(NR_MEMBARRIER, [2, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        // ioctl TIOCGWINSZ/FIONREAD/TIOCGPGRP e erros.
+        let req = SyscallRequest::new(NR_IOCTL, [1, 0x5413, 0x2300, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert!(mem.read_u32(0x2300).unwrap() != 0);
+        let req = SyscallRequest::new(NR_IOCTL, [1, 0x541B, 0x2308, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_IOCTL, [1, 0x1234, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOTTY as i64)
+        );
+        let req = SyscallRequest::new(NR_IOCTL, [999, 0x5413, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EBADF as i64)
+        );
+        // mmap(MAP_PRIVATE) le o conteudo do memfd (snapshot).
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2020, 0, 0, 0, 0, 0]);
+        let mf = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        mem.write_bytes(0x2100, b"MAP").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [mf, 0x2100, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        let req = SyscallRequest::new(NR_MMAP, [0, 4096, 3, 2, mf, 0]);
+        let addr = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(addr >= MMAP_START);
+        let mut mb = [0u8; 3];
+        mem.read_bytes(addr, &mut mb).unwrap();
+        assert_eq!(&mb, b"MAP");
     }
 }

@@ -1026,6 +1026,11 @@ O caminho percorrido (e as lições que cada falha deixou):
   herdados no fork, `kill(pid<0)`/`kill(0)` para grupo, `wait4(-pgid)` e
   `waitid(P_PGID)`. Simplificação: o processo raiz do driver pode chamar
   `setsid()` uma vez; um segundo `setsid()` do mesmo líder retorna EPERM.
+- Utilitárias: `memfd_create` + `F_ADD_SEALS`/`F_GET_SEALS` (GROW/SHRINK/
+  WRITE/SEAL; `mmap(MAP_SHARED)` lê o snapshot mas não reflete escritas de
+  volta), `fallocate` (modos 0/1/3/4), `sync_file_range`, `ioctl` básico
+  (`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`FIONREAD`/`TIOCGPGRP`), `getcpu`,
+  `rseq` no-op e `membarrier` (QUERY + barreiras privadas).
 
 ## 6. Próximos passos do G3
 1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP
