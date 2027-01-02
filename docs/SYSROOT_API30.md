@@ -830,6 +830,21 @@ tinha registradores antigos (ex.: `add x8, x0, x23; stp xzr,xzr,[x8]` via
 retentativa escrevia em `0xe2` → SIGSEGV. A bridge agora liga também
 `conf.keep_sets_before_memory_access = true`.
 
+Quadragésimo terceiro teste (`proc5_probe_aarch64.elf` +
+`proc_exe_helper_aarch64.elf`): **`/proc/self/{exe,cmdline,status,stat}` por
+processo**. O kernel guarda `proc_cmdline` (argv separado por NUL) e
+`proc_exe` por pid; o fork herda os dois, `execve` bem-sucedido grava o
+caminho executado e o argv novo, e `wait4` limpa ao coletar o filho.
+`/proc/self/exe` (`newfstatat`/`readlinkat`) e `/proc/self/cmdline` usam o
+processo ativo; `status`/`stat` agora derivam pid/ppid/threads do pid da
+thread (antes fixavam o pid 1000 e os nomes globais). O probe confere o
+processo principal (exe `linker64`, cmdline padrão, Pid/Tgid/stat =
+getpid), um fork (herda cmdline/exe, mas status/stat têm o pid do filho) e
+um `execve` de helper estático que valida `/proc/self/exe` e
+`/proc/self/cmdline` (`helper\0hello\0world\0`) já no processo exec'd,
+enquanto o pai permanece inalterado → `"proc5 ok\n"`, exit 52 (~401
+fatias, `unsupported: []`; +1 teste unitário no kernel, 37 no total).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

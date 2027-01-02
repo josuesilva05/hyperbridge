@@ -931,6 +931,11 @@ pub struct MinimalKernel {
     active_pid: u64,
     /// Tabelas de fds de processos inativos.
     proc_fd_tables: BTreeMap<u64, FdTable>,
+    /// `/proc/<pid>/cmdline` (argv separado por NUL) por processo.
+    proc_cmdline: BTreeMap<u64, Vec<u8>>,
+    /// `/proc/<pid>/exe` (caminho do executável) por processo; processos
+    /// não-exec'd (driver) usam `/system/bin/linker64` como fallback.
+    proc_exe: BTreeMap<u64, String>,
     /// Estado de mm (arenas/reservas) por pid de processo.
     proc_mm: BTreeMap<u64, ProcMm>,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
@@ -1357,6 +1362,8 @@ impl MinimalKernel {
             next_fd: 3,
             active_pid: 1000,
             proc_fd_tables: BTreeMap::new(),
+            proc_cmdline: BTreeMap::new(),
+            proc_exe: BTreeMap::new(),
             proc_mm: BTreeMap::new(),
             next_tid: 1001,
             pending_clones: Vec::new(),
@@ -5055,11 +5062,11 @@ impl MinimalKernel {
         let mut out = [0u8; STAT_SIZE];
         // /proc sintético: /proc/self/exe -> linker64 do sysroot; /proc/self/fd/N -> arquivo do fd.
         if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
-            let Some(root) = &self.sysroot else {
+            let exe = self.proc_exe_for(self.active_pid);
+            let Some(host) = self.resolve_guest_path(AT_FDCWD, &exe) else {
                 return err(ENOENT);
             };
-            let Ok(meta) = std::fs::metadata(root.join("system").join("bin").join("linker64"))
-            else {
+            let Ok(meta) = std::fs::metadata(host) else {
                 return err(ENOENT);
             };
             fill_stat(&meta, &mut out);
@@ -5105,7 +5112,7 @@ impl MinimalKernel {
             return err(EFAULT);
         };
         let target: Option<String> = match path.as_str() {
-            "/proc/self/exe" => Some("/system/bin/linker64".to_string()),
+            "/proc/self/exe" | "/proc/thread-self/exe" => Some(self.proc_exe_for(self.active_pid)),
             _ => {
                 if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
                     rest.parse::<u64>()
@@ -5392,6 +5399,8 @@ impl MinimalKernel {
             self.processes.remove(&pid);
             self.proc_mm.remove(&pid);
             self.proc_stops.remove(&pid);
+            self.proc_cmdline.remove(&pid);
+            self.proc_exe.remove(&pid);
         }
         // O wait4 dorme no pai: o status vai para a memoria DELE, aplicada no
         // inicio da proxima fatia pelo driver.
@@ -5537,6 +5546,8 @@ impl MinimalKernel {
                 self.processes.remove(&pid);
                 self.proc_mm.remove(&pid);
                 self.proc_stops.remove(&pid);
+                self.proc_cmdline.remove(&pid);
+                self.proc_exe.remove(&pid);
             }
             Self::write_wait_status(status_ptr, rusage_ptr, event, memory);
             return ok(pid);
@@ -5735,6 +5746,23 @@ impl MinimalKernel {
                 return err(EFAULT);
             }
         }
+        // exec bem-sucedido: atualiza /proc/self/{exe,cmdline} do processo.
+        let full_path = if path.starts_with('/') {
+            path.clone()
+        } else {
+            format!("{}/{}", self.cwd.trim_end_matches('/'), path)
+        };
+        self.proc_exe.insert(pid, full_path);
+        let mut cmdline = Vec::new();
+        for arg in &argv {
+            cmdline.extend_from_slice(arg.as_bytes());
+            cmdline.push(0);
+        }
+        if cmdline.is_empty() {
+            cmdline.extend_from_slice(path.as_bytes());
+            cmdline.push(0);
+        }
+        self.proc_cmdline.insert(pid, cmdline);
         // exec bem-sucedido: fecha fds FD_CLOEXEC do processo.
         let owner = self.active_pid;
         let cloexec_fds: Vec<u64> = self
@@ -6510,6 +6538,12 @@ impl MinimalKernel {
                     next_fd: self.next_fd,
                 },
             );
+            if let Some(cmd) = self.proc_cmdline.get(&parent_pid).cloned() {
+                self.proc_cmdline.insert(logical, cmd);
+            }
+            if let Some(exe) = self.proc_exe.get(&parent_pid).cloned() {
+                self.proc_exe.insert(logical, exe);
+            }
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
             // Filho herda o layout de VA do pai, com arenas/reservas próprias.
             let parent_mm = self.proc_mm.entry(parent_pid).or_default().clone();
@@ -7429,17 +7463,40 @@ impl MinimalKernel {
             .unwrap_or_else(|| "probe".to_string())
     }
 
+    fn proc_cmdline_for(&self, pid: u64) -> Vec<u8> {
+        self.proc_cmdline
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| b"/system/bin/probe\0".to_vec())
+    }
+
+    fn proc_exe_for(&self, pid: u64) -> String {
+        self.proc_exe
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| "/system/bin/linker64".to_string())
+    }
+
+    fn proc_ppid(&self, pid: u64) -> u64 {
+        if pid == self.pid as u64 {
+            1
+        } else {
+            self.processes.get(&pid).map(|i| i.parent).unwrap_or(1)
+        }
+    }
+
     /// Arquivos sintéticos de `/proc/self` (e `/proc/self/task/<tid>`).
     fn synthetic_proc_file(&self, path: &str, memory: &GuestMemory) -> Option<Vec<u8>> {
+        let pid = self.active_pid;
         match path {
             "/proc/self/maps" => Some(build_proc_maps(memory).into_bytes()),
-            "/proc/self/cmdline" => Some(b"/system/bin/probe\0".to_vec()),
-            "/proc/self/status" => Some(self.build_proc_status(memory).into_bytes()),
-            "/proc/self/stat" => Some(self.build_proc_stat(self.pid as u64, memory).into_bytes()),
+            "/proc/self/cmdline" => Some(self.proc_cmdline_for(pid)),
+            "/proc/self/status" => Some(self.build_proc_status(pid, memory).into_bytes()),
+            "/proc/self/stat" => Some(self.build_proc_stat(pid, memory).into_bytes()),
             "/proc/self/statm" => Some(self.build_proc_statm(memory).into_bytes()),
             "/proc/self/limits" => Some(PROC_LIMITS.as_bytes().to_vec()),
             "/proc/self/comm" | "/proc/thread-self/comm" => {
-                Some(format!("{}\n", self.thread_name(self.pid as u64)).into_bytes())
+                Some(format!("{}\n", self.thread_name(pid)).into_bytes())
             }
             _ => {
                 let rest = path.strip_prefix("/proc/self/task/")?;
@@ -7448,42 +7505,47 @@ impl MinimalKernel {
                 match it.next()? {
                     "comm" => Some(format!("{}\n", self.thread_name(tid)).into_bytes()),
                     "stat" => Some(self.build_proc_stat(tid, memory).into_bytes()),
-                    "status" => Some(self.build_proc_status(memory).into_bytes()),
+                    "status" => Some(
+                        self.build_proc_status(self.pid_of(tid), memory)
+                            .into_bytes(),
+                    ),
                     _ => None,
                 }
             }
         }
     }
 
-    fn build_proc_status(&self, memory: &GuestMemory) -> String {
-        let threads = self.logical_to_real.len() + 1;
+    fn build_proc_status(&self, pid: u64, memory: &GuestMemory) -> String {
+        let threads = self.logical_threads_of_pid(pid).len();
+        let ppid = self.proc_ppid(pid);
         let bytes = memory.mapped_bytes();
         let vsize_kb = bytes / 1024;
         let rss_kb = bytes / 1024;
         let data_kb = bytes / 2048;
         format!(
             "Name:\t{name}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t1\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \nVmSize:\t{vsize_kb} kB\nVmRSS:\t{rss_kb} kB\nVmData:\t{data_kb} kB\nVmStk:\t132 kB\nVmExe:\t{vsize_kb} kB\nVmLib:\t0 kB\nVmPTE:\t64 kB\nThreads:\t{threads}\nSigQ:\t0/15447\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t00000000000003ff\nCapEff:\t00000000000003ff\nCapBnd:\t00000000000003ff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n",
-            name = self.thread_name(self.pid as u64),
-            pid = self.pid,
+            name = self.thread_name(pid),
+            pid = pid,
         )
+        .replace("PPid:\t1\n", &format!("PPid:\t{ppid}\n"))
     }
 
     /// `/proc/<pid>/stat` com os 52 campos do formato Linux.
     fn build_proc_stat(&self, tid: u64, memory: &GuestMemory) -> String {
-        let threads = self.logical_to_real.len() + 1;
+        let pid = self.pid_of(tid);
+        let threads = self.logical_threads_of_pid(pid).len();
         let vsize = memory.mapped_bytes();
         let rss = memory.mapped_pages();
-        let pid = self.pid as u64;
         let name = self.thread_name(tid);
         let mut f: Vec<String> = vec![
             format!("{pid}"),
             format!("({name})"),
             "R".to_string(),
-            "1".to_string(),  // ppid
-            format!("{pid}"), // pgrp
-            format!("{pid}"), // session
-            "0".to_string(),  // tty_nr
-            "-1".to_string(), // tpgid
+            format!("{}", self.proc_ppid(pid)), // ppid
+            format!("{pid}"),                   // pgrp
+            format!("{pid}"),                   // session
+            "0".to_string(),                    // tty_nr
+            "-1".to_string(),                   // tpgid
             "4194304".to_string(),
             "0".to_string(),
             "0".to_string(),
@@ -10272,6 +10334,59 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
         assert_eq!(mem.read_u32(0x1240).unwrap(), 7 << 8);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_self_exe_cmdline_status_are_per_process() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // Processo filho 1001 ligado a tid real 2, com cmdline/exe próprios.
+        k.proc_cmdline
+            .insert(1001, b"/system/bin/child.elf\0arg1\0".to_vec());
+        k.proc_exe.insert(1001, "/system/bin/child.elf".to_string());
+        k.thread_pid.insert(1001, 1001);
+        k.processes.insert(1001, ProcInfo { parent: 1000 });
+        k.bind_clone(1001, tid(2));
+        let at = (-100i64) as u64;
+
+        // Filho: /proc/self/cmdline próprio.
+        mem.write_bytes(0x1100, b"/proc/self/cmdline\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [at, 0x1100, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_READ, [fd, 0x1200, 64, 0, 0, 0]);
+        let n = ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut got = vec![0u8; n];
+        mem.read_bytes(0x1200, &mut got).unwrap();
+        assert_eq!(got, b"/system/bin/child.elf\0arg1\0");
+        // Filho: /proc/self/exe próprio via readlinkat.
+        mem.write_bytes(0x1100, b"/proc/self/exe\0").unwrap();
+        let req = SyscallRequest::new(NR_READLINKAT, [at, 0x1100, 0x1300, 64, 0, 0]);
+        let n = ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut got = vec![0u8; n];
+        mem.read_bytes(0x1300, &mut got).unwrap();
+        assert_eq!(got, b"/system/bin/child.elf");
+        // Filho: status/stat usam o pid dele (1001), não o pid principal.
+        let cmd = k
+            .synthetic_proc_file("/proc/self/status", &mem)
+            .expect("status");
+        let text = String::from_utf8_lossy(&cmd);
+        assert!(text.contains("Pid:\t1001\n"));
+        assert!(text.contains("PPid:\t1000\n"));
+        let stat = k
+            .synthetic_proc_file("/proc/self/stat", &mem)
+            .expect("stat");
+        assert!(String::from_utf8_lossy(&stat).starts_with("1001 ("));
+        // Processo principal: fallback continua /system/bin/probe + linker64.
+        mem.write_bytes(0x1100, b"/proc/self/exe\0").unwrap();
+        let req = SyscallRequest::new(NR_READLINKAT, [at, 0x1100, 0x1300, 64, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut got = vec![0u8; n];
+        mem.read_bytes(0x1300, &mut got).unwrap();
+        assert_eq!(got, b"/system/bin/linker64");
+        assert_eq!(
+            k.synthetic_proc_file("/proc/self/cmdline", &mem),
+            Some(b"/system/bin/probe\0".to_vec())
+        );
     }
 
     #[test]

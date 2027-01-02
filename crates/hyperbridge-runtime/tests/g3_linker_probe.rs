@@ -1972,3 +1972,39 @@ fn cow_probe_fork_per_page_cow_jit_and_kernel_writes() {
         out.unsupported
     );
 }
+
+#[test]
+fn proc5_probe_per_process_proc_self_exe_cmdline_status_stat() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let helper: &[u8] = include_bytes!("../../../tests/fixtures/proc_exe_helper_aarch64.elf");
+    let dest = root.join("system").join("bin").join("hb_proc_exe_test.elf");
+    std::fs::write(&dest, helper).expect("instalar hb_proc_exe_test.elf no sysroot");
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/proc5_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 52
+        }),
+        "proc5 probe deveria sair com 52 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"proc5 ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
