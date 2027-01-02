@@ -128,6 +128,8 @@ type EglGetErrorFn = unsafe extern "system" fn() -> i32;
 type EglQueryStringFn = unsafe extern "system" fn(*mut c_void, i32) -> *const i8;
 #[cfg(windows)]
 type EglSwapBuffersFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+#[cfg(windows)]
+type EglSwapIntervalFn = unsafe extern "system" fn(*mut c_void, i32) -> u32;
 
 #[cfg(windows)]
 type GlGetStringFn = unsafe extern "system" fn(u32) -> *const i8;
@@ -276,6 +278,8 @@ pub struct AngleLib {
     egl_query_string: EglQueryStringFn,
     #[cfg(windows)]
     egl_swap_buffers: EglSwapBuffersFn,
+    #[cfg(windows)]
+    egl_swap_interval: EglSwapIntervalFn,
     #[cfg(windows)]
     gl_get_string: GlGetStringFn,
     #[cfg(windows)]
@@ -474,6 +478,7 @@ impl AngleLib {
                 egl_get_error: sym!(egl_module, egl_name, "eglGetError", EglGetErrorFn),
                 egl_query_string: sym!(egl_module, egl_name, "eglQueryString", EglQueryStringFn),
                 egl_swap_buffers: sym!(egl_module, egl_name, "eglSwapBuffers", EglSwapBuffersFn),
+                egl_swap_interval: sym!(egl_module, egl_name, "eglSwapInterval", EglSwapIntervalFn),
                 gl_get_string: sym!(gles_module, gles_name, "glGetString", GlGetStringFn),
                 gl_get_error: sym!(gles_module, gles_name, "glGetError", GlGetErrorFn),
                 gl_get_integerv: sym!(gles_module, gles_name, "glGetIntegerv", GlGetIntegervFn),
@@ -873,6 +878,18 @@ impl AngleLib {
         #[cfg(not(windows))]
         {
             let _ = (display, surface);
+            false
+        }
+    }
+
+    pub fn egl_swap_interval(&self, display: usize, interval: i32) -> bool {
+        #[cfg(windows)]
+        {
+            unsafe { (self.egl_swap_interval)(display as *mut c_void, interval) != 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (display, interval);
             false
         }
     }

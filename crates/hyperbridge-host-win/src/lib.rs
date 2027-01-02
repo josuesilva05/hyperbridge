@@ -6,6 +6,7 @@
 
 pub mod angle;
 pub mod fastmem;
+pub mod window;
 
 use hyperbridge_core::HostError;
 

@@ -15,6 +15,7 @@ use std::time::Instant;
 use hyperbridge_core::HostError;
 use hyperbridge_diagnostics::{FrameProfiler, FrameStats};
 use hyperbridge_host_win::angle::AngleLib;
+use hyperbridge_host_win::window::HiddenWindow;
 
 pub mod hle;
 pub use hle::{GfxHle, GfxHleStats};
@@ -22,6 +23,7 @@ pub use hle::{GfxHle, GfxHleStats};
 // EGL 1.4/1.5 constants.
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
+const EGL_WINDOW_BIT: i32 = 0x0004;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
 const EGL_OPENGL_ES2_BIT: i32 = 0x0004;
 const EGL_RED_SIZE: i32 = 0x3024;
@@ -392,23 +394,7 @@ impl OffscreenContext {
     }
 
     pub fn info(&self) -> GlInfo {
-        GlInfo {
-            egl_vendor: self
-                .angle
-                .egl_query_string(self.display, EGL_VENDOR)
-                .unwrap_or_default(),
-            egl_version: self
-                .angle
-                .egl_query_string(self.display, EGL_VERSION)
-                .unwrap_or_default(),
-            gl_vendor: self.angle.gl_get_string(GL_VENDOR).unwrap_or_default(),
-            gl_renderer: self.angle.gl_get_string(GL_RENDERER).unwrap_or_default(),
-            gl_version: self.angle.gl_get_string(GL_VERSION).unwrap_or_default(),
-            shading_language_version: self
-                .angle
-                .gl_get_string(GL_SHADING_LANGUAGE_VERSION)
-                .unwrap_or_default(),
-        }
+        collect_gl_info(&self.angle, self.display)
     }
 
     /// Desenha um frame da cena controlada (clear + triângulo colorido).
@@ -474,6 +460,224 @@ impl OffscreenContext {
 }
 
 impl Drop for OffscreenContext {
+    fn drop(&mut self) {
+        self.scene.destroy(&self.angle);
+        self.angle.egl_make_current(self.display, 0, 0, 0);
+        self.angle.egl_destroy_context(self.display, self.context);
+        self.angle.egl_destroy_surface(self.display, self.surface);
+        self.angle.egl_terminate(self.display);
+    }
+}
+
+fn collect_gl_info(angle: &AngleLib, display: usize) -> GlInfo {
+    GlInfo {
+        egl_vendor: angle
+            .egl_query_string(display, EGL_VENDOR)
+            .unwrap_or_default(),
+        egl_version: angle
+            .egl_query_string(display, EGL_VERSION)
+            .unwrap_or_default(),
+        gl_vendor: angle.gl_get_string(GL_VENDOR).unwrap_or_default(),
+        gl_renderer: angle.gl_get_string(GL_RENDERER).unwrap_or_default(),
+        gl_version: angle.gl_get_string(GL_VERSION).unwrap_or_default(),
+        shading_language_version: angle
+            .gl_get_string(GL_SHADING_LANGUAGE_VERSION)
+            .unwrap_or_default(),
+    }
+}
+
+/// Contexto EGL sobre uma janela Win32 oculta (superfície de janela real,
+/// swap via `eglSwapBuffers`, sem `glReadPixels` no caminho por frame).
+pub struct WindowedContext {
+    angle: AngleLib,
+    window: HiddenWindow,
+    display: usize,
+    surface: usize,
+    context: usize,
+    width: u32,
+    height: u32,
+    scene: ControlledScene,
+}
+
+impl std::fmt::Debug for WindowedContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowedContext")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("hwnd", &self.window.hwnd())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WindowedContext {
+    /// Cria janela oculta + superfície EGL de janela + contexto GLES2 com
+    /// ANGLE descoberto no host. `eglSwapInterval(0)` evita bloquear no vsync.
+    pub fn new(width: u32, height: u32) -> Result<Self, HostError> {
+        if width == 0 || height == 0 {
+            return Err(HostError::new(
+                "graphics",
+                "invalid_size",
+                "largura/altura do contexto devem ser > 0",
+            ));
+        }
+        let angle = AngleLib::discover()?;
+        let window = HiddenWindow::new(width, height, "HyperBridge")?;
+        Self::with_angle(angle, window, width, height)
+    }
+
+    pub fn with_angle(
+        angle: AngleLib,
+        window: HiddenWindow,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, HostError> {
+        if width == 0 || height == 0 {
+            return Err(HostError::new(
+                "graphics",
+                "invalid_size",
+                "largura/altura do contexto devem ser > 0",
+            ));
+        }
+        let display = angle.egl_get_display();
+        if display == 0 {
+            return Err(HostError::new(
+                "graphics",
+                "egl_display",
+                "eglGetDisplay retornou nulo",
+            ));
+        }
+        let _version = angle.egl_initialize(display)?;
+        let surface_and_context = (|| -> Result<(usize, usize), HostError> {
+            let config_attrs = [
+                EGL_SURFACE_TYPE,
+                EGL_WINDOW_BIT,
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES2_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_ALPHA_SIZE,
+                8,
+                EGL_DEPTH_SIZE,
+                24,
+                EGL_NONE,
+            ];
+            let config = angle.egl_choose_config(display, &config_attrs)?;
+            let surface =
+                angle.egl_create_window_surface(display, config, window.hwnd(), &[EGL_NONE])?;
+            if !angle.egl_bind_api(EGL_OPENGL_ES_API) {
+                angle.egl_destroy_surface(display, surface);
+                return Err(HostError::new(
+                    "graphics",
+                    "egl_bind_api",
+                    "eglBindAPI(EGL_OPENGL_ES_API) falhou",
+                ));
+            }
+            let context_attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+            let context = match angle.egl_create_context(display, config, 0, &context_attrs) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    angle.egl_destroy_surface(display, surface);
+                    return Err(err);
+                }
+            };
+            if !angle.egl_make_current(display, surface, surface, context) {
+                angle.egl_destroy_context(display, context);
+                angle.egl_destroy_surface(display, surface);
+                return Err(HostError::new(
+                    "graphics",
+                    "egl_make_current",
+                    "eglMakeCurrent falhou",
+                ));
+            }
+            // Benchmark/zero-copy sem vsync bloqueante; pacing vem depois (G7).
+            let _ = angle.egl_swap_interval(display, 0);
+            Ok((surface, context))
+        })();
+        let (surface, context) = match surface_and_context {
+            Ok(value) => value,
+            Err(err) => {
+                angle.egl_terminate(display);
+                return Err(err);
+            }
+        };
+        let scene = match ControlledScene::create(&angle) {
+            Ok(scene) => scene,
+            Err(err) => {
+                angle.egl_make_current(display, 0, 0, 0);
+                angle.egl_destroy_context(display, context);
+                angle.egl_destroy_surface(display, surface);
+                angle.egl_terminate(display);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            angle,
+            window,
+            display,
+            surface,
+            context,
+            width,
+            height,
+            scene,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn hwnd(&self) -> usize {
+        self.window.hwnd()
+    }
+
+    pub fn info(&self) -> GlInfo {
+        collect_gl_info(&self.angle, self.display)
+    }
+
+    /// Desenha a cena controlada e apresenta via `eglSwapBuffers`.
+    pub fn render_frame(&mut self, _frame_index: u32) -> Result<(), HostError> {
+        self.scene.draw(&self.angle, self.width, self.height)?;
+        if !self.angle.egl_swap_buffers(self.display, self.surface) {
+            return Err(HostError::new(
+                "graphics",
+                "egl_swap_buffers",
+                "eglSwapBuffers falhou",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Renderiza `frames` frames medindo submit + `eglSwapBuffers` (sem
+    /// readback e sem `glFinish` por frame) e devolve o baseline.
+    pub fn render_frames(&mut self, frames: u32) -> Result<FrameBaseline, HostError> {
+        if frames == 0 {
+            return Err(gl_error("frames deve ser > 0"));
+        }
+        let mut profiler = FrameProfiler::with_capacity(frames as usize);
+        for frame in 0..frames {
+            let start = Instant::now();
+            self.render_frame(frame)?;
+            profiler.record_duration(start.elapsed());
+        }
+        let stats = profiler.stats().unwrap_or_default();
+        Ok(FrameBaseline {
+            frames,
+            width: self.width,
+            height: self.height,
+            stats,
+        })
+    }
+}
+
+impl Drop for WindowedContext {
     fn drop(&mut self) {
         self.scene.destroy(&self.angle);
         self.angle.egl_make_current(self.display, 0, 0, 0);

@@ -6,11 +6,17 @@ Primeira fatia executável do G4, sem binários proprietários (`libunity.so`/
 - `hyperbridge-host-win/src/angle.rs`: carregador dinâmico de `libEGL.dll` +
   `libGLESv2.dll` (`LoadLibraryExW` com `LOAD_WITH_ALTERED_SEARCH_PATH` para
   resolver DLLs irmãs como `libc++.dll`/`zlib1.dll`), com wrappers seguros para
-  o subconjunto EGL/GLES2 usado. É a única ilha `unsafe` desta fatia.
+  o subconjunto EGL/GLES2 usado (inclui `eglSwapInterval`/`eglSwapBuffers`).
+- `hyperbridge-host-win/src/window.rs`: janela Win32 oculta mínima
+  (`CreateWindowExW` classe nativa `STATIC`, sem `WS_VISIBLE`; `DestroyWindow`
+  no `Drop`), usada como alvo de `eglCreateWindowSurface`.
 - `hyperbridge-graphics` (`#![forbid(unsafe_code)]`): `OffscreenContext`
-  (EGL Pbuffer + contexto GLES2), cena controlada (clear + triângulo com
+  (EGL Pbuffer + contexto GLES2) e `WindowedContext` (EGL window surface sobre
+  a janela oculta, `eglSwapInterval(0)`, swap via `eglSwapBuffers` sem
+  `glReadPixels`/`glFinish` por frame); cena controlada (clear + triângulo com
   shaders/VBO), `render_frame`/`render_frames` com baseline de frame time e
-  `read_screenshot` sob demanda (RGBA8, orientação top-left, FNV-1a 64 e PPM).
+  `read_screenshot` sob demanda no offscreen (RGBA8, orientação top-left,
+  FNV-1a 64 e PPM).
 - `hyperbridge-diagnostics::FrameProfiler`: p50/p99/p99.9 (nearest-rank),
   média/min/máx, jitter e contagem acima de orçamento de vsync.
 - **HLE `svc #1` EGL/GLES** (`hyperbridge-graphics/src/hle.rs`): `GfxHle`
@@ -82,6 +88,7 @@ valida contexto, baseline e screenshot.
 ```powershell
 cargo test -p hyperbridge-graphics -- --nocapture
 cargo run -p hyperbridge-graphics --example offscreen_baseline -- 60 out.ppm
+cargo run -p hyperbridge-graphics --example window_baseline -- 60
 
 # Sonda guest (linker64 real + Dynarmic + ANGLE):
 $env:HB_AOSP_SYSROOT = "$env:LOCALAPPDATA\hyperbridge\aosp-30\sysroot"
@@ -90,9 +97,12 @@ $env:HB_BOOST_INCLUDE_DIR = "$env:LOCALAPPDATA\Temp\boost-src\boost_1_86_0"
 cargo test -p hyperbridge-runtime --features dynarmic --test g4_graphics_probe -- --nocapture
 ```
 
-O exemplo imprime um JSON com `gl_version`/`gl_renderer`, dimensões, `p50_ns`/
-`p99_ns`/`p999_ns`/`max_ns`/`mean_ns`/`jitter_ns`, cobertura do triângulo
-(`non_bg_pixels`) e `screenshot_hash`. A sonda `g4_graphics_probe` monta um
+O exemplo `offscreen_baseline` imprime um JSON com `gl_version`/`gl_renderer`,
+dimensões, `p50_ns`/`p99_ns`/`p999_ns`/`max_ns`/`mean_ns`/`jitter_ns`,
+cobertura do triângulo (`non_bg_pixels`) e `screenshot_hash`; o
+`window_baseline` usa `WindowedContext` e reporta `surface="window"`, `hwnd` e
+o mesmo baseline (o teste `window_angle` cobre 30+5 frames e imprime o
+baseline com `--nocapture`). A sonda `g4_graphics_probe` monta um
 sysroot temporário mínimo (apenas `linker64` + os stubs de EGL/GLES), executa
 cada probe PIE no runtime e exige `gfx ok`/exit 77 (triângulo) e `gfx3d ok`/
 exit 78 (quad texturizado com `texture_uploads >= 1`), além de `draws >= 1` e
@@ -136,7 +146,9 @@ matriz de uniform e estados básicos. Ainda faltam para o G4 completo:
   múltiplos atributos de cliente, shaders/extensões e `glGetString`) e
   roteamento das chamadas de `libunity.so`/`libil2cpp.so` para o HLE (seam no
   linker/HLE de libs);
-- superfície de janela/swapchain DXGI com flip e swap sem readback por frame;
+- superfície de janela: caminho ANGLE/D3D11 com HWND oculto e swap sem
+  readback por frame já coberto (`WindowedContext`); faltam controle explícito
+  de swapchain DXGI/flip, pacing e integração com o input/janela do guest;
 - crash dump completo e wiring do fastmem VEH ao JIT;
 - inventário JNI/Java e harness de cena controlada com `libunity.so` +
   `libil2cpp.so` reais (bloqueado pela ausência desses binários proprietários).

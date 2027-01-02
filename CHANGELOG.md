@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hyperbridge-diagnostics`: bounded event ring buffer, guest crash dump
   formatting and `FrameProfiler` (p50/p99/p99.9, jitter, vsync budget).
 - `hyperbridge-host-win`: initial Windows host capabilities boundary; dynamic
-  ANGLE loader (`libEGL.dll`/`libGLESv2.dll`).
+  ANGLE loader (`libEGL.dll`/`libGLESv2.dll`) and hidden Win32 window
+  (`HiddenWindow`) for EGL window surfaces.
 - `hyperbridge-graphics` (G4 foundation): EGL Pbuffer + GLES2 offscreen context
   via ANGLE, controlled scene (clear + shaders/VBO triangle), multi-frame
   baseline and on-demand screenshot (RGBA8/PPM/hash); `GfxHle` EGL/GLES2 HLE
@@ -36,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HLE expanded with RGBA textures, `glDrawElements`, `glGetIntegerv`, scissor/
   blend/depth/cull state; client-side vertex arrays are rejected safely
   without a bound VBO.
+- `WindowedContext` EGL window surface over hidden Win32 window with
+  `eglSwapInterval(0)` and per-frame `eglSwapBuffers` without readback;
+  `window_angle` test and `window_baseline` example.
 - `hyperbridge-runtime`: minimal composition root.
 - Proposal documentation v3.4 (`docs/PROPOSTA_NUCLEO.md`), gate plan
   (`docs/GATES.md`), native Dynarmic bridge checklist, CI workflow, issue/PR

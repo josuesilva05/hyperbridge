@@ -4,6 +4,9 @@ Testes gráficos do G4 ficam junto aos crates:
 
 - `crates/hyperbridge-graphics/tests/offscreen_angle.rs`: EGL Pbuffer + GLES2
   offscreen, baseline e screenshot no host.
+- `crates/hyperbridge-graphics/tests/window_angle.rs`: `WindowedContext` com
+  janela Win32 oculta + EGL window surface + `eglSwapBuffers` (sem readback por
+  frame), baseline de frames; `examples/window_baseline.rs` imprime o JSON.
 - `crates/hyperbridge-graphics/tests/hle_validation.rs`: validação de handles
   opacos e erros do HLE EGL/GLES.
 - `crates/hyperbridge-runtime/tests/g4_graphics_probe.rs`: probes guest PIE
