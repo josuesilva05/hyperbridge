@@ -361,6 +361,31 @@ lido por `pthread_getname_np` e por `/proc/self/task/<tid>/comm`, `prctl` na
 main (`mainx`), `sysinfo` e `getrusage` → `"proc ok\n"`, exit 31 (~463
 fatias, `unsupported: []`). +1 teste unitário no kernel.
 
+Vigésimo terceiro teste (`sig2_probe_aarch64.elf`): **sinais completos**.
+Kernel ganhou máscaras por tid lógico (`sig_masks`: `rt_sigprocmask` real com
+`SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`, `sigsetsize == 8`, SIGKILL/SIGSTOP
+não bloqueáveis; devolve a máscara antiga; `set == NULL` só consulta),
+pendências (`sig_pending`, `rt_sigpending`), `kill`/`tkill`/`tgkill` (self
+entrega síncrona; outra thread só recebe o bit pendente; pid inexistente →
+`ESRCH`), entrega que respeita a máscara (bloqueado vira pendente) e, no
+desbloqueio dentro de `rt_sigprocmask`, entrega imediata do pendente (o frame
+salva `x0=0` e a syscall devolve `x0=sig` para o handler) e `sigaltstack`
+real (24 bytes: `ss_sp`, `ss_flags`, `ss_size`; `SS_ONSTACK` reportado quando
+o SP está na altstack, `SS_DISABLE` desliga). Com `SA_ONSTACK` no
+`rt_sigaction`, o frame de sinal vai para o topo da altstack. O probe cobre:
+bloquear SIGUSR1 + `kill(getpid)` → handler não roda e `sigpending` mostra o
+sinal; `SIG_UNBLOCK` entrega durante a syscall e o fluxo segue; `raise`,
+`kill`, `tkill(SYS_tkill)`; `SIG_SETMASK`/consulta; `ESRCH`; `sigaltstack`
+com handler `SA_ONSTACK` rodando na pilha alternativa (variável local dentro
+do buffer e `SS_ONSTACK` visível no handler), volta para a pilha normal e
+`SS_DISABLE` → `"sig2 ok\n"`, exit 32 (~386 fatias, `unsupported: []`).
++1 teste unitário no kernel (máscara/pendência/desbloqueio/altstack).
+**Lições**: o `sigprocmask` do bionic filtra "reserved signals" (libsigchain
+mantém alguns `SIGRTMIN+…` sempre bloqueados via `SIG_SETMASK`) — a máscara
+lida de volta pode ter bits além dos pedidos; e o bionic já instala uma
+pilha alternativa padrão na main thread no startup (logo `sigaltstack(NULL,
+&old)` devolve `ss_flags = 0`, não `SS_DISABLE`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

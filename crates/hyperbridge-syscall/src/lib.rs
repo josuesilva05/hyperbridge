@@ -62,10 +62,13 @@ pub const NR_CLOCK_NANOSLEEP: u64 = 115;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 pub const NR_SCHED_YIELD: u64 = 124;
-pub const NR_SIGALTSTACK: u64 = 132;
+pub const NR_KILL: u64 = 129;
+pub const NR_TKILL: u64 = 130;
 pub const NR_TGKILL: u64 = 131;
+pub const NR_SIGALTSTACK: u64 = 132;
 pub const NR_RT_SIGACTION: u64 = 134;
 pub const NR_RT_SIGPROCMASK: u64 = 135;
+pub const NR_RT_SIGPENDING: u64 = 136;
 pub const NR_RT_SIGRETURN: u64 = 139;
 pub const NR_SOCKET: u64 = 198;
 pub const NR_SOCKETPAIR: u64 = 199;
@@ -104,6 +107,7 @@ pub const NR_STATX: u64 = 291;
 
 // Erros como retorno negativo (x0 = -errno).
 pub const ENOENT: u64 = 2;
+pub const ESRCH: u64 = 3;
 pub const EIO: u64 = 5;
 pub const EBADF: u64 = 9;
 pub const EAGAIN: u64 = 11;
@@ -193,6 +197,11 @@ struct SigAction {
 /// Magic no início do frame de sinal na pilha do guest (`"HBSIGFRM"`).
 const SIG_FRAME_MAGIC: u64 = 0x4842_5349_4746_524D;
 const SIG_FRAME_SIZE: u64 = 0x200;
+/// `SA_ONSTACK`: entrega na pilha alternativa (`sigaltstack`).
+const SA_ONSTACK: u64 = 0x0800_0000;
+/// Flags de `stack_t`.
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
 
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
@@ -645,6 +654,12 @@ pub struct MinimalKernel {
     clear_child_tid: BTreeMap<u64, u64>,
     /// Ações de sinal registradas por `rt_sigaction` (sig -> ação).
     sigactions: BTreeMap<u64, SigAction>,
+    /// Máscara de sinais bloqueados por tid lógico (bit sig-1).
+    sig_masks: BTreeMap<u64, u64>,
+    /// Sinais pendentes por tid lógico (bloqueados no momento da entrega).
+    sig_pending: BTreeMap<u64, u64>,
+    /// Pilha alternativa de sinal por tid lógico: (ss_sp, ss_size, flags).
+    sig_altstacks: BTreeMap<u64, (u64, u64, u32)>,
     /// Pipes anônimos (`pipe2`): id -> estado.
     pipes: BTreeMap<u64, PipeState>,
     next_pipe_id: u64,
@@ -817,6 +832,9 @@ impl MinimalKernel {
             pending_x0: BTreeMap::new(),
             clear_child_tid: BTreeMap::new(),
             sigactions: BTreeMap::new(),
+            sig_masks: BTreeMap::new(),
+            sig_pending: BTreeMap::new(),
+            sig_altstacks: BTreeMap::new(),
             pipes: BTreeMap::new(),
             next_pipe_id: 1,
             pending_pipe_ops: BTreeMap::new(),
@@ -3650,37 +3668,49 @@ impl MinimalKernel {
         ok(0)
     }
 
-    /// `tgkill(tgid, tid, sig)`: entrega síncrona à thread corrente. Salva o
-    /// contexto num frame na pilha do guest (x0 salvo = 0, retorno do tgkill),
-    /// aponta PC para o handler e LR para o restorer; o handler retorna para o
-    /// restorer (`__restore_rt`), que chama `rt_sigreturn` para restaurar.
-    fn tgkill(
+    /// Entrega `sig` à thread `logical` se houver handler e o sinal não
+    /// estiver bloqueado pela máscara; se bloqueado, marca pendente. Devolve
+    /// `Some(sig)` se entregou (frame na pilha; o dispatcher põe x0=sig para o
+    /// handler) ou `None` se ignorado/pendente.
+    fn sig_deliver(
         &mut self,
-        thread_id: GuestThreadId,
-        a: [u64; 6],
+        logical: u64,
+        sig: u64,
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
-    ) -> SyscallDisposition {
-        let _ = thread_id;
-        let sig = a[2];
-        if sig > 64 {
-            return err(EINVAL);
+    ) -> Option<u64> {
+        if sig == 0 || sig > 64 {
+            return None;
         }
-        if sig == 0 {
-            return ok(0);
+        let bit = 1u64 << (sig - 1);
+        let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
+        if mask & bit != 0 {
+            let e = self.sig_pending.entry(logical).or_insert(0);
+            *e |= bit;
+            return None;
         }
-        let Some(act) = self.sigactions.get(&sig).copied() else {
-            return ok(0);
-        };
+        let act = self.sigactions.get(&sig).copied()?;
         if act.handler == 0 || act.handler == 1 {
             // SIG_DFL/SIG_IGN: ignora (sem terminar o processo no G3).
-            return ok(0);
+            return None;
         }
-        let frame_sp = context.sp.wrapping_sub(SIG_FRAME_SIZE) & !0xF;
+        // SA_ONSTACK: usa o topo da pilha alternativa se o SP atual não estiver nela.
+        let mut stack_top = context.sp;
+        if act.flags & SA_ONSTACK != 0 {
+            if let Some(&(asp, asize, aflags)) = self.sig_altstacks.get(&logical) {
+                if aflags & SS_DISABLE == 0
+                    && asize > SIG_FRAME_SIZE
+                    && (context.sp < asp || context.sp >= asp.saturating_add(asize))
+                {
+                    stack_top = asp.saturating_add(asize);
+                }
+            }
+        }
+        let frame_sp = stack_top.wrapping_sub(SIG_FRAME_SIZE) & !0xF;
         let mut frame = vec![0u8; SIG_FRAME_SIZE as usize];
         frame[0..8].copy_from_slice(&SIG_FRAME_MAGIC.to_le_bytes());
         let mut saved = context.clone();
-        saved.x[0] = 0; // retorno do tgkill visto quando o handler terminar
+        saved.x[0] = 0; // retorno da syscall interrompida (visto no rt_sigreturn)
         for (i, reg) in saved.x.iter().enumerate() {
             frame[8 + i * 8..16 + i * 8].copy_from_slice(&reg.to_le_bytes());
         }
@@ -3690,12 +3720,10 @@ impl MinimalKernel {
         frame[276..280].copy_from_slice(&saved.fpcr.to_le_bytes());
         frame[280..284].copy_from_slice(&saved.fpsr.to_le_bytes());
         if write_guest(memory, frame_sp, &frame).is_err() {
-            return err(EFAULT);
+            return None;
         }
-        // No arm64 LP64 o bionic não preenche sa_restorer: deixa o kernel
-        // suprir o restorer padrão (vDSO `__kernel_rt_sigreturn`). Se o
-        // usuário não passou restorer, usamos um stub nosso:
-        //   mov x8, #139 (__NR_rt_sigreturn) ; svc #0 ; nop
+        // No arm64 LP64 o bionic não preenche sa_restorer: o kernel supre o
+        // restorer padrão: mov x8, #139 (__NR_rt_sigreturn) ; svc #0 ; nop.
         let restorer = if act.restorer != 0 {
             act.restorer
         } else {
@@ -3717,8 +3745,202 @@ impl MinimalKernel {
         context.x[30] = restorer;
         context.x[1] = if sa_siginfo { frame_sp + 0x180 } else { 0 };
         context.x[2] = if sa_siginfo { frame_sp + 0x1c0 } else { 0 };
-        // O dispatcher escreve x0 = return_value: devolve o sinal para o handler.
-        ok(sig)
+        Some(sig)
+    }
+
+    /// Entrega para a thread `tid` (lógico): a corrente entrega de forma
+    /// síncrona; outra thread apenas recebe o bit pendente.
+    fn deliver_to_tid(
+        &mut self,
+        thread_id: GuestThreadId,
+        tid: u64,
+        sig: u64,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if sig > 64 {
+            return err(EINVAL);
+        }
+        let logical = self.logical_tid(thread_id);
+        if tid == 0 || tid == logical {
+            match self.sig_deliver(logical, sig, context, memory) {
+                Some(s) => ok(s),
+                None => ok(0),
+            }
+        } else {
+            if sig != 0 {
+                let e = self.sig_pending.entry(tid).or_insert(0);
+                *e |= 1u64 << (sig - 1);
+            }
+            ok(0)
+        }
+    }
+
+    /// `tgkill(tgid, tid, sig)`.
+    fn tgkill(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        self.deliver_to_tid(thread_id, a[1], a[2], context, memory)
+    }
+
+    /// `tkill(tid, sig)`.
+    fn tkill(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        self.deliver_to_tid(thread_id, a[0], a[1], context, memory)
+    }
+
+    /// `kill(pid, sig)`: entrega ao processo (só o próprio pid no G3).
+    fn kill(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let pid = a[0] as i32;
+        let sig = a[1];
+        if sig > 64 {
+            return err(EINVAL);
+        }
+        if pid > 0 && pid != self.pid {
+            return err(ESRCH);
+        }
+        let logical = self.logical_tid(thread_id);
+        match self.sig_deliver(logical, sig, context, memory) {
+            Some(s) => ok(s),
+            None => ok(0),
+        }
+    }
+
+    /// `rt_sigprocmask(how, set, oldset, sigsetsize)`: máscara por thread;
+    /// sinais pendentes que deixam de estar bloqueados são entregues na hora.
+    fn rt_sigprocmask(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (how, set_ptr, oldset_ptr, sigsetsize) = (a[0], a[1], a[2], a[3]);
+        if sigsetsize != 8 {
+            return err(EINVAL);
+        }
+        let logical = self.logical_tid(thread_id);
+        let old = self.sig_masks.get(&logical).copied().unwrap_or(0);
+        if oldset_ptr != 0 && write_guest(memory, oldset_ptr, &old.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        if set_ptr == 0 {
+            return ok(0);
+        }
+        let mut sb = [0u8; 8];
+        if read_guest(memory, set_ptr, &mut sb).is_err() {
+            return err(EFAULT);
+        }
+        // SIGKILL(9) e SIGSTOP(19) não podem ser bloqueados.
+        let set = u64::from_le_bytes(sb) & !((1u64 << (9 - 1)) | (1u64 << (19 - 1)));
+        let new = match how {
+            0 => old | set,  // SIG_BLOCK
+            1 => old & !set, // SIG_UNBLOCK
+            2 => set,        // SIG_SETMASK
+            _ => return err(EINVAL),
+        };
+        self.sig_masks.insert(logical, new);
+        loop {
+            let pend = self.sig_pending.get(&logical).copied().unwrap_or(0);
+            let ready = pend & !new;
+            if ready == 0 {
+                break;
+            }
+            let sig = ready.trailing_zeros() as u64 + 1;
+            {
+                let e = self.sig_pending.entry(logical).or_insert(0);
+                *e &= !(1u64 << (sig - 1));
+            }
+            if let Some(s) = self.sig_deliver(logical, sig, context, memory) {
+                return ok(s);
+            }
+        }
+        ok(0)
+    }
+
+    fn rt_sigpending(
+        &self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if a[1] != 8 {
+            return err(EINVAL);
+        }
+        let logical = self.logical_tid(thread_id);
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0);
+        if a[0] != 0 && write_guest(memory, a[0], &pend.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// `sigaltstack(ss, old_ss)`: pilha alternativa por thread (24 bytes:
+    /// ss_sp u64, ss_flags u32 + pad, ss_size u64).
+    fn sigaltstack(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (ss_ptr, old_ptr) = (a[0], a[1]);
+        let logical = self.logical_tid(thread_id);
+        let cur = self.sig_altstacks.get(&logical).copied();
+        if old_ptr != 0 {
+            let mut out = [0u8; 24];
+            match cur {
+                Some((sp, size, _)) => {
+                    out[0..8].copy_from_slice(&sp.to_le_bytes());
+                    let flags = if context.sp >= sp && context.sp < sp.saturating_add(size) {
+                        SS_ONSTACK
+                    } else {
+                        0
+                    };
+                    out[8..12].copy_from_slice(&flags.to_le_bytes());
+                    out[16..24].copy_from_slice(&size.to_le_bytes());
+                }
+                None => {
+                    out[8..12].copy_from_slice(&SS_DISABLE.to_le_bytes());
+                }
+            }
+            if write_guest(memory, old_ptr, &out).is_err() {
+                return err(EFAULT);
+            }
+        }
+        if ss_ptr != 0 {
+            let mut b = [0u8; 24];
+            if read_guest(memory, ss_ptr, &mut b).is_err() {
+                return err(EFAULT);
+            }
+            let sp = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            let size = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            if flags & SS_DISABLE != 0 || size == 0 {
+                self.sig_altstacks.remove(&logical);
+            } else {
+                if size < 4096 {
+                    return err(ENOMEM);
+                }
+                self.sig_altstacks.insert(logical, (sp, size, 0));
+            }
+        }
+        ok(0)
     }
 
     fn rt_sigreturn(
@@ -4198,13 +4420,6 @@ impl MinimalKernel {
         }
     }
 
-    fn rt_sigprocmask(&self, oldset: u64, memory: &mut GuestMemory) -> SyscallDisposition {
-        if oldset != 0 && write_guest(memory, oldset, &[0u8; 8]).is_err() {
-            return err(EFAULT);
-        }
-        ok(0)
-    }
-
     fn handle(
         &mut self,
         thread_id: GuestThreadId,
@@ -4269,17 +4484,14 @@ impl MinimalKernel {
             NR_PRCTL => self.prctl(thread_id, a, memory),
             NR_SYSINFO => self.sysinfo(a[0], memory),
             NR_GETRUSAGE => self.getrusage(a[1], memory),
-            NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
+            NR_RT_SIGPROCMASK => self.rt_sigprocmask(thread_id, a, context, memory),
+            NR_RT_SIGPENDING => self.rt_sigpending(thread_id, a, memory),
             NR_RT_SIGACTION => self.rt_sigaction(a, memory),
             NR_TGKILL => self.tgkill(thread_id, a, context, memory),
+            NR_TKILL => self.tkill(thread_id, a, context, memory),
+            NR_KILL => self.kill(thread_id, a, context, memory),
             NR_RT_SIGRETURN => self.rt_sigreturn(context, memory),
-            NR_SIGALTSTACK => {
-                // ss_sp(0), ss_flags(8), ss_size(16) — devolve "desabilitado".
-                if a[1] != 0 && write_guest(memory, a[1], &[0u8; 24]).is_err() {
-                    return err(EFAULT);
-                }
-                ok(0)
-            }
+            NR_SIGALTSTACK => self.sigaltstack(thread_id, a, context, memory),
             NR_SCHED_GETSCHEDULER => ok(0), // SCHED_OTHER
             NR_SCHED_YIELD => ok(0),        // a fatia já termina no svc (cede a vez)
             NR_SCHED_GETAFFINITY => {
@@ -5598,5 +5810,92 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         assert_eq!(mem.read_u64(0x1700).unwrap(), 0);
         assert_eq!(mem.read_u64(0x1700 + 136).unwrap(), 0);
+    }
+
+    #[test]
+    fn signal_masks_pending_unblock_and_altstack_delivery() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.map_zeroed(0x90000, 0x4000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        c.pc = 0x12340;
+        c.sp = 0x80F00;
+        c.set_x(5, 0x55);
+        c.set_x0(0x77);
+
+        // Instala handler de SIGUSR1 (10) em 0x4000 (struct kernel: handler,
+        // flags, restorer).
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // Bloqueia SIGUSR1 (bit 9) e consulta old (0).
+        mem.write_bytes(0x1100, &(1u64 << 9).to_le_bytes()).unwrap();
+        mem.write_bytes(0x1110, &0xFFFFu64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0x1100, 0x1110, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1110).unwrap(), 0);
+
+        // kill(getpid, SIGUSR1) com sinal bloqueado: nao entrega, fica pendente.
+        let req = SyscallRequest::new(NR_KILL, [k.pid as u64, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(c.pc, 0x12340);
+        let req = SyscallRequest::new(NR_RT_SIGPENDING, [0x1120, 8, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1120).unwrap(), 1u64 << 9);
+
+        // Desbloqueia: entrega sincrona (x0=10 p/ o handler; frame na pilha).
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [1, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
+        assert_eq!(c.pc, 0x4000);
+        assert_eq!(c.x[30], 0x7FFF_0000);
+        let frame_sp = (0x80F00u64 - SIG_FRAME_SIZE) & !0xF;
+        assert_eq!(c.sp, frame_sp);
+        let req = SyscallRequest::new(NR_RT_SIGPENDING, [0x1120, 8, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1120).unwrap(), 0);
+
+        // rt_sigreturn restaura pc/sp/x5/x0.
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(c.pc, 0x12340);
+        assert_eq!(c.sp, 0x80F00);
+        assert_eq!(c.x(5), 0x55);
+        assert_eq!(c.x0(), 0);
+
+        // sigaltstack + SA_ONSTACK: frame vai para o topo da altstack.
+        let mut ss = [0u8; 24];
+        ss[0..8].copy_from_slice(&0x90000u64.to_le_bytes());
+        ss[16..24].copy_from_slice(&0x4000u64.to_le_bytes());
+        mem.write_bytes(0x1200, &ss).unwrap();
+        let req = SyscallRequest::new(NR_SIGALTSTACK, [0x1200, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1008, &SA_ONSTACK.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_TGKILL, [k.pid as u64, 1, 10, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
+        let alt_frame = (0x94000u64 - SIG_FRAME_SIZE) & !0xF;
+        assert_eq!(c.sp, alt_frame);
+        // sigaltstack reporta SS_ONSTACK enquanto o SP esta na altstack.
+        mem.write_bytes(0x1240, &[0u8; 24]).unwrap();
+        let req = SyscallRequest::new(NR_SIGALTSTACK, [0, 0x1240, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut q = [0u8; 24];
+        mem.read_bytes(0x1240, &mut q).unwrap();
+        assert_eq!(u32::from_le_bytes(q[8..12].try_into().unwrap()), SS_ONSTACK);
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(c.sp, 0x80F00);
+        // kill para pid inexistente -> -ESRCH.
+        let req = SyscallRequest::new(NR_KILL, [99999, 10, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ESRCH as i64)
+        );
     }
 }
