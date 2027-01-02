@@ -16,6 +16,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Invoke-WebRequest do PowerShell 5.1 é ordens de grandeza mais lento com a
+# barra de progresso ativa; e o curl.exe nativo (Win10+) é bem mais rápido.
+$ProgressPreference = "SilentlyContinue"
 $manifestPath = Join-Path $PSScriptRoot "..\..\assets\aosp-image\manifest.toml"
 
 # Parser mínimo do nosso TOML (só [seção] e chave = valor string/inteiro).
@@ -52,7 +55,14 @@ $zipPath = Join-Path $Dest $entry["file"]
 if (-not (Test-Path -LiteralPath $zipPath)) {
     if ($NoDownload) { throw "arquivo ausente (e -NoDownload): $zipPath" }
     Write-Host "baixando $($entry['url']) -> $zipPath"
-    Invoke-WebRequest -UseBasicParsing -Uri $entry["url"] -OutFile $zipPath
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -s -L -C - -o $zipPath $entry["url"]
+        if ($LASTEXITCODE -ne 0) { throw "curl falhou (exit $LASTEXITCODE)" }
+    }
+    else {
+        Invoke-WebRequest -UseBasicParsing -Uri $entry["url"] -OutFile $zipPath
+    }
 }
 
 $size = (Get-Item -LiteralPath $zipPath).Length

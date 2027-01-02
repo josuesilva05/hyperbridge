@@ -1,0 +1,119 @@
+﻿# Manifesto do sysroot G3 extraído da imagem AOSP API 30 (assets/aosp-image/manifest.toml).
+# NÃO versiona binários — só caminhos, tamanhos e SHA-256 para conferência.
+# Gerado por: python tools/aosp-image-prep/sysroot_from_super.py \
+#   --super <1.super.img (GPT system.img)> --out <sysroot> --sevenzip <7z>
+# Fonte: arm64-v8a-30_r02.zip (SHA-1 e96298145a5e0bfd6da4816f51b06c520d8dba72)
+#   -> system.img (GPT: 0.vbmeta.img, 1.super.img) -> super: partição system
+#   em offset 0x100000 (1 MiB), 777.146.368 bytes, ext4 label '/'.
+# Extraído em 2027-01-01. Symlinks do ext4 (não criados pelo 7z no Windows)
+# foram substituídos por cópia do arquivo real em bootstrap/ (ver lista abaixo).
+# Gerado por tools/aosp-image-prep/sysroot_from_super.py â€” NÃƒO versionar o sysroot.
+source_super_size = 3229614080
+system_partition_offset = 1048576
+system_partition_size = 777146368
+
+[[core]]
+path = "system/bin/linker64"
+size = 1441632
+sha256 = "ff974578ffee8bd80c44e0d351646ae7bfe707fe7c73d8201e05f40686878ef7"
+
+[[core]]
+path = "system/build.prop"
+size = 2208
+sha256 = "09feda2d8af0c2e293c978aeb1658a9925faf9759a8e7188c45b0ae6fec8fe21"
+
+[[core]]
+path = "system/lib64/bootstrap/libc.so"
+size = 977992
+sha256 = "44de99f8b592e09d910cfbe9c7396e973a65eed2aece491a9d961357f35c4a5f"
+
+[[core]]
+path = "system/lib64/bootstrap/libm.so"
+size = 222512
+sha256 = "42b2bb8acfd29440f8b0adcabac9a152be517b937334aa8d5dbb5eb7e4a5d82e"
+
+[[core]]
+path = "system/lib64/bootstrap/libdl.so"
+size = 14176
+sha256 = "6ac8782db7bbb2d28acf225a2b78aeb117ac64148a36724dedf4d27afb7e18e4"
+
+[[core]]
+path = "system/lib64/bootstrap/libdl_android.so"
+size = 10320
+sha256 = "99a059bbb1a6abd1465a107e098069440011af254746a27fa44fd2c2b7496d51"
+
+[[core]]
+path = "system/lib64/libc.so"
+size = 977992
+sha256 = "44de99f8b592e09d910cfbe9c7396e973a65eed2aece491a9d961357f35c4a5f"
+
+[[core]]
+path = "system/lib64/libm.so"
+size = 222512
+sha256 = "42b2bb8acfd29440f8b0adcabac9a152be517b937334aa8d5dbb5eb7e4a5d82e"
+
+[[core]]
+path = "system/lib64/libdl.so"
+size = 14176
+sha256 = "6ac8782db7bbb2d28acf225a2b78aeb117ac64148a36724dedf4d27afb7e18e4"
+
+[[core]]
+path = "system/lib64/libdl_android.so"
+size = 10320
+sha256 = "99a059bbb1a6abd1465a107e098069440011af254746a27fa44fd2c2b7496d51"
+
+[[core]]
+path = "system/lib64/liblog.so"
+size = 72008
+sha256 = "3f7a866098c04e8f215e43d9e662c7333a05d3ba607e76cbb62d8eb0a53572cc"
+
+[[core]]
+path = "system/lib64/libz.so"
+size = 90712
+sha256 = "846789c3f8bcbe1a472c44ff28b5a63891c7f825fde552d42122cb881b8d64d2"
+
+[[core]]
+path = "system/lib64/libstdc++.so"
+size = 15440
+sha256 = "62c93ee0c9de89bc9a95c1a1ae53c8c8d904801ff0a3f47f7bc666db32b3f63e"
+
+[[core]]
+path = "system/lib64/libc++.so"
+size = 710816
+sha256 = "e9215107e52e11c3471f4c8ebfc8807bb7d4c6769ea3782d65fdc829c0cfdbf6"
+
+[[core]]
+path = "system/lib64/libandroid.so"
+size = 146984
+sha256 = "57d7f1149904d904e14c79135f3d6ef8282b098dec497e9337dda59ee786f60c"
+
+[[core]]
+path = "system/lib64/libbase.so"
+size = 254056
+sha256 = "962ac47c0233ab3cab18bd180d89dcfd932de6da7ef6fa308ca8d1c346cc9498"
+
+[[core]]
+path = "system/lib64/libutils.so"
+size = 122920
+sha256 = "f67a4a20450acb622d4e8dfc56a856f17ce18c6c45059274598862163f5e8ef1"
+
+[[core]]
+path = "system/lib64/libcutils.so"
+size = 70456
+sha256 = "20d282399b0ecfe5e8904ec764560ebb108f2797ae2c1b40091e86a7affed304"
+
+[[core]]
+path = "system/lib64/libnativewindow.so"
+size = 28448
+sha256 = "32a1fe78a54e24cf0ec0edebf47687ea0f308edfb6510279f8d0283436c439da"
+
+[[core]]
+path = "system/lib64/libnativebridge_lazy.so"
+size = 15344
+sha256 = "32d4c65f34d8b534f8e2614b941812e450bf4f44820a10be87885977577adfe4"
+
+[[core]]
+path = "system/lib64/libnativeloader_lazy.so"
+size = 11160
+sha256 = "bd0bb18e05dce1034758f71a25a029c2d3acd80c30f121d23e389b2dc89658c0"
+
