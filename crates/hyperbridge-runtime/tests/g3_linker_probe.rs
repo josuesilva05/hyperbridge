@@ -1407,6 +1407,40 @@ fn sig4_probe_checks_sigpipe_and_fatal_default_signals() {
 }
 
 #[test]
+fn sig5_probe_checks_sa_siginfo_by_origin() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // SA_SIGINFO: kill=SI_USER, tkill=SI_TKILL, SIGPIPE de write=SI_KERNEL+
+    // EPIPE, sigqueue=SI_QUEUE+si_value; pendente cross-thread guarda origem.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/sig5_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 40
+        }),
+        "sig5 probe deveria sair com 40 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"siginfo ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

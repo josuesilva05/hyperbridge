@@ -567,6 +567,25 @@ worker bloqueado em `read` morto por `tkill(worker, SIGTERM)` cross-thread
 morre com exit 141 → `"p1\np2\np3\np4\n"`, exit 141 (~419 fatias,
 `unsupported: []`). +1 teste unitário no kernel.
 
+Trigésimo segundo teste (`sig5_probe_aarch64.elf`): **`siginfo_t` completo
+por origem de entrega**. `sig_deliver` agora recebe `(si_code, si_errno,
+si_pid)` da origem e — para handlers `SA_SIGINFO` — sintetiza o `siginfo_t`
+de 128 bytes no frame (`frame+0x180`: signo/errno/code + `_kill` pid/uid),
+com precedência para o siginfo enfileirado por `sigqueueinfo`
+(`SI_QUEUE` + `si_value`). Origens: `kill` → `SI_USER(0)` com `si_pid` do
+chamador; `tkill`/`tgkill` → `SI_TKILL(-6)`; SIGPIPE de escrita →
+`SI_KERNEL(0x80)` com `si_errno = EPIPE`. Sinais bloqueados guardam a origem
+em `sig_pending_info` por (tid, sinal) — inclusive os `tkill` cross-thread,
+que só marcam pendência — e o desbloqueio entrega com a origem preservada;
+o mesmo vale para o `siginfo_t` sintetizado pelo `sigtimedwait`. O probe
+cobre: `kill(self, SIGUSR1)` → `SI_USER` + pid; `tkill(self, SIGUSR2)` →
+`SI_TKILL`; SIGPIPE de `write` → `SI_KERNEL`/`EPIPE` com o `write`
+devolvendo `-1`; `sigqueue(self, SIGUSR1, 42)` entregue ao handler →
+`SI_QUEUE` + `si_value == 42`; e worker com SIGUSR1 bloqueado recebendo
+`tkill` da main — pendente até desbloquear, então o handler `SA_SIGINFO`
+roda nele com `SI_TKILL` e `si_pid` da main → `"siginfo ok\n"`, exit 40
+(~426 fatias, `unsupported: []`). +1 teste unitário no kernel.
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

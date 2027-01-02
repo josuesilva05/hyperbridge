@@ -794,6 +794,8 @@ pub struct MinimalKernel {
     terminated_by_signal: Option<(u64, u64)>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
     sig_suspend_old: BTreeMap<u64, u64>,
+    /// Origem de sinais pendentes: (tid lógico, sinal) -> (si_code, si_errno, si_pid).
+    sig_pending_info: BTreeMap<(u64, u64), (i32, i32, u32)>,
     /// `siginfo_t` enfileirado por `rt_sigqueueinfo`/`rt_tgsigqueueinfo`:
     /// (tid lógico, sinal) -> 128 bytes.
     sig_queued: BTreeMap<(u64, u64), Vec<u8>>,
@@ -1010,6 +1012,7 @@ impl MinimalKernel {
             wait_waiters: Vec::new(),
             terminated_by_signal: None,
             sig_suspend_old: BTreeMap::new(),
+            sig_pending_info: BTreeMap::new(),
             sig_queued: BTreeMap::new(),
             pipes: BTreeMap::new(),
             next_pipe_id: 1,
@@ -5594,11 +5597,15 @@ impl MinimalKernel {
     /// estiver bloqueado pela máscara; se bloqueado, marca pendente. Devolve
     /// `Some(sig)` se entregou (frame na pilha; o dispatcher põe x0=sig para o
     /// handler) ou `None` se ignorado/pendente.
+    #[allow(clippy::too_many_arguments)]
     fn sig_deliver(
         &mut self,
         logical: u64,
         sig: u64,
         resume_x0: i64,
+        si_code: i32,
+        si_errno: i32,
+        si_pid: u32,
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SigDelivery {
@@ -5612,6 +5619,8 @@ impl MinimalKernel {
         if !unblockable && mask & bit != 0 {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e |= bit;
+            self.sig_pending_info
+                .insert((logical, sig), (si_code, si_errno, si_pid));
             return SigDelivery::Ignored;
         }
         let act = self.sigactions.get(&sig).copied();
@@ -5661,10 +5670,25 @@ impl MinimalKernel {
             return SigDelivery::Ignored;
         }
         if act.flags & 0x4 != 0 {
-            // Handler SA_SIGINFO: entrega o siginfo enfileirado, se houver.
+            // Handler SA_SIGINFO: siginfo enfileirado (sigqueue) tem
+            // precedência; senão sintetiza da origem (pendente ou imediata).
             if let Some(info) = self.take_queued_siginfo(logical, sig) {
                 let _ = write_guest(memory, frame_sp + 0x180, &info);
+                self.sig_pending_info.remove(&(logical, sig));
+            } else {
+                let (code, errno_, pid) = self
+                    .sig_pending_info
+                    .remove(&(logical, sig))
+                    .unwrap_or((si_code, si_errno, si_pid));
+                let mut info = [0u8; 128];
+                info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+                info[4..8].copy_from_slice(&errno_.to_le_bytes());
+                info[8..12].copy_from_slice(&code.to_le_bytes());
+                info[16..20].copy_from_slice(&pid.to_le_bytes());
+                let _ = write_guest(memory, frame_sp + 0x180, &info);
             }
+        } else {
+            self.sig_pending_info.remove(&(logical, sig));
         }
         // No arm64 LP64 o bionic não preenche sa_restorer: o kernel supre o
         // restorer padrão: mov x8, #139 (__NR_rt_sigreturn) ; svc #0 ; nop.
@@ -5701,7 +5725,16 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let logical = self.logical_tid(thread_id);
-        match self.sig_deliver(logical, 13, -(EPIPE as i64), context, memory) {
+        match self.sig_deliver(
+            logical,
+            13,
+            -(EPIPE as i64),
+            0x80,
+            EPIPE as i32,
+            0,
+            context,
+            memory,
+        ) {
             SigDelivery::Frame(sig) => ok(sig),
             SigDelivery::Terminate(sig) => SyscallDisposition::Exit {
                 code: 128 + sig as i32,
@@ -5725,7 +5758,8 @@ impl MinimalKernel {
         }
         let logical = self.logical_tid(thread_id);
         if tid == 0 || tid == logical {
-            match self.sig_deliver(logical, sig, 0, context, memory) {
+            let caller_pid = self.pid_of(logical) as u32;
+            match self.sig_deliver(logical, sig, 0, -6, 0, caller_pid, context, memory) {
                 SigDelivery::Frame(s) => ok(s),
                 SigDelivery::Terminate(s) => SyscallDisposition::Exit {
                     code: 128 + s as i32,
@@ -5736,6 +5770,9 @@ impl MinimalKernel {
             if sig != 0 {
                 let e = self.sig_pending.entry(tid).or_insert(0);
                 *e |= 1u64 << (sig - 1);
+                let caller_pid = self.pid_of(logical) as u32;
+                self.sig_pending_info
+                    .insert((tid, sig), (-6, 0, caller_pid));
                 // Acorda a thread alvo para o driver entregar o pendente.
                 let real = self
                     .logical_to_real
@@ -5776,7 +5813,16 @@ impl MinimalKernel {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e &= !(1u64 << (sig - 1));
         }
-        let res = self.sig_deliver(logical, sig, 0, context, memory);
+        let res = self.sig_deliver(
+            logical,
+            sig,
+            0,
+            0,
+            0,
+            self.pid_of(logical) as u32,
+            context,
+            memory,
+        );
         if let Some(old) = suspend_old {
             self.sig_masks.insert(logical, old);
         }
@@ -5802,9 +5848,16 @@ impl MinimalKernel {
         code: i32,
     ) -> bool {
         let mut buf = self.take_queued_siginfo(logical, sig).unwrap_or_else(|| {
+            let (c, errno_, pid) = self.sig_pending_info.remove(&(logical, sig)).unwrap_or((
+                code,
+                0,
+                self.pid_of(logical) as u32,
+            ));
             let mut b = vec![0u8; 128];
             b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
-            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[4..8].copy_from_slice(&errno_.to_le_bytes());
+            b[8..12].copy_from_slice(&c.to_le_bytes());
+            b[16..20].copy_from_slice(&pid.to_le_bytes());
             b
         });
         if buf.len() < 128 {
@@ -5940,7 +5993,16 @@ impl MinimalKernel {
             }
             // Entrega com a máscara nova ativa; restaura a antiga em seguida
             // (o handler já roda com a máscara anterior).
-            let delivered = self.sig_deliver(logical, sig, 0, context, memory);
+            let delivered = self.sig_deliver(
+                logical,
+                sig,
+                0,
+                0,
+                0,
+                self.pid_of(logical) as u32,
+                context,
+                memory,
+            );
             self.sig_masks.insert(logical, old);
             match delivered {
                 SigDelivery::Frame(s) => return ok(s),
@@ -5994,7 +6056,16 @@ impl MinimalKernel {
             self.sig_queued.insert((target, sig), buf);
         }
         if target == logical {
-            match self.sig_deliver(logical, sig, 0, context, memory) {
+            match self.sig_deliver(
+                logical,
+                sig,
+                0,
+                0,
+                0,
+                self.pid_of(logical) as u32,
+                context,
+                memory,
+            ) {
                 SigDelivery::Frame(s) => ok(s),
                 SigDelivery::Terminate(s) => SyscallDisposition::Exit {
                     code: 128 + s as i32,
@@ -6004,6 +6075,9 @@ impl MinimalKernel {
         } else {
             let e = self.sig_pending.entry(target).or_insert(0);
             *e |= 1u64 << (sig - 1);
+            let caller_pid = self.pid_of(logical) as u32;
+            self.sig_pending_info
+                .insert((target, sig), (-1, 0, caller_pid));
             let real = self
                 .logical_to_real
                 .get(&target)
@@ -6055,7 +6129,8 @@ impl MinimalKernel {
             return err(ESRCH);
         }
         let logical = self.logical_tid(thread_id);
-        match self.sig_deliver(logical, sig, 0, context, memory) {
+        let caller_pid = self.pid_of(logical) as u32;
+        match self.sig_deliver(logical, sig, 0, 0, 0, caller_pid, context, memory) {
             SigDelivery::Frame(s) => ok(s),
             SigDelivery::Terminate(s) => SyscallDisposition::Exit {
                 code: 128 + s as i32,
@@ -6109,7 +6184,16 @@ impl MinimalKernel {
                 let e = self.sig_pending.entry(logical).or_insert(0);
                 *e &= !(1u64 << (sig - 1));
             }
-            match self.sig_deliver(logical, sig, 0, context, memory) {
+            match self.sig_deliver(
+                logical,
+                sig,
+                0,
+                0,
+                0,
+                self.pid_of(logical) as u32,
+                context,
+                memory,
+            ) {
                 SigDelivery::Frame(s) => return ok(s),
                 SigDelivery::Terminate(s) => {
                     return SyscallDisposition::Exit {
@@ -8808,5 +8892,60 @@ mod tests {
             SyscallDisposition::Exit { code: 143 }
         );
         assert_eq!(k.terminated_by_signal, Some((1000, 15)));
+    }
+
+    #[test]
+    fn sa_siginfo_contents_by_origin_and_pending_storage() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        k.bind_clone(1001, tid(2));
+        let mut c = ctx();
+        c.pc = 0x12340;
+        c.sp = 0x80F00;
+        // Handler SA_SIGINFO (flags=4) para SIGUSR1 em 0x4000.
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &4u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // kill(self, SIGUSR1): si_code=SI_USER(0), si_pid=1000, si_errno=0.
+        let req = SyscallRequest::new(NR_KILL, [1000, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
+        assert_eq!(c.pc, 0x4000);
+        let info = c.sp + 0x180;
+        assert_eq!(mem.read_u32(info).unwrap(), 10);
+        assert_eq!(mem.read_u32(info + 4).unwrap() as i32, 0);
+        assert_eq!(mem.read_u32(info + 8).unwrap() as i32, 0);
+        assert_eq!(mem.read_u32(info + 16).unwrap(), 1000);
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // tkill(self, SIGUSR1): si_code=SI_TKILL(-6).
+        let req = SyscallRequest::new(NR_TKILL, [1000, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
+        assert_eq!(mem.read_u32(c.sp + 0x180 + 8).unwrap() as i32, -6);
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Bloqueia SIGUSR1 na tid(2) (logico 1001); tkill da main: pendente +
+        // origem guardada; try_deliver nao entrega (bloqueado).
+        mem.write_bytes(0x1100, &(1u64 << 9).to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_TKILL, [1001, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(2)]);
+        let mut tctx = ctx();
+        tctx.sp = 0x80F00;
+        tctx.pc = 0x9999;
+        assert_eq!(k.try_deliver_pending(tid(2), &mut tctx, &mut mem), None);
+        // Desbloqueia na tid(2) via rt_sigprocmask: entrega com a origem.
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [1, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut tctx, &mut mem).unwrap()),
+            10
+        );
+        assert_eq!(tctx.pc, 0x4000);
+        assert_eq!(mem.read_u32(tctx.sp + 0x180 + 8).unwrap() as i32, -6);
+        assert_eq!(mem.read_u32(tctx.sp + 0x180 + 16).unwrap(), 1000);
     }
 }
