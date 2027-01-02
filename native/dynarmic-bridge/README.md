@@ -67,14 +67,35 @@ Build: ver `CMakeLists.txt` (CMake 3.31, Boost 1.86 headers, Ninja,
 `-DDYNARMIC_FRONTENDS=A64`); compilado c/ MinGW g++ 16 — a troca p/ MSVC
 fica p/ quando o `cc`/build de produção entrar.
 
-## FFI Rust (feature `dynarmic` do `hyperbridge-cpu`)
+## Build MSVC (target padrão do host, recomendado)
 
-O `build.rs` compila `bridge.cpp` via `cc` e linka as libs do spike.
-Como as libs foram buildadas com MinGW, o rustc precisa do target GNU:
+O erro MSVC anterior (`_InterlockedOr` não encontrado) era causado por forçar
+`DYNARMIC_USE_PRECOMPILED_HEADERS=OFF`: com o PCH ligado o `common/atomic.h`
+compila no MSVC. O `CMakeLists.txt` já liga o PCH no MSVC e desliga no MinGW.
 
 ```powershell
-$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build"   # libs CMake
-$env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"                # headers Boost
+cmake -S native/dynarmic-bridge -B native/dynarmic-bridge/build-msvc `
+      -G "Visual Studio 17 2022" -A x64 -DBoost_INCLUDE_DIR="<boost_1_86_0>"
+cmake --build native/dynarmic-bridge/build-msvc --config Release -j 8
+```
+
+Saída em `build-msvc/Release/hb_dynarmic_spike.exe` (`SPIKE PASS`) e libs em
+`build-msvc/dynarmic-build/<sub>/Release/*.lib`.
+
+## FFI Rust (feature `dynarmic` do `hyperbridge-cpu`)
+
+O `build.rs` compila `bridge.cpp` via `cc` e linka as libs do spike; aceita
+tanto o layout multi-config do gerador Visual Studio (`<sub>/Release`,
+`HB_DYNARMIC_CONFIG` sobrescreve) quanto o Ninja (`<sub>`).
+
+```powershell
+# target MSVC padrão (usa as libs do build-msvc)
+$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
+$env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
+cargo test -p hyperbridge-cpu --features dynarmic
+
+# target GNU (libs do build Ninja/g++, menos testado)
+$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build"
 $env:CXX="g++"; $env:CC="gcc"
 cargo test -p hyperbridge-cpu --features dynarmic --target x86_64-pc-windows-gnu
 ```

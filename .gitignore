@@ -6,6 +6,7 @@
 
 # Native builds
 /native/dynarmic-bridge/build
+/native/dynarmic-bridge/build-*
 /third_party/dynarmic
 CMakeCache.txt
 CMakeFiles/

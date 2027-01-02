@@ -6,6 +6,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=HB_DYNARMIC_LIBDIR");
     println!("cargo:rerun-if-env-changed=HB_BOOST_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=HB_DYNARMIC_CONFIG");
     #[cfg(feature = "dynarmic")]
     run();
 }
@@ -27,6 +28,8 @@ fn run() {
 
     let mut cmd = cc::Build::new();
     cmd.cpp(true)
+        .std("c++20")
+        .define("NOMINMAX", None)
         .file(&bridge_cpp)
         .include(&dynarmic_src)
         .include(externals.join("mcl/src"))
@@ -44,6 +47,9 @@ fn run() {
         )
     });
     let build_root = PathBuf::from(build_root);
+    // Gerador Ninja põe as libs direto em <sub>; o gerador Visual Studio
+    // (multi-config) põe em <sub>/<Config> (Release por padrão).
+    let config = std::env::var("HB_DYNARMIC_CONFIG").unwrap_or_else(|_| "Release".to_string());
     for sub in [
         "dynarmic-build/src/dynarmic",
         "dynarmic-build/externals/fmt",
@@ -51,10 +57,12 @@ fn run() {
         "dynarmic-build/externals/zydis",
         "dynarmic-build/externals/zydis/zycore",
     ] {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            build_root.join(sub).display()
-        );
+        let dir = build_root.join(sub);
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        let cfg_dir = dir.join(&config);
+        if cfg_dir.is_dir() {
+            println!("cargo:rustc-link-search=native={}", cfg_dir.display());
+        }
     }
     for lib in ["dynarmic", "fmt", "mcl", "Zydis", "Zycore"] {
         println!("cargo:rustc-link-lib=static={lib}");

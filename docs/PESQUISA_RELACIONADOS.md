@@ -33,13 +33,12 @@ como referência arquitetural — não copiar código.
 ## 2. O que reaproveitar, por gate
 
 ### G1 (agora)
-- **Build Dynarmic no MSVC**: nosso `dynarmic-bridge` só linka no target
-  `x86_64-pc-windows-gnu` porque as libs do fork foram buildadas com MinGW.
-  `dynarmic-sys` 0.2.0 e `dynarmic-sys-mythrax` 0.3.7 (ambos 0BSD) já resolvem
-  MSVC (shim de `mman`, diretivas de link) — e o mythrax traz correções de
-  `TPIDRRO_EL0`/`emu_start`. Ação: avaliar trocar o build C++ próprio por um
-  desses crates (ou portar as correções de build para o nosso `build.rs`,
-  mantendo a bridge fina com page table zero-copy, que é nossa).
+- **Build Dynarmic no MSVC**: ~~bloqueado~~ resolvido (ver §4): o erro era
+  `DYNARMIC_USE_PRECOMPILED_HEADERS=OFF`; com PCH no MSVC nosso fork compila
+  e roda no target MSVC padrão. `dynarmic-sys`/`dynarmic-sys-mythrax` (0BSD)
+  serviram de referência/patch (mman shim, diretivas de link, PCH) e foram
+  avaliados como alternativa — mantida a bridge própria (page table
+  zero-copy sobre `GuestMemory`).
 - **`build.rs` modelo**: touchHLE mostra `cmake::Config` + externals
   vendorizados (dispensa Boost/CMake instalados à mão). Podemos adotar para
   remover a dependência de `HB_DYNARMIC_LIBDIR`/`HB_BOOST_INCLUDE_DIR`.
@@ -92,7 +91,32 @@ como referência arquitetural — não copiar código.
 - HLE de libc como fronteira (unidbg/runidbg fazem isso para fins de
   análise): contradiz a proposta §5 — bionic/linker reais no G3.
 
-## 4. Ações sugeridas (ordem)
+## 4. Resultado da avaliação — ação 1 (`dynarmic-sys-mythrax` 0.3.7)
+
+Teste feito em 01/01/2027 num projeto descartável (target MSVC padrão,
+CMake 3.31 + Ninja + `BOOST_ROOT`):
+
+- **Compila e linka limpo em ~2min** (MSVC 14.44, Boost 1.86); binário de
+  probe roda (`dynarmic_version()` ok).
+- API cobre: `global_monitor` compartilhado, `page_table`/`fastmem_base`,
+  `context_save`/`context_restore` completos (x0..x30, sp, pc, pstate,
+  `vectors`, `fpcr`, `fpsr`, `tpidr_el0`), `emu_start_bounded(ticks)`,
+  `emu_stop`, `invalidate_cache_range`, callbacks de SVC e de memória não
+  mapeada.
+- **Porém** o modelo de memória é o do wrapper (gerenciador mmap/khash
+  próprio, `mem_map`/`mem_map_ptr`), não dá acesso à page table por página
+  do nosso `GuestMemory`; adotá-lo exigiria trocar `GuestMemory` por um
+  arena plano e perder a page table zero-copy sobre páginas do guest.
+- **Decisão: manter nossa bridge** (0BSD sobre o mesmo fork; page table
+  zero-copy, monitor global, callbacks próprios). Ganho tirado da
+  investigação: o erro MSVC do nosso build era só o PCH desligado —
+  com `DYNARMIC_USE_PRECOMPILED_HEADERS=ON` no MSVC o nosso fork compila
+  e o spike passa no **target MSVC padrão** (não precisamos mais do
+  `x86_64-pc-windows-gnu`; ver `native/dynarmic-bridge/README.md`).
+- `dynarmic-sys`/`dynarmic-sys-mythrax` continuam boa referência para
+  patches MSVC e para a API de fastmem (mman shim, link directives).
+
+## 5. Ações sugeridas (ordem)
 1. Testar `dynarmic-sys-mythrax` 0.3.7 (0BSD) num branch descartável e
    comparar com nossa bridge (page table zero-copy, monitor global,
    `tpidr_el0`); se cobrir, trocar o build MinGW por MSVC.
