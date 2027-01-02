@@ -464,6 +464,37 @@ sequências distintas). O probe cobre todos, incluindo `setrlimit` inválido,
 aberturas de `/dev/urandom` diferentes → `"misc ok\n"`, exit 36 (~387
 fatias, `unsupported: []`). +1 teste unitário no kernel.
 
+Vigésimo oitavo teste (`pi_probe_aarch64.elf`): **futex PI + robust lists**.
+Kernel ganhou `FUTEX_LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` (privados ou não;
+palavra de 32 bits com `FUTEX_TID_MASK`/`FUTEX_WAITERS`/`FUTEX_OWNER_DIED` do
+uapi: lock livre grava o tid lógico, contendido marca `WAITERS` e estaciona
+em `pi_waiters` (FIFO, deadline absoluto REALTIME/MONOTONIC → `-ETIMEDOUT`),
+unlock entrega ao primeiro waiter gravando seu tid e acordando com `x0=0`,
+dono errado → `-EPERM`, relock do dono → `-EDEADLK`), `FUTEX_REQUEUE` e
+`FUTEX_WAIT_REQUEUE_PI` (acorda N e move até M waiters para o destino — fila
+normal ou PI), `set_robust_list`/`get_robust_list` reais (cabeça por tid,
+`len == 24`; na morte da thread, `handle_thread_exit_robust` percorre
+`list` + `list_op_pending`, marca `OWNER_DIED` nas palavras cujo dono é o
+morto — transferindo ao próximo waiter com `-EOWNERDEAD` — e limpa a thread
+das listas de espera). **Correção importante de identidade**: o bionic usa
+o **pid como tid da thread principal**
+(`__libc_init_main_thread: main_thread.tid = __getpid()`), enquanto
+`gettid` das demais devolve o tid lógico do clone; por isso
+`logical_tid` da thread inicial (raw 1) passou a ser o pid (1000) e
+`real_of_logical` centraliza a resolução inversa (usada por
+wake/futex/sinais). Sem isso, o hand-off do PI gravava tid=1 e o
+`pthread_mutex_unlock(PRIO_INHERIT)` falhava com `EPERM`. (O bionic Android
+11 não expõe `PTHREAD_MUTEX_ROBUST` via `pthread_mutexattr_settype` — só
+NORMAL/ERRORCHECK/RECURSIVE/ADAPTIVE — mas `PRIO_INHERIT` usa PIMutex com
+`LOCK_PI_PRIVATE`.) O probe cobre: mutex `PTHREAD_PRIO_INHERIT` com contenção
+real (worker trava, main trava em `LOCK_PI`, worker destrava via
+`UNLOCK_PI`), raw `TRYLOCK_PI` livre→0, de novo→`EDEADLK`, `UNLOCK_PI`→0,
+worker com `LOCK_PI`: `TRYLOCK_PI` da main→`EAGAIN`, `LOCK_PI` com timeout
+absoluto de 20 ms→`ETIMEDOUT`, e morte do dono via robust list
+(`set_robust_list` + lock + `_exit`): `LOCK_PI` seguinte→`-EOWNERDEAD` com a
+palavra já da main→`"pi ok\n"`, exit 37 (~523 fatias, `unsupported: []`).
++1 teste unitário no kernel.
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

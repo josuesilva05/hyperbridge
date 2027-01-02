@@ -58,6 +58,7 @@ pub const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
 pub const NR_FUTEX: u64 = 98;
 pub const NR_SET_ROBUST_LIST: u64 = 99;
+pub const NR_GET_ROBUST_LIST: u64 = 100;
 pub const NR_NANOSLEEP: u64 = 101;
 pub const NR_CLOCK_GETTIME: u64 = 113;
 pub const NR_CLOCK_GETRES: u64 = 114;
@@ -148,6 +149,10 @@ pub const EDESTADDRREQ: u64 = 89;
 pub const EISCONN: u64 = 106;
 pub const EPIPE: u64 = 32;
 pub const ETIMEDOUT: u64 = 110;
+pub const EDEADLK: u64 = 35;
+pub const EOWNERDEAD: u64 = 130;
+pub const ENOTRECOVERABLE: u64 = 131;
+pub const EPERM: u64 = 1;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const MAX_IO_BYTES: usize = 1 << 20;
@@ -231,6 +236,10 @@ const REALTIME_BASE_SECS: u64 = 1_700_000_000;
 const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 /// Bitset do Linux que casa com qualquer bit (`FUTEX_BITSET_MATCH_ANY`).
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
+/// Bits da palavra de um futex PI no guest (uapi linux/futex.h).
+const FUTEX_WAITERS: u32 = 0x8000_0000;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
 
 /// Estado de um pipe anônimo (`pipe2`): buffer, contagem de pontas abertas
 /// e waiters bloqueados (tids lógicos, FIFO).
@@ -241,6 +250,13 @@ struct PipeState {
     readers: usize,
     read_waiters: Vec<u64>,
     write_waiters: Vec<u64>,
+}
+
+/// Thread bloqueada em `FUTEX_LOCK_PI` num endereço.
+#[derive(Debug, Clone, Copy)]
+struct PiWaiter {
+    logical: u64,
+    deadline_ns: Option<u64>,
 }
 
 /// Thread bloqueada em `rt_sigtimedwait`: conjunto de sinais, destino do
@@ -726,6 +742,10 @@ pub struct MinimalKernel {
     sig_altstacks: BTreeMap<u64, (u64, u64, u32)>,
     /// Threads bloqueadas em `rt_sigtimedwait`.
     sigwait_waiters: Vec<SigWaitWaiter>,
+    /// Waiters de `FUTEX_LOCK_PI` por endereço (FIFO).
+    pi_waiters: BTreeMap<u64, Vec<PiWaiter>>,
+    /// Cabeça de robust list por tid lógico (`set_robust_list`).
+    robust_heads: BTreeMap<u64, u64>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
     sig_suspend_old: BTreeMap<u64, u64>,
     /// `siginfo_t` enfileirado por `rt_sigqueueinfo`/`rt_tgsigqueueinfo`:
@@ -915,6 +935,8 @@ impl MinimalKernel {
             sig_pending: BTreeMap::new(),
             sig_altstacks: BTreeMap::new(),
             sigwait_waiters: Vec::new(),
+            pi_waiters: BTreeMap::new(),
+            robust_heads: BTreeMap::new(),
             sig_suspend_old: BTreeMap::new(),
             sig_queued: BTreeMap::new(),
             pipes: BTreeMap::new(),
@@ -1524,11 +1546,7 @@ impl MinimalKernel {
 
     /// Registra o wake de um tid lógico com valor de retorno `value` em x0.
     fn wake_with_x0(&mut self, logical: u64, value: i64) {
-        let real = self
-            .logical_to_real
-            .get(&logical)
-            .copied()
-            .unwrap_or_else(|| GuestThreadId::from_raw(logical));
+        let real = self.real_of_logical(logical);
         self.wake_requests.push(real);
         self.pending_x0.insert(logical, value);
     }
@@ -3871,10 +3889,29 @@ impl MinimalKernel {
     /// Tid lógico da thread: o atribuído por `clone`, ou o GuestThreadId cru
     /// (thread principal) quando não há binding.
     pub fn logical_tid(&self, thread_id: GuestThreadId) -> u64 {
-        self.real_to_logical
-            .get(&thread_id)
-            .copied()
-            .unwrap_or_else(|| thread_id.raw())
+        if let Some(v) = self.real_to_logical.get(&thread_id) {
+            return *v;
+        }
+        // O bionic usa o PID como tid da thread principal
+        // (__libc_init_main_thread: main_thread.tid = __getpid()), enquanto
+        // gettid() das outras threads devolve o tid logico do clone. A
+        // thread inicial do scheduler e sempre a primeira (raw 1).
+        if thread_id.raw() == 1 {
+            self.pid as u64
+        } else {
+            thread_id.raw()
+        }
+    }
+
+    /// Thread real correspondente a um tid lógico (inverso de `logical_tid`).
+    pub fn real_of_logical(&self, logical: u64) -> GuestThreadId {
+        if let Some(real) = self.logical_to_real.get(&logical) {
+            return *real;
+        }
+        if logical == self.pid as u64 {
+            return GuestThreadId::from_raw(1);
+        }
+        GuestThreadId::from_raw(logical)
     }
 
     /// Reservas `PROT_NONE` anotadas (diagnóstico de layout de VA).
@@ -3927,7 +3964,17 @@ impl MinimalKernel {
             .flat_map(|e| e.waiters.iter())
             .filter_map(|w| w.deadline_ns);
         let sigwait = self.sigwait_waiters.iter().filter_map(|w| w.deadline_ns);
-        futex.chain(poll).chain(epoll).chain(sigwait).min()
+        let pi = self
+            .pi_waiters
+            .values()
+            .flatten()
+            .filter_map(|w| w.deadline_ns);
+        futex
+            .chain(poll)
+            .chain(epoll)
+            .chain(sigwait)
+            .chain(pi)
+            .min()
     }
 
     /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
@@ -3990,6 +4037,21 @@ impl MinimalKernel {
             }
         }
         self.sigwait_waiters = kept;
+        // Waiters de LOCK_PI vencidos: -ETIMEDOUT.
+        let mut kept_pi: Vec<(u64, PiWaiter)> = Vec::new();
+        for (key, list) in std::mem::take(&mut self.pi_waiters) {
+            for w in list {
+                if matches!(w.deadline_ns, Some(dl) if dl <= now_ns) {
+                    self.wake_with_x0(w.logical, -(ETIMEDOUT as i64));
+                    count += 1;
+                } else {
+                    kept_pi.push((key, w));
+                }
+            }
+        }
+        for (key, w) in kept_pi {
+            self.pi_waiters.entry(key).or_default().push(w);
+        }
         count
     }
 
@@ -4017,18 +4079,288 @@ impl MinimalKernel {
                 .logical_to_real
                 .get(&logical)
                 .copied()
-                .unwrap_or_else(|| GuestThreadId::from_raw(logical));
+                .unwrap_or_else(|| self.real_of_logical(logical));
             self.wake_requests.push(real);
             self.pending_x0.insert(logical, 0);
         }
         n
     }
 
+    fn read_futex_word(&self, key: u64, memory: &GuestMemory) -> Result<u32, u64> {
+        let mut b = [0u8; 4];
+        read_guest(memory, key, &mut b).map_err(|_| EFAULT)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn write_futex_word(&self, key: u64, val: u32, memory: &mut GuestMemory) -> bool {
+        write_guest(memory, key, &val.to_le_bytes()).is_ok()
+    }
+
+    /// Deadline absoluto de um futex PI (timeout é absoluto; o relógio é
+    /// REALTIME se o bit 0x100 estiver no op, senão MONOTONIC).
+    fn pi_deadline(
+        &self,
+        op: u64,
+        timeout_ptr: u64,
+        memory: &GuestMemory,
+    ) -> Result<Option<u64>, u64> {
+        if timeout_ptr == 0 {
+            return Ok(None);
+        }
+        let ns = Self::read_timespec_ns(memory, timeout_ptr)?;
+        let now = self.now_ns();
+        let dl = if op & FUTEX_CLOCK_REALTIME != 0 {
+            ns.saturating_sub(REALTIME_BASE_SECS * 1_000_000_000)
+        } else {
+            ns
+        };
+        if dl <= now {
+            return Err(ETIMEDOUT);
+        }
+        Ok(Some(dl))
+    }
+
+    /// `FUTEX_LOCK_PI(uaddr, timeout)`: bits TID/WAITERS/OWNER_DIED na palavra.
+    fn futex_lock_pi(
+        &mut self,
+        thread_id: GuestThreadId,
+        key: u64,
+        op: u64,
+        timeout_ptr: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let word = match self.read_futex_word(key, memory) {
+            Ok(w) => w,
+            Err(e) => return err(e),
+        };
+        let owner = word & FUTEX_TID_MASK;
+        if owner == logical as u32 {
+            return err(EDEADLK);
+        }
+        if word & FUTEX_OWNER_DIED != 0 {
+            // Dono anterior morreu: tomamos a posse e avisamos EOWNERDEAD.
+            let waiters = self
+                .pi_waiters
+                .get(&key)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let nw = (logical as u32) | if waiters { FUTEX_WAITERS } else { 0 };
+            if !self.write_futex_word(key, nw, memory) {
+                return err(EFAULT);
+            }
+            return err(EOWNERDEAD);
+        }
+        if word == 0 {
+            if !self.write_futex_word(key, logical as u32, memory) {
+                return err(EFAULT);
+            }
+            return ok(0);
+        }
+        let deadline_ns = match self.pi_deadline(op, timeout_ptr, memory) {
+            Ok(d) => d,
+            Err(e) => return err(e),
+        };
+        if !self.write_futex_word(key, word | FUTEX_WAITERS, memory) {
+            return err(EFAULT);
+        }
+        self.pi_waiters.entry(key).or_default().push(PiWaiter {
+            logical,
+            deadline_ns,
+        });
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `FUTEX_UNLOCK_PI(uaddr)`: entrega ao próximo waiter (FIFO) ou zera.
+    fn futex_unlock_pi(
+        &mut self,
+        thread_id: GuestThreadId,
+        key: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let word = match self.read_futex_word(key, memory) {
+            Ok(w) => w,
+            Err(e) => return err(e),
+        };
+        if word == 0 {
+            return err(EINVAL);
+        }
+        if word & FUTEX_TID_MASK != logical as u32 {
+            return err(EPERM);
+        }
+        let next = self.pi_waiters.get_mut(&key).and_then(|v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.remove(0))
+            }
+        });
+        match next {
+            Some(w) => {
+                let more = self
+                    .pi_waiters
+                    .get(&key)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let nw = (w.logical as u32) | if more { FUTEX_WAITERS } else { 0 };
+                if !self.write_futex_word(key, nw, memory) {
+                    return err(EFAULT);
+                }
+                self.wake_with_x0(w.logical, 0);
+                ok(0)
+            }
+            None => {
+                if !self.write_futex_word(key, 0, memory) {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+        }
+    }
+
+    /// `FUTEX_TRYLOCK_PI(uaddr)`: não bloqueia.
+    fn futex_trylock_pi(
+        &mut self,
+        thread_id: GuestThreadId,
+        key: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        let word = match self.read_futex_word(key, memory) {
+            Ok(w) => w,
+            Err(e) => return err(e),
+        };
+        if word & FUTEX_TID_MASK == logical as u32 && word != 0 {
+            return err(EDEADLK);
+        }
+        if word == 0 {
+            if !self.write_futex_word(key, logical as u32, memory) {
+                return err(EFAULT);
+            }
+            return ok(0);
+        }
+        if word & FUTEX_OWNER_DIED != 0 {
+            let waiters = self
+                .pi_waiters
+                .get(&key)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let nw = (logical as u32) | if waiters { FUTEX_WAITERS } else { 0 };
+            if !self.write_futex_word(key, nw, memory) {
+                return err(EFAULT);
+            }
+            return err(EOWNERDEAD);
+        }
+        err(EAGAIN)
+    }
+
+    /// `set_robust_list(head, len)`: registra a cabeça por tid lógico.
+    fn set_robust_list(&mut self, thread_id: GuestThreadId, a: [u64; 6]) -> SyscallDisposition {
+        if a[1] != 24 {
+            return err(EINVAL);
+        }
+        let logical = self.logical_tid(thread_id);
+        self.robust_heads.insert(logical, a[0]);
+        ok(0)
+    }
+
+    /// `get_robust_list(pid, head_ptr, len_ptr)`: só o próprio processo.
+    fn get_robust_list(
+        &self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if a[0] != 0 && a[0] != self.pid as u64 {
+            return err(ESRCH);
+        }
+        let logical = self.logical_tid(thread_id);
+        let head = self.robust_heads.get(&logical).copied().unwrap_or(0);
+        if a[1] != 0 && write_guest(memory, a[1], &head.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        if a[2] != 0 && write_guest(memory, a[2], &24u64.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// Morte de uma thread: marca `FUTEX_OWNER_DIED` nas palavras PI que ela
+    /// possuía na sua robust list (transferindo ao próximo waiter, que recebe
+    /// `-EOWNERDEAD`) e limpa a thread das listas de espera.
+    fn handle_thread_exit_robust(&mut self, logical: u64, memory: &mut GuestMemory) {
+        for list in self.futex_waiters.values_mut() {
+            list.retain(|w| w.logical != logical);
+        }
+        self.futex_waiters.retain(|_, v| !v.is_empty());
+        for list in self.pi_waiters.values_mut() {
+            list.retain(|w| w.logical != logical);
+        }
+        self.pi_waiters.retain(|_, v| !v.is_empty());
+        let Some(head) = self.robust_heads.remove(&logical) else {
+            return;
+        };
+        if head == 0 {
+            return;
+        }
+        let read_ptr = |addr: u64, memory: &GuestMemory| -> Option<u64> {
+            let mut b = [0u8; 8];
+            read_guest(memory, untag(addr), &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let futex_offset = {
+            let mut b = [0u8; 8];
+            if read_guest(memory, untag(head + 8), &mut b).is_err() {
+                0i64
+            } else {
+                i64::from_le_bytes(b)
+            }
+        };
+        let process = |entry: u64, kself: &mut Self, memory: &mut GuestMemory| {
+            let addr = entry.wrapping_add(futex_offset as u64);
+            let key = untag(addr);
+            let Ok(word) = Self::read_futex_word(kself, key, memory) else {
+                return;
+            };
+            if word & FUTEX_TID_MASK != logical as u32 {
+                return;
+            }
+            if let Some(list) = kself.pi_waiters.get_mut(&key) {
+                if !list.is_empty() {
+                    let w = list.remove(0);
+                    let more = !list.is_empty();
+                    let nw = (w.logical as u32) | if more { FUTEX_WAITERS } else { 0 };
+                    let _ = Self::write_futex_word(kself, key, nw, memory);
+                    kself.wake_with_x0(w.logical, -(EOWNERDEAD as i64));
+                    return;
+                }
+            }
+            let _ = Self::write_futex_word(kself, key, word | FUTEX_OWNER_DIED, memory);
+        };
+        if let Some(pending) = read_ptr(head + 16, memory) {
+            if pending != 0 {
+                process(pending, self, memory);
+            }
+        }
+        let mut entry = read_ptr(head, memory).unwrap_or(0);
+        for _ in 0..1024 {
+            if entry == 0 || entry == head {
+                break;
+            }
+            let next = read_ptr(entry, memory).unwrap_or(0);
+            process(entry, self, memory);
+            entry = next;
+        }
+    }
+
     fn futex(
         &mut self,
         thread_id: GuestThreadId,
         a: [u64; 6],
-        memory: &GuestMemory,
+        memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (uaddr, op, val, timeout_ptr) = (a[0], a[1], a[2], a[3]);
         let key = untag(uaddr);
@@ -4110,6 +4442,59 @@ impl MinimalKernel {
                 };
                 let n = self.wake_futex(key, val.min(4096) as usize, bitset);
                 ok(n as u64)
+            }
+            6 => self.futex_lock_pi(thread_id, key, op, a[3], memory),
+            7 => self.futex_unlock_pi(thread_id, key, memory),
+            8 => self.futex_trylock_pi(thread_id, key, memory),
+            3 | 11 => {
+                // FUTEX_REQUEUE(val=a[2] acorda, val2=a[3] move) /
+                // FUTEX_WAIT_REQUEUE_PI: acorda `val` waiters da origem e
+                // move até `val2` para o destino (a[4]); o destino de PI vai
+                // para a fila PI, o de REQUEUE para a fila normal.
+                let (nr_wake, nr_requeue) = (a[2].min(4096) as usize, a[3].min(4096) as usize);
+                let dst = untag(a[4]);
+                let (woken_list, moved) = match self.futex_waiters.get_mut(&key) {
+                    Some(list) => {
+                        let take = nr_wake.min(list.len());
+                        let drained: Vec<FutexWaiter> = list.drain(..take).collect();
+                        let n = nr_requeue.min(list.len());
+                        let moved: Vec<FutexWaiter> = list.drain(..n).collect();
+                        (drained, moved)
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                let mut total = 0usize;
+                for w in &woken_list {
+                    self.wake_with_x0(w.logical, 0);
+                    total += 1;
+                }
+                for w in moved {
+                    if cmd == 11 {
+                        self.pi_waiters.entry(dst).or_default().push(PiWaiter {
+                            logical: w.logical,
+                            deadline_ns: w.deadline_ns,
+                        });
+                    } else {
+                        self.futex_waiters
+                            .entry(dst)
+                            .or_default()
+                            .push(FutexWaiter {
+                                logical: w.logical,
+                                deadline_ns: w.deadline_ns,
+                                bitset: FUTEX_BITSET_MATCH_ANY,
+                            });
+                    }
+                    total += 1;
+                }
+                if self
+                    .futex_waiters
+                    .get(&key)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false)
+                {
+                    self.futex_waiters.remove(&key);
+                }
+                ok(total as u64)
             }
             _ => err(ENOSYS),
         }
@@ -4406,7 +4791,7 @@ impl MinimalKernel {
                     .logical_to_real
                     .get(&tid)
                     .copied()
-                    .unwrap_or_else(|| GuestThreadId::from_raw(tid));
+                    .unwrap_or_else(|| self.real_of_logical(tid));
                 if !self.wake_requests.contains(&real) {
                     self.wake_requests.push(real);
                 }
@@ -5423,7 +5808,8 @@ impl MinimalKernel {
             NR_SETSOCKOPT => ok(0),
             NR_GETSOCKOPT => self.getsockopt(a, memory),
             NR_SHUTDOWN => self.shutdown(a[0], a[1], memory),
-            NR_SET_ROBUST_LIST => ok(0),
+            NR_SET_ROBUST_LIST => self.set_robust_list(thread_id, a),
+            NR_GET_ROBUST_LIST => self.get_robust_list(thread_id, a, memory),
             NR_CLOCK_GETTIME => self.clock_gettime(a[0], a[1], memory),
             NR_CLOCK_GETRES => {
                 // Resolução: 1 ns.
@@ -5441,6 +5827,8 @@ impl MinimalKernel {
                 // CLONE_CHILD_CLEARTID: zera o tid do filho e acorda os
                 // futex_waiters desse endereço (é assim que pthread_join acorda).
                 let logical = self.logical_tid(thread_id);
+                // Robust futexes da thread que sai (FUTEX_OWNER_DIED / hand-off).
+                self.handle_thread_exit_robust(logical, memory);
                 if let Some(addr) = self.clear_child_tid.remove(&logical) {
                     let _ = write_guest(memory, addr, &[0u8; 4]);
                     self.wake_futex(untag(addr), usize::MAX, FUTEX_BITSET_MATCH_ANY);
@@ -5954,7 +6342,7 @@ mod tests {
         assert_eq!(
             d,
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // FUTEX_WAKE(1) acorda o waiter e devolve 1.
@@ -6147,7 +6535,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         let dl = k.next_wait_deadline().expect("deadline");
@@ -6224,7 +6612,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // Escrita da tid 2 no fd 4: atende o leitor e o acorda com x0 = 2.
@@ -6337,7 +6725,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // write(7) da tid 2 no eventfd: notify_pollers grava revents=POLLIN
@@ -6361,7 +6749,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         let dl = k.next_wait_deadline().expect("deadline do ppoll");
@@ -6403,7 +6791,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         mem.write_bytes(0x1108, &7u64.to_le_bytes()).unwrap();
@@ -6430,7 +6818,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         let dl = k.next_wait_deadline().expect("deadline do epoll_pwait");
@@ -6469,7 +6857,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         mem.write_bytes(0x1100, b"xy").unwrap();
@@ -6579,7 +6967,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // connect da tid 2 (fd 5): entrega fd novo (6) a tid 1.
@@ -6797,7 +7185,7 @@ mod tests {
         mem.write_bytes(0x1008, &SA_ONSTACK.to_le_bytes()).unwrap();
         let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1000, 0, 8, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
-        let req = SyscallRequest::new(NR_TGKILL, [k.pid as u64, 1, 10, 0, 0, 0]);
+        let req = SyscallRequest::new(NR_TGKILL, [k.pid as u64, 1000, 10, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
         let alt_frame = (0x94000u64 - SIG_FRAME_SIZE) & !0xF;
         assert_eq!(c.sp, alt_frame);
@@ -6901,7 +7289,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // sendmsg "b" sem controle da tid 2 (msghdr 0x1400, iovec 0x1440,
@@ -6991,12 +7379,12 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         // tkill(1, SIGUSR1) da "outra thread" (tid 2, lógica 1001): pendente
         // na tid 1 + wake; o waiter de sigtimedwait recebe o sinal.
-        let req = SyscallRequest::new(NR_TKILL, [1, 10, 0, 0, 0, 0]);
+        let req = SyscallRequest::new(NR_TKILL, [1000, 10, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         assert_eq!(k.try_wake_sigwait(tid(1), &mut mem), Some(10));
@@ -7013,7 +7401,7 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
         let dl = k.next_wait_deadline().expect("deadline do sigtimedwait");
@@ -7031,7 +7419,7 @@ mod tests {
         mem.write_bytes(0x1300, &10i32.to_le_bytes()).unwrap();
         mem.write_bytes(0x1308, &(-1i32).to_le_bytes()).unwrap(); // SI_QUEUE
         mem.write_bytes(0x1318, &42i32.to_le_bytes()).unwrap();
-        let req = SyscallRequest::new(NR_RT_TGSIGQUEUEINFO, [1000, 1, 10, 0x1300, 0, 0]);
+        let req = SyscallRequest::new(NR_RT_TGSIGQUEUEINFO, [1000, 1000, 10, 0x1300, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_RT_SIGTIMEDWAIT, [0x1040, 0x1100, 0, 8, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
@@ -7046,10 +7434,10 @@ mod tests {
         assert_eq!(
             k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
             SyscallDisposition::Block {
-                token: PendingOpId::from_raw(1)
+                token: PendingOpId::from_raw(1000)
             }
         );
-        let req = SyscallRequest::new(NR_TKILL, [1, 10, 0, 0, 0, 0]);
+        let req = SyscallRequest::new(NR_TKILL, [1000, 10, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         let mut tctx = ctx();
@@ -7163,5 +7551,84 @@ mod tests {
         let mut r2 = [0u8; 8];
         mem.read_bytes(0x1180, &mut r2).unwrap();
         assert_ne!(r1, r2);
+    }
+    #[test]
+    fn futex_pi_lock_unlock_handoff_trylock_and_owner_died() {
+        let (mut k, mut mem) = setup();
+        k.bind_clone(1001, tid(2));
+        k.bind_clone(1002, tid(3));
+        let mut c = ctx();
+        let word = |m: &GuestMemory| m.read_u32(0x1000).unwrap();
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 134, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(word(&mem), 1000);
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 134, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EDEADLK as i64)
+        );
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 136, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 134, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(2), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1001)
+            }
+        );
+        assert_eq!(word(&mem), 1000 | FUTEX_WAITERS);
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 135, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()),
+            -(EPERM as i64)
+        );
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 135, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(word(&mem), 1001);
+        assert_eq!(k.take_wake_requests(), vec![tid(2)]);
+        assert_eq!(k.take_pending_x0(tid(2)), Some(0));
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 135, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(word(&mem), 0);
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 135, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        // dono morre
+        mem.map_zeroed(0x2000, 0x3000, PageProtection::READ_WRITE)
+            .unwrap();
+        let head = 0x2000u64;
+        let entry = 0x2100u64;
+        mem.write_bytes(head, &entry.to_le_bytes()).unwrap();
+        mem.write_bytes(head + 8, &8i64.to_le_bytes()).unwrap();
+        mem.write_bytes(head + 16, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(entry, &head.to_le_bytes()).unwrap();
+        mem.write_bytes(entry + 8, &1002u32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SET_ROBUST_LIST, [head, 24, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_GET_ROBUST_LIST, [0, 0x2200, 0x2208, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x2200).unwrap(), head);
+        assert_eq!(mem.read_u64(0x2208).unwrap(), 24);
+        let req = SyscallRequest::new(NR_EXIT, [0; 6]);
+        assert_eq!(
+            k.syscall(tid(3), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Exit { code: 0 }
+        );
+        assert_eq!(
+            mem.read_u32(entry + 8).unwrap() & FUTEX_OWNER_DIED,
+            FUTEX_OWNER_DIED
+        );
+        assert_eq!(mem.read_u32(entry + 8).unwrap() & FUTEX_TID_MASK, 1002);
+        let req = SyscallRequest::new(NR_FUTEX, [entry + 8, 134, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EOWNERDEAD as i64)
+        );
+        assert_eq!(mem.read_u32(entry + 8).unwrap(), 1000);
     }
 }

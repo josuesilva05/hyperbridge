@@ -1253,6 +1253,40 @@ fn misc_probe_covers_umask_cwd_rlimits_devices_statx_and_sched() {
 }
 
 #[test]
+fn pi_probe_exercises_futex_pi_and_robust_owner_death() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // pthread PRIO_INHERIT (LOCK_PI do bionic), raw LOCK_PI/UNLOCK_PI/
+    // TRYLOCK_PI (EDEADLK/EAGAIN/ETIMEDOUT), robust death (EOWNERDEAD).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/pi_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 37
+        }),
+        "pi probe deveria sair com 37 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"pi ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
