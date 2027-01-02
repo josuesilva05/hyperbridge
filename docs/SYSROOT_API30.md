@@ -950,6 +950,18 @@ depois SIGKILL (código 2, status 9); validações (`EINVAL`/`ECHILD`) →
 `"waitid ok\n"`, exit 58 (~401 fatias, `unsupported: []`; +1 teste unitário
 no kernel, 41 no total).
 
+Complemento do logd virtual: o comando `stream` (modo sem `O_NONBLOCK`,
+usado por leitores contínuos) agora mantém o canal do cliente aberto em vez
+de fechar após o dump inicial; `record_android_log` empurra cada novo log
+para todos os clientes stream que casam com `lids`/`pid` (frames `log_msg`
+no `rx_pipe`, acordando `read`/`recvfrom` bloqueados via
+`pipe_serve_readers`, com `queue_write` para processos distintos) e
+`dumpAndClose` continua zerando o escritor do pipe para dar EOF (o
+`logcat_probe` passou a pedir `dumpAndClose` com o bit `O_NONBLOCK=0x800`).
+O cliente stream recebe os existentes, devolve `EAGAIN` quando vazio se
+não-bloqueante, e recebe novos logs do `logdw` — coberto no teste unitário
+do kernel do logd.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

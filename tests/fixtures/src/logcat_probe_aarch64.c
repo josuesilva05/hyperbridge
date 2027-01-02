@@ -90,7 +90,7 @@ void _start(void) {
     if (lp(6, "hbcata", "num=%d", 123) < 0) exit(543);
 
     // Buffer main (id 0): dumpAndClose via mode O_RDONLY=0, tail=10.
-    void* list = lo(0, 0, 10, 0);
+    void* list = lo(0, 0x800, 10, 0);
     if (!list) exit(544);
     int got_first = 0, got_num = 0, got_sys = 0, total = 0;
     for (int i = 0; i < 128; i++) {
@@ -109,7 +109,7 @@ void _start(void) {
     if (got_first != 1 || got_num != 1 || got_sys != 0 || total == 0) exit(546);
 
     // Buffer system (id 3): a mensagem system aparece so aqui.
-    list = lo(3, 0, 10, 0);
+    list = lo(3, 0x800, 10, 0);
     if (!list) exit(547);
     int got_sys3 = 0;
     for (int i = 0; i < 128; i++) {

@@ -424,6 +424,11 @@ struct SocketState {
     /// Cliente do leitor virtual `/dev/socket/logdr` (comandos de logcat:
     /// escritas geram frames `log_msg` no rx_pipe).
     logdr_client: bool,
+    /// Comando `stream` (vs `dumpAndClose`): fica recebendo novos logs.
+    logdr_stream: bool,
+    /// Filtros de id/pid do cliente stream.
+    logdr_lids: Vec<u8>,
+    logdr_pid: Option<u32>,
 }
 
 /// Processo filho criado por `clone` fork-like: pai (pid lógico).
@@ -3283,6 +3288,9 @@ impl MinimalKernel {
                 inet_peer: None,
                 logd: false,
                 logdr_client: false,
+                logdr_stream: false,
+                logdr_lids: Vec::new(),
+                logdr_pid: None,
             },
         );
         let fd = self.next_fd;
@@ -3464,6 +3472,9 @@ impl MinimalKernel {
             inet_peer: None,
             logd: false,
             logdr_client: false,
+            logdr_stream: false,
+            logdr_lids: Vec::new(),
+            logdr_pid: None,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -3890,6 +3901,9 @@ impl MinimalKernel {
                 inet_peer: Some(client_addr),
                 logd: false,
                 logdr_client: false,
+                logdr_stream: false,
+                logdr_lids: Vec::new(),
+                logdr_pid: None,
             },
         );
         if let Some(st) = self.sockets.get_mut(&id) {
@@ -3932,9 +3946,8 @@ impl MinimalKernel {
         // logd virtual: cliente leitor /dev/socket/logdr (SOCK_SEQPACKET).
         if key == "/dev/socket/logdr" {
             let rx = self.new_channel();
-            if let Some(p) = self.pipes.get_mut(&rx) {
-                p.writers = 0; // respostas do kernel; EOF após drenar
-            }
+            // writers=1: `dumpAndClose` zera no comando; `stream` mantém
+            // aberto para novos frames do logd.
             let Some(st) = self.sockets.get_mut(&id) else {
                 return err(EBADF);
             };
@@ -4032,6 +4045,9 @@ impl MinimalKernel {
                 inet_peer: None,
                 logd: false,
                 logdr_client: false,
+                logdr_stream: false,
+                logdr_lids: Vec::new(),
+                logdr_pid: None,
             },
         );
         {
@@ -4182,6 +4198,11 @@ impl MinimalKernel {
             self.pipe_close_end(st.tx_pipe, true);
         }
         if st.rx_owned && st.rx_pipe != 0 {
+            if st.logdr_client {
+                if let Some(p) = self.pipes.get_mut(&st.rx_pipe) {
+                    p.writers = 0;
+                }
+            }
             self.pipe_close_end(st.rx_pipe, false);
             if st.datagram && !st.tx_owned {
                 // Canal rx próprio de dgram vinculado: some junto com o socket.
@@ -4247,13 +4268,13 @@ impl MinimalKernel {
         };
         if datagram && st.logd {
             let n = data.len() as u64;
-            self.record_android_log(data);
+            self.record_android_log(data, memory);
             return ok(n);
         }
         if st.logdr_client {
             let rx = st.rx_pipe;
             let n = data.len() as u64;
-            self.serve_logdr(rx, &data);
+            self.serve_logdr(id, rx, &data);
             return ok(n);
         }
         let (tx, write_closed) = (st.tx_pipe, st.write_closed);
@@ -4406,9 +4427,10 @@ impl MinimalKernel {
     /// Atende um comando do leitor `logdr` (dumpAndClose/stream lids=...
     /// [tail=...] [start=s.ns] [pid=...]): enfileira um frame `log_msg` por
     /// entrada no `rx_pipe` do cliente.
-    fn serve_logdr(&mut self, rx: u64, cmd: &[u8]) {
+    fn serve_logdr(&mut self, sid: u64, rx: u64, cmd: &[u8]) {
         let text = String::from_utf8_lossy(cmd);
         let text = text.trim_end_matches('\0');
+        let is_stream = text.split_whitespace().next() == Some("stream");
         let mut lids: Vec<u8> = Vec::new();
         let mut tail: usize = 0;
         let mut pid_filter: Option<u32> = None;
@@ -4464,15 +4486,66 @@ impl MinimalKernel {
                 p.buf.extend(msg.iter().copied());
                 total += 4 + msg.len();
             }
+            if let Some(st) = self.sockets.get_mut(&sid) {
+                st.logdr_stream = is_stream;
+                st.logdr_lids = lids.clone();
+                st.logdr_pid = pid_filter;
+            }
+            if !is_stream {
+                p.writers = 0; // EOF após drenar os frames atuais
+            }
         }
     }
 
-    /// Registra um datagrama enviado ao `logd` virtual (cru + parseado).
-    fn record_android_log(&mut self, data: Vec<u8>) {
-        if let Some(log) = parse_android_log(&data) {
-            self.android_logs.push(log);
+    /// Registra um datagrama enviado ao `logd` virtual (cru + parseado e
+    /// empurrado para clientes `stream` do logdr).
+    fn record_android_log(&mut self, data: Vec<u8>, memory: &mut GuestMemory) {
+        let parsed = parse_android_log(&data);
+        if let Some(log) = &parsed {
+            self.android_logs.push(log.clone());
         }
         self.android_log_raw.push(data);
+        if let Some(log) = parsed {
+            self.push_log_to_streams(&log, memory);
+            self.notify_pollers(memory);
+        }
+    }
+
+    /// Empurra um novo log para todos os clientes `logdr` em modo stream que
+    /// casam com o filtro de lids/pid; acorda leitores bloqueados.
+    fn push_log_to_streams(&mut self, log: &AndroidLog, memory: &mut GuestMemory) {
+        let ids: Vec<u64> = self
+            .sockets
+            .iter()
+            .filter(|(_, st)| {
+                st.logdr_stream
+                    && st.rx_pipe != 0
+                    && (st.logdr_lids.is_empty() || st.logdr_lids.contains(&log.id))
+                    && match st.logdr_pid {
+                        Some(p) if p != 0 => log.pid as u32 == p,
+                        _ => true,
+                    }
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let mut wakes = Vec::new();
+        for id in ids {
+            let Some(rx) = self.sockets.get(&id).map(|s| s.rx_pipe) else {
+                continue;
+            };
+            let msg = Self::build_log_msg(log);
+            if let Some(p) = self.pipes.get_mut(&rx) {
+                if p.readers == 0 || 4 + msg.len() > PIPE_CAP.saturating_sub(p.buf.len()) {
+                    continue;
+                }
+                p.buf.extend((msg.len() as u32).to_le_bytes());
+                p.buf.extend(msg.iter().copied());
+                wakes.push(rx);
+            }
+        }
+        for rx in wakes {
+            self.pipe_serve_readers(rx, self.active_pid, memory);
+        }
     }
 
     /// Entrega um datagrama ao socket dgram vinculado a `key`.
@@ -4491,7 +4564,7 @@ impl MinimalKernel {
             return err(EMSGSIZE);
         }
         if Self::is_logd_path(key) {
-            self.record_android_log(data.to_vec());
+            self.record_android_log(data.to_vec(), memory);
             return ok(data.len() as u64);
         }
         let Some(&tid) = self.unix_bindings.get(key) else {
@@ -11322,6 +11395,50 @@ mod tests {
             assert_eq!(&frame[35..35 + expected.len()], expected.as_bytes());
         }
         let req = SyscallRequest::new(NR_READ, [fd2, 0x1900, 256, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Cliente stream (SOCK_NONBLOCK): comando "stream" mantém o canal
+        // aberto; drena os existentes, EAGAIN quando vazio, e recebe novos
+        // logs empurrados por record_android_log.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 5 | O_NONBLOCK, 0, 0, 0, 0]);
+        let fd3 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd3 >= 3);
+        let req = SyscallRequest::new(
+            NR_CONNECT,
+            [fd3, 0x1800, (2 + lpath.len() + 1) as u64, 0, 0, 0],
+        );
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let scmd = b"stream lids=0";
+        mem.write_bytes(0x1840, scmd).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd3, 0x1840, scmd.len() as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            scmd.len() as i64
+        );
+        for _ in 0..2 {
+            let req = SyscallRequest::new(NR_READ, [fd3, 0x1900, 256, 0, 0, 0]);
+            assert!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) > 32);
+        }
+        let req = SyscallRequest::new(NR_READ, [fd3, 0x1900, 256, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // Novo log no logdw: stream recebe o frame.
+        let mut msg2 = vec![0u8, 0xe8, 0x03, 0x11, 0x11, 0x11, 0x11, 0x00, 0, 0, 0, 4];
+        msg2.extend_from_slice(b"hbs2\0world\0");
+        mem.write_bytes(0x1a00, &msg2).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd as u64, 0x1a00, msg2.len() as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            msg2.len() as i64
+        );
+        let req = SyscallRequest::new(NR_READ, [fd3, 0x1900, 256, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        assert!(n > 32);
+        let mut frame = vec![0u8; n];
+        mem.read_bytes(0x1900, &mut frame).unwrap();
+        assert_eq!(&frame[34..39], b"world");
+        let req = SyscallRequest::new(NR_CLOSE, [fd3, 0, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
     }
 
