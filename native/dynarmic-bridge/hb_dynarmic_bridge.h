@@ -57,6 +57,7 @@ void hb_jit_save_context(const HbJit* jit, HbGuestContext* ctx);
 uint32_t hb_jit_run(HbJit* jit, uint64_t ticks);
 void hb_jit_halt(HbJit* jit); // thread-safe, HaltReason::UserDefined1
 void hb_jit_invalidate_range(HbJit* jit, uint64_t addr, size_t len);
+void hb_jit_clear_cache(HbJit* jit);
 
 uint32_t hb_jit_last_svc(const HbJit* jit);       // imm do último SVC (0 se nenhum)
 uint32_t hb_jit_fallback_count(const HbJit* jit); // nº de InterpreterFallback
@@ -65,6 +66,7 @@ uint64_t hb_jit_fallback_pc(const HbJit* jit);    // PC do último InterpreterFa
 
 // Trace opcional dos PCs de bloco (chamados em AddTicks), p/ depuração.
 void hb_jit_set_trace(HbJit* jit, int enable);
+void hb_jit_set_step_trace(HbJit* jit, int enable);
 size_t hb_jit_trace_copy(const HbJit* jit, uint64_t* out, size_t max_n); // últimas max_n entradas, mais antiga primeiro
 
 #ifdef __cplusplus

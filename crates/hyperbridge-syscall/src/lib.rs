@@ -180,6 +180,13 @@ const RESERVE_LIMIT: u64 = 0x4_0000_0000;
 /// própria de 64 MiB a partir de 2 GiB.
 const HUGE_START: u64 = 0x8000_0000;
 const HUGE_STRIDE: u64 = 0x0400_0000;
+/// Bias do executável principal `ET_DYN` (PIE) carregado por `execve`.
+/// Fica entre as reservas e a faixa do `mmap` (0x2000_0000..0x4000_0000).
+const EXEC_MAIN_BIAS: u64 = 0x1000_0000;
+/// Bias do interpretador (`PT_INTERP`, ex.: `/system/bin/linker64`) em
+/// `execve` dinâmico; precisa ser != 0 pois `AT_BASE == 0` faz o bionic
+/// interpretar "linker executado sozinho".
+const EXEC_LINKER_BIAS: u64 = 0x3000_0000;
 
 /// Conteúdo sintético de `/proc/self/limits`.
 const PROC_LIMITS: &str =
@@ -725,6 +732,30 @@ pub struct CloneRequest {
     pub context: GuestCpuContext,
 }
 
+/// Estado de memória virtual de um processo: arenas de alocação (`brk`,
+/// `mmap`/`mremap`) e reservas `PROT_NONE` ainda sem páginas materiais.
+/// Cada processo forkado tem o seu (o filho herda uma cópia no fork).
+#[derive(Debug, Clone)]
+struct ProcMm {
+    brk: u64,
+    mmap_next: u64,
+    reservations: Vec<(u64, u64)>,
+    reserve_next: u64,
+    huge_next: u64,
+}
+
+impl Default for ProcMm {
+    fn default() -> Self {
+        Self {
+            brk: 0,
+            mmap_next: MMAP_START,
+            reservations: Vec::new(),
+            reserve_next: RESERVE_START,
+            huge_next: HUGE_START,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MinimalKernel {
     pub pid: i32,
@@ -732,8 +763,6 @@ pub struct MinimalKernel {
     pub stdout: Vec<u8>,
     /// Saída capturada de `write(2, ...)`.
     pub stderr: Vec<u8>,
-    /// Valor atual de `brk` (só contabilidade; não mapeia memória).
-    pub brk: u64,
     /// Números de syscall não implementados, na ordem em que chegaram.
     pub unsupported: Vec<u64>,
     /// Mensagens capturadas via HLE `svc #1` (id [`HLE_HOST_LOG`]).
@@ -748,12 +777,8 @@ pub struct MinimalKernel {
     sysroot: Option<PathBuf>,
     files: BTreeMap<u64, OpenFile>,
     next_fd: u64,
-    mmap_next: u64,
-    /// Reservas `PROT_NONE` ainda sem páginas materiais: `(início, tamanho)`.
-    reservations: Vec<(u64, u64)>,
-    reserve_next: u64,
-    /// Próxima janela de reserva gigante (região 2 GiB..4 GiB).
-    huge_next: u64,
+    /// Estado de mm (arenas/reservas) por pid de processo.
+    proc_mm: BTreeMap<u64, ProcMm>,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
     next_tid: u64,
     pending_clones: Vec<CloneRequest>,
@@ -960,6 +985,176 @@ fn fill_stat_raw(size: u64, is_dir: bool, out: &mut [u8; STAT_SIZE]) {
     out[104..112].copy_from_slice(&MTIME.to_le_bytes()); // st_ctime
 }
 
+/// Segmento `PT_LOAD` de um ELF64 AArch64.
+struct ExecSeg {
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+/// ELF64 AArch64 carregável (`ET_EXEC`/`ET_DYN`) já validado.
+struct ExecElf {
+    etype: u16,
+    entry: u64,
+    phoff: u64,
+    phentsize: u64,
+    phnum: u64,
+    phdr_vaddr: Option<u64>,
+    interp: Option<String>,
+    segs: Vec<ExecSeg>,
+}
+
+impl ExecElf {
+    fn parse(bytes: &[u8]) -> Result<Self, u64> {
+        if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+            return Err(ENOEXEC);
+        }
+        let rd16 = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+        let rd32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let rd64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        let etype = rd16(16);
+        if etype != 2 && etype != 3 {
+            return Err(ENOEXEC);
+        }
+        let entry = rd64(24);
+        let phoff = rd64(32);
+        let phentsize = rd16(54) as u64;
+        let phnum = rd16(56) as u64;
+        if phentsize < 56
+            || phoff
+                .checked_add(phentsize.saturating_mul(phnum))
+                .is_none_or(|e| e > bytes.len() as u64)
+        {
+            return Err(ENOEXEC);
+        }
+        let mut segs = Vec::new();
+        let mut phdr_vaddr = None;
+        let mut interp = None;
+        let mut total: u64 = 0;
+        for i in 0..phnum {
+            let o = (phoff + i * phentsize) as usize;
+            match rd32(o) {
+                1 => {
+                    let seg = ExecSeg {
+                        flags: rd32(o + 4),
+                        offset: rd64(o + 8),
+                        vaddr: rd64(o + 16),
+                        filesz: rd64(o + 32),
+                        memsz: rd64(o + 40),
+                    };
+                    if seg.filesz > seg.memsz
+                        || seg
+                            .offset
+                            .checked_add(seg.filesz)
+                            .is_none_or(|e| e > bytes.len() as u64)
+                        || seg
+                            .vaddr
+                            .checked_add(seg.memsz)
+                            .is_none_or(|e| e >= (1u64 << 34))
+                    {
+                        return Err(ENOEXEC);
+                    }
+                    total = total.saturating_add((seg.memsz + PAGE_MASK) & !PAGE_MASK);
+                    if total > (256 << 20) {
+                        return Err(ENOMEM);
+                    }
+                    segs.push(seg);
+                }
+                3 => {
+                    let off = rd64(o + 8) as usize;
+                    let sz = rd64(o + 32) as usize;
+                    let Some(raw) = bytes.get(off..off.saturating_add(sz)) else {
+                        return Err(ENOEXEC);
+                    };
+                    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                    interp = String::from_utf8(raw[..end].to_vec()).ok();
+                }
+                6 => phdr_vaddr = Some(rd64(o + 16)),
+                _ => {}
+            }
+        }
+        if segs.is_empty() {
+            return Err(ENOEXEC);
+        }
+        Ok(Self {
+            etype,
+            entry,
+            phoff,
+            phentsize,
+            phnum,
+            phdr_vaddr,
+            interp,
+            segs,
+        })
+    }
+
+    /// Endereço em memória da tabela de program headers (para `AT_PHDR`).
+    fn phdr_va(&self, bias: u64) -> u64 {
+        match self.phdr_vaddr {
+            Some(v) => v.wrapping_add(bias),
+            None => {
+                let mut va = self.phoff.wrapping_add(bias);
+                for s in &self.segs {
+                    if self.phoff >= s.offset && self.phoff < s.offset + s.filesz {
+                        va = bias + s.vaddr + (self.phoff - s.offset);
+                        break;
+                    }
+                }
+                va
+            }
+        }
+    }
+
+    /// Mapeia os segmentos `PT_LOAD` em `memory` com o `bias` dado e devolve
+    /// `(entrada, AT_PHDR)`. Páginas compartilhadas entre segmentos são
+    /// mapeadas uma vez (ALL), preenchidas e então re-protegidas.
+    fn map_into(
+        &self,
+        bytes: &[u8],
+        bias: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<(u64, u64), u64> {
+        for seg in &self.segs {
+            let base = bias.wrapping_add(seg.vaddr);
+            let start = base & !PAGE_MASK;
+            let end = (base + seg.memsz + PAGE_MASK) & !PAGE_MASK;
+            if end <= start || end >= (1u64 << 34) {
+                return Err(ENOMEM);
+            }
+            let mut page = start;
+            while page < end {
+                if !memory.is_mapped(page)
+                    && memory
+                        .map_zeroed(page, PAGE_SIZE, PageProtection::ALL)
+                        .is_err()
+                {
+                    return Err(ENOMEM);
+                }
+                page += PAGE_SIZE;
+            }
+        }
+        for seg in &self.segs {
+            let data = &bytes[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+            if !data.is_empty() && write_guest(memory, bias + seg.vaddr, data).is_err() {
+                return Err(EFAULT);
+            }
+        }
+        for seg in &self.segs {
+            let start = (bias + seg.vaddr) & !PAGE_MASK;
+            let end = (bias + seg.vaddr + seg.memsz + PAGE_MASK) & !PAGE_MASK;
+            if end <= start {
+                continue;
+            }
+            let prot =
+                PageProtection::new(seg.flags & 4 != 0, seg.flags & 2 != 0, seg.flags & 1 != 0);
+            let _ = memory.protect(start, end - start, prot);
+        }
+        Ok((bias.wrapping_add(self.entry), self.phdr_va(bias)))
+    }
+}
+
 /// Resultado de uma tentativa de entrega de sinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigDelivery {
@@ -982,7 +1177,6 @@ impl MinimalKernel {
             pid: 1000,
             stdout: Vec::new(),
             stderr: Vec::new(),
-            brk: 0,
             unsupported: Vec::new(),
             hle_logs: Vec::new(),
             unsupported_host_calls: Vec::new(),
@@ -992,10 +1186,7 @@ impl MinimalKernel {
             sysroot: None,
             files: BTreeMap::new(),
             next_fd: 3,
-            mmap_next: MMAP_START,
-            reservations: Vec::new(),
-            reserve_next: RESERVE_START,
-            huge_next: HUGE_START,
+            proc_mm: BTreeMap::new(),
             next_tid: 1001,
             pending_clones: Vec::new(),
             logical_to_real: BTreeMap::new(),
@@ -1398,11 +1589,17 @@ impl MinimalKernel {
         ok(0)
     }
 
-    fn brk(&mut self, addr: u64) -> SyscallDisposition {
+    fn brk(&mut self, pid: u64, addr: u64) -> SyscallDisposition {
+        let m = self.proc_mm.entry(pid).or_default();
         if addr != 0 && addr <= BRK_LIMIT {
-            self.brk = addr;
+            m.brk = addr;
         }
-        ok(self.brk)
+        ok(m.brk)
+    }
+
+    /// Valor atual de `brk` do processo (diagnóstico/testes).
+    pub fn brk_of(&self, pid: u64) -> u64 {
+        self.proc_mm.get(&pid).map(|m| m.brk).unwrap_or(0)
     }
 
     fn openat(
@@ -4576,6 +4773,7 @@ impl MinimalKernel {
                 let _ = memory;
             }
             self.processes.remove(&pid);
+            self.proc_mm.remove(&pid);
             self.wake_with_x0(w.logical, pid as i64);
         }
     }
@@ -4653,14 +4851,14 @@ impl MinimalKernel {
         }
     }
 
-    /// `execve(path, argv, envp)`: substitui a imagem da thread por um
-    /// executável estático (ET_EXEC) do sysroot — segmentos PT_LOAD, pilha
-    /// nova com argc/argv/envp/auxv. Dinâmicos (ET_DYN) ainda não são
-    /// suportados aqui (precisam do linker; o driver de bring-up os executa
-    /// via `linker64` + `AT_ENTRY`). Limitação: o modelo de memória é único
-    /// (fork compartilha o espaço), então `execve` num filho também troca a
-    /// imagem visível ao pai — o uso suportado é executar na thread
-    /// principal ou num filho cujo pai já terminou de esperar.
+    /// `execve(path, argv, envp)`: substitui a imagem do processo pela do
+    /// executável do sysroot. Suporta `ET_EXEC` estático e `ET_DYN` (PIE)
+    /// dinâmico: o `ET_DYN` vai para `EXEC_MAIN_BIAS` e, havendo `PT_INTERP`
+    /// (ex.: `/system/bin/linker64`), o interpretador vai para
+    /// `EXEC_LINKER_BIAS` com `AT_BASE`/`AT_PHDR`/`AT_ENTRY`/`AT_PHENT`/
+    /// `AT_PHNUM`; o linker real carrega `DT_NEEDED`/relocações. A memória do
+    /// processo é trocada (cada processo forkado tem a sua; o pai não é
+    /// afetado) e as arenas de mm do processo são reiniciadas.
     fn execve(
         &mut self,
         thread_id: GuestThreadId,
@@ -4670,6 +4868,7 @@ impl MinimalKernel {
     ) -> SyscallDisposition {
         let (path_ptr, argv_ptr, envp_ptr) = (a[0], a[1], a[2]);
         let logical = self.logical_tid(thread_id);
+        let pid = self.pid_of(logical);
         let Some(path) = read_c_string(memory, path_ptr, MAX_PATH) else {
             return err(EFAULT);
         };
@@ -4679,65 +4878,25 @@ impl MinimalKernel {
         let Ok(bytes) = std::fs::read(&host) else {
             return err(ENOENT);
         };
-        if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
-            return err(ENOEXEC);
-        }
-        let rd16 = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-        let rd32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let rd64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-        if rd16(16) != 2 {
-            return err(ENOEXEC); // só ET_EXEC
-        }
-        let entry = rd64(24);
-        let phoff = rd64(32) as usize;
-        let phentsize = rd16(54) as usize;
-        let phnum = rd16(56) as usize;
-        if phentsize < 56
-            || phoff
-                .checked_add(phentsize * phnum)
-                .is_none_or(|e| e > bytes.len())
-        {
-            return err(ENOEXEC);
-        }
-        // Valida segmentos antes de destruir a memória atual.
-        struct Seg {
-            flags: u32,
-            offset: u64,
-            vaddr: u64,
-            filesz: u64,
-            memsz: u64,
-        }
-        let mut segs: Vec<Seg> = Vec::new();
-        let mut total: u64 = 0;
-        for i in 0..phnum {
-            let o = phoff + i * phentsize;
-            if rd32(o) != 1 {
-                continue;
-            }
-            let seg = Seg {
-                flags: rd32(o + 4),
-                offset: rd64(o + 8),
-                vaddr: rd64(o + 16),
-                filesz: rd64(o + 32),
-                memsz: rd64(o + 40),
+        let main_elf = match ExecElf::parse(&bytes) {
+            Ok(e) => e,
+            Err(e) => return err(e),
+        };
+        // Lê e valida o interpretador (PT_INTERP) antes de destruir a memória.
+        let mut interp: Option<(ExecElf, Vec<u8>, u64)> = None;
+        if let Some(interp_path) = &main_elf.interp {
+            let Some(ihost) = self.resolve_guest_path(AT_FDCWD, interp_path) else {
+                return err(ENOENT);
             };
-            if seg.filesz > seg.memsz
-                || seg
-                    .offset
-                    .checked_add(seg.filesz)
-                    .is_none_or(|e| e > bytes.len() as u64)
-                || seg
-                    .vaddr
-                    .checked_add(seg.memsz)
-                    .is_none_or(|e| e >= (1u64 << 34))
-            {
-                return err(ENOEXEC);
-            }
-            total = total.saturating_add((seg.memsz + 0xFFF) & !0xFFF);
-            if total > (256 << 20) {
-                return err(ENOMEM);
-            }
-            segs.push(seg);
+            let Ok(ibytes) = std::fs::read(&ihost) else {
+                return err(ENOENT);
+            };
+            let ielf = match ExecElf::parse(&ibytes) {
+                Ok(e) => e,
+                Err(e) => return err(e),
+            };
+            let ibias = if ielf.etype == 3 { EXEC_LINKER_BIAS } else { 0 };
+            interp = Some((ielf, ibytes, ibias));
         }
         // Lê argv/envp do guest (antes de desmapear).
         let read_ptr_array = |ptr: u64, memory: &GuestMemory| -> Vec<String> {
@@ -4762,35 +4921,35 @@ impl MinimalKernel {
         let argv = read_ptr_array(argv_ptr, memory);
         let envp = read_ptr_array(envp_ptr, memory);
 
-        // Desmapeia tudo e reseta arenas.
+        // Desmapeia tudo, reinicia as arenas de mm do processo e reseta
+        // pendências de sinal/TLS da thread.
         let pages: Vec<u64> = memory.iter_pages().map(|(a, _, _)| a).collect();
         for pg in pages {
             let _ = memory.unmap(pg, PAGE_SIZE);
         }
-        self.reservations.clear();
-        self.reserve_next = RESERVE_START;
-        self.huge_next = HUGE_START;
-        self.mmap_next = MMAP_START;
-        self.brk = 0;
+        self.proc_mm.remove(&pid);
         self.sig_pending.remove(&logical);
         self.sig_suspend_old.remove(&logical);
 
-        for seg in &segs {
-            let start = seg.vaddr & !PAGE_MASK;
-            let end = (seg.vaddr + seg.memsz + PAGE_MASK) & !PAGE_MASK;
-            if memory
-                .map_zeroed(start, end - start, PageProtection::ALL)
-                .is_err()
-            {
-                let _ = memory.map_zeroed(start, end - start, PageProtection::ALL);
+        let main_bias = if main_elf.etype == 3 {
+            EXEC_MAIN_BIAS
+        } else {
+            0
+        };
+        let (main_entry, main_phdr) = match main_elf.map_into(&bytes, main_bias, memory) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let mut start_pc = main_entry;
+        let mut at_base = 0u64;
+        if let Some((ielf, ibytes, ibias)) = &interp {
+            match ielf.map_into(ibytes, *ibias, memory) {
+                Ok((ientry, _)) => {
+                    start_pc = ientry;
+                    at_base = *ibias;
+                }
+                Err(e) => return err(e),
             }
-            let data = &bytes[seg.offset as usize..(seg.offset + seg.filesz) as usize];
-            if write_guest(memory, seg.vaddr, data).is_err() {
-                return err(EFAULT);
-            }
-            let prot =
-                PageProtection::new(seg.flags & 4 != 0, seg.flags & 2 != 0, seg.flags & 1 != 0);
-            let _ = memory.protect(start, end - start, prot);
         }
 
         // Pilha nova (1 MiB em 0x3FF0_0000) com argc/argv/envp/auxv.
@@ -4826,21 +4985,28 @@ impl MinimalKernel {
         let rnd = self.next_random_bytes(16);
         let _ = write_guest(memory, random_ptr, &rnd);
         sp &= !0xF;
-        let auxv: [(u64, u64); 14] = [
-            (3, phoff as u64),     // AT_PHDR
-            (4, phentsize as u64), // AT_PHENT
-            (5, phnum as u64),     // AT_PHNUM
-            (6, 4096),             // AT_PAGESZ
-            (8, 0),                // AT_FLAGS
-            (9, entry),            // AT_ENTRY
-            (11, 0),
-            (12, 0),
-            (13, 0),
-            (14, 0),
-            (16, 0x80),       // AT_HWCAP (CRC32)
-            (17, 100),        // AT_CLKTCK
-            (25, random_ptr), // AT_RANDOM
-            (31, execfn_ptr), // AT_EXECFN
+        // Layout de auxv igual ao entregue pelo kernel Linux/bionic (e ao do
+        // driver de bring-up da sonda).
+        let auxv: [(u64, u64); 19] = [
+            (3, main_phdr),          // AT_PHDR
+            (4, main_elf.phentsize), // AT_PHENT
+            (5, main_elf.phnum),     // AT_PHNUM
+            (6, 4096),               // AT_PAGESZ
+            (7, at_base),            // AT_BASE (interpretador; 0 se estático)
+            (8, 0),                  // AT_FLAGS
+            (9, main_entry),         // AT_ENTRY
+            (11, 0),                 // AT_UID
+            (12, 0),                 // AT_EUID
+            (13, 0),                 // AT_GID
+            (14, 0),                 // AT_EGID
+            (16, 0x80),              // AT_HWCAP (CRC32)
+            (17, 100),               // AT_CLKTCK
+            (23, 0),                 // AT_SECURE
+            (25, random_ptr),        // AT_RANDOM
+            (26, 0),                 // AT_HWCAP2
+            (31, execfn_ptr),        // AT_EXECFN
+            (0, 0),                  // AT_NULL
+            (0, 0),
         ];
         let argc = argv_ptrs.len() as u64;
         let slots = 1 + (argc as usize + 1) + (envp_ptrs.len() + 1) + auxv.len() * 2 + 2;
@@ -4867,14 +5033,19 @@ impl MinimalKernel {
             *r = 0;
         }
         context.sp = sp;
-        context.pc = entry;
+        context.pc = start_pc;
         context.nzcv = 0;
+        context.tpidr_el0 = 0;
         ok(0)
     }
 
-    /// Reservas `PROT_NONE` anotadas (diagnóstico de layout de VA).
+    /// Reservas `PROT_NONE` anotadas do processo principal (diagnóstico de
+    /// layout de VA).
     pub fn reservations_snapshot(&self) -> Vec<(u64, u64)> {
-        self.reservations.clone()
+        self.proc_mm
+            .get(&(self.pid as u64))
+            .map(|m| m.reservations.clone())
+            .unwrap_or_default()
     }
 
     /// Retira os pedidos de `clone` pendentes (o driver deve criar as threads).
@@ -5580,8 +5751,8 @@ impl MinimalKernel {
         self.next_tid += 1;
         let mut child = context.clone();
         child.set_x0(0);
-        // Fork-like: stack==0 herda o SP do pai (espaço de endereços único
-        // neste kernel — COW não modelado; ver nota em execve).
+        // Fork-like: stack==0 herda o SP do pai (o filho ganha um snapshot
+        // COW próprio do espaço de endereços; ver `if !is_thread` abaixo).
         child.sp = if stack != 0 { stack } else { context.sp };
         if flags & CLONE_SETTLS != 0 {
             child.tpidr_el0 = tls;
@@ -5601,6 +5772,9 @@ impl MinimalKernel {
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
             let caller = self.logical_tid(thread_id);
             let parent_pid = self.pid_of(caller);
+            // Filho herda o layout de VA do pai, com arenas/reservas próprias.
+            let parent_mm = self.proc_mm.entry(parent_pid).or_default().clone();
+            self.proc_mm.insert(logical, parent_mm);
             self.processes
                 .insert(logical, ProcInfo { parent: parent_pid });
             self.thread_pid.insert(logical, logical);
@@ -6478,13 +6652,15 @@ impl MinimalKernel {
         ok(0)
     }
 
-    fn is_reserved(&self, page: u64) -> bool {
-        self.reservations
-            .iter()
-            .any(|(start, len)| page >= *start && page < start.saturating_add(*len))
+    fn is_reserved(&self, pid: u64, page: u64) -> bool {
+        self.proc_mm.get(&pid).is_some_and(|m| {
+            m.reservations
+                .iter()
+                .any(|(start, len)| page >= *start && page < start.saturating_add(*len))
+        })
     }
 
-    fn mmap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+    fn mmap(&mut self, pid: u64, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
         if len == 0 {
             return err(EINVAL);
@@ -6496,15 +6672,15 @@ impl MinimalKernel {
         // Reserva grande PROT_NONE (ex.: arena primária do scudo): só anota,
         // sem materializar páginas; `mprotect` materializa sob demanda.
         if !map_fixed && protection == PageProtection::NONE {
+            let m = self.proc_mm.entry(pid).or_default();
             let fits_arena = len <= (1 << 34)
-                && self
-                    .reserve_next
+                && m.reserve_next
                     .checked_add(len)
                     .is_some_and(|next| next <= RESERVE_LIMIT);
             if fits_arena {
-                let base = self.reserve_next;
-                self.reserve_next = base + len;
-                self.reservations.push((base, len));
+                let base = m.reserve_next;
+                m.reserve_next = base + len;
+                m.reservations.push((base, len));
                 return ok(base);
             }
             // Gigante (ex.: CFI shadow do linker, 128 GiB): anota a reserva
@@ -6513,15 +6689,15 @@ impl MinimalKernel {
             if len > (1 << 46) {
                 return err(ENOMEM);
             }
-            let base = self.huge_next;
+            let base = m.huge_next;
             let Some(next) = base.checked_add(HUGE_STRIDE) else {
                 return err(ENOMEM);
             };
             if next > RESERVE_LIMIT {
                 return err(ENOMEM);
             }
-            self.huge_next = next;
-            self.reservations.push((base, len));
+            m.huge_next = next;
+            m.reservations.push((base, len));
             return ok(base);
         }
         if len > (1 << 34) {
@@ -6534,14 +6710,15 @@ impl MinimalKernel {
             }
             base
         } else {
-            let base = self.mmap_next;
+            let m = self.proc_mm.entry(pid).or_default();
+            let base = m.mmap_next;
             let Some(next) = base.checked_add(len) else {
                 return err(ENOMEM);
             };
             if next > MMAP_LIMIT {
                 return err(ENOMEM);
             }
-            self.mmap_next = next;
+            m.mmap_next = next;
             base
         };
         if target < 0x1_0000 || target.checked_add(len).is_none_or(|e| e > RESERVE_LIMIT) {
@@ -6598,7 +6775,13 @@ impl MinimalKernel {
         ok(target)
     }
 
-    fn munmap(&mut self, addr: u64, len: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+    fn munmap(
+        &mut self,
+        pid: u64,
+        addr: u64,
+        len: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         if addr & PAGE_MASK != 0 || len == 0 {
             return err(EINVAL);
         }
@@ -6609,8 +6792,9 @@ impl MinimalKernel {
             return err(EINVAL);
         }
         // Remove/recorta reservas que se sobrepõem a [first, end).
+        let m = self.proc_mm.entry(pid).or_default();
         let mut kept = Vec::new();
-        for (rs, rl) in self.reservations.drain(..) {
+        for (rs, rl) in m.reservations.drain(..) {
             let re = rs.saturating_add(rl);
             if re <= first || rs >= end {
                 kept.push((rs, rl));
@@ -6623,12 +6807,13 @@ impl MinimalKernel {
                 }
             }
         }
-        self.reservations = kept;
+        m.reservations = kept;
         ok(0)
     }
 
     fn mprotect(
         &mut self,
+        pid: u64,
         addr: u64,
         len: u64,
         prot: u64,
@@ -6657,7 +6842,7 @@ impl MinimalKernel {
                 {
                     return err(ENOMEM);
                 }
-            } else if self.is_reserved(cursor) {
+            } else if self.is_reserved(pid, cursor) {
                 if protection == PageProtection::NONE {
                     // Continua reservada (sem páginas materiais).
                     cursor += PAGE_SIZE;
@@ -6667,7 +6852,7 @@ impl MinimalKernel {
                 let run_start = cursor;
                 while cursor < end
                     && memory.protection(cursor).is_none()
-                    && self.is_reserved(cursor)
+                    && self.is_reserved(pid, cursor)
                 {
                     cursor += PAGE_SIZE;
                 }
@@ -6687,7 +6872,7 @@ impl MinimalKernel {
     /// `mremap(old_addr, old_size, new_size, flags, new_addr)` — suporta
     /// `MREMAP_MAYMOVE` (1) e `MREMAP_FIXED` (2): copia páginas materiais e a
     /// proteção, libera a origem quando move. Usado pelo CFI shadow do linker.
-    fn mremap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+    fn mremap(&mut self, pid: u64, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (old_addr, old_size, new_size, flags, new_addr) = (a[0], a[1], a[2], a[3], a[4]);
         if old_addr & PAGE_MASK != 0 || old_size == 0 || new_size == 0 {
             return err(EINVAL);
@@ -6705,14 +6890,15 @@ impl MinimalKernel {
         } else if new_len <= old_len || !may_move {
             old_addr
         } else {
-            let base = self.mmap_next;
+            let m = self.proc_mm.entry(pid).or_default();
+            let base = m.mmap_next;
             let Some(next) = base.checked_add(new_len) else {
                 return err(ENOMEM);
             };
             if next > MMAP_LIMIT {
                 return err(ENOMEM);
             }
-            self.mmap_next = next;
+            m.mmap_next = next;
             base
         };
         if dest == old_addr && new_len <= old_len {
@@ -6816,6 +7002,8 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let a = request.args;
+        // Processo dono da thread: arenas de mm são por processo.
+        let pid = self.pid_of(self.logical_tid(thread_id));
         if self.trace_calls {
             self.call_log.push((request.number, a));
         }
@@ -6865,10 +7053,10 @@ impl MinimalKernel {
                 }
                 self.statfs_into(a[1], memory)
             }
-            NR_MMAP => self.mmap(a, memory),
-            NR_MUNMAP => self.munmap(a[0], a[1], memory),
-            NR_MREMAP => self.mremap(a, memory),
-            NR_MPROTECT => self.mprotect(a[0], a[1], a[2], memory),
+            NR_MMAP => self.mmap(pid, a, memory),
+            NR_MUNMAP => self.munmap(pid, a[0], a[1], memory),
+            NR_MREMAP => self.mremap(pid, a, memory),
+            NR_MPROTECT => self.mprotect(pid, a[0], a[1], a[2], memory),
             NR_PRCTL => self.prctl(thread_id, a, memory),
             NR_SYSINFO => self.sysinfo(a[0], memory),
             NR_GETRUSAGE => self.getrusage(a[1], memory),
@@ -6980,7 +7168,7 @@ impl MinimalKernel {
             NR_GETGID | NR_GETEGID => ok(0),
             NR_UNAME => self.uname(a[0], memory),
             NR_GETRANDOM => self.getrandom(a[0], a[1], memory),
-            NR_BRK => self.brk(a[0]),
+            NR_BRK => self.brk(pid, a[0]),
             NR_FUTEX => self.futex(thread_id, a, memory),
             NR_CLONE => self.clone_thread(thread_id, context, a, memory),
             NR_IOCTL => err(ENOTTY),
@@ -7242,7 +7430,7 @@ mod tests {
                 &mut mem,
             )
             .unwrap();
-        assert_eq!(k.brk, 0x2000_0000);
+        assert_eq!(k.brk_of(1000), 0x2000_0000);
         let _ = k
             .syscall(
                 tid(1),
@@ -7251,7 +7439,7 @@ mod tests {
                 &mut mem,
             )
             .unwrap();
-        assert_eq!(k.brk, 0x2000_0000);
+        assert_eq!(k.brk_of(1000), 0x2000_0000);
 
         // syscall desconhecida -> -ENOSYS e registrada
         let d = k
@@ -8853,6 +9041,43 @@ mod tests {
         assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
         let sport2 = u16::from_be_bytes([sb[2], sb[3]]);
         assert!(sport2 >= 49152 && sport2 != uport);
+    }
+
+    #[test]
+    fn fork_children_get_independent_mm_arenas() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        c.pc = 0x4000;
+        c.sp = 0x80F00;
+        // Fork-like clone: filho = pid lógico 1001.
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut child_mem = mem.snapshot();
+        // Pai faz dois mmaps: arena do pai avança MMAP_START, +PAGE.
+        let req = SyscallRequest::new(NR_MMAP, [0, 0x1000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            MMAP_START as i64
+        );
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            (MMAP_START + PAGE_SIZE) as i64
+        );
+        // O primeiro mmap do filho usa a arena dele (não a do pai).
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut child_mem).unwrap()),
+            MMAP_START as i64
+        );
+        // brk também é por processo.
+        let req = SyscallRequest::new(NR_BRK, [0x2000_0000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut child_mem).unwrap()),
+            0x2000_0000
+        );
+        assert_eq!(k.brk_of(1001), 0x2000_0000);
+        assert_eq!(k.brk_of(1000), 0);
     }
 
     #[test]

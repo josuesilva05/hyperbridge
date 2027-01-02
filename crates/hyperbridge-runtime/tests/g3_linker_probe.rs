@@ -278,6 +278,51 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
     }
     // Em falha de decodificação do JIT, mostra as instruções ao redor do PC.
     if let Some(DispatchOutcome::GuestException {
+        thread_id,
+        exception,
+    }) = &last_outcome
+    {
+        if let Ok(c) = runtime.scheduler.context(*thread_id) {
+            eprintln!(
+                "fault thread={thread_id:?} {exception:?} pc={:#x} lr={:#x} sp={:#x} fp={:#x} tpidr={:#x} x0..x5={:x?} x8={:#x}",
+                c.pc, c.x[30], c.sp, c.x[29], c.tpidr_el0,
+                &c.x[0..6], c.x[8]
+            );
+            let sp = c.sp & !7;
+            let mut stack = [0u8; 128];
+            if runtime.memory.read_bytes(sp, &mut stack).is_ok() {
+                let words: Vec<u64> = stack
+                    .chunks(8)
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                eprintln!("fault stack @ {sp:#x}: {:016x?}", words);
+            }
+            let lr = c.x[30];
+            if lr >= 16 {
+                let mut code = [0u8; 32];
+                if runtime.memory.read_bytes(lr - 16, &mut code).is_ok() {
+                    let w: Vec<u32> = code
+                        .chunks(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                        .collect();
+                    eprintln!("fault code @ lr-16 {:#x}: {w:08x?}", lr - 16);
+                }
+            }
+            for (name, addr) in [("x0", c.x[0]), ("x1", c.x[1])] {
+                if (16..(1u64 << 34)).contains(&addr) {
+                    let mut b = [0u8; 32];
+                    if runtime.memory.read_bytes(addr, &mut b).is_ok() {
+                        let w: Vec<u64> = b
+                            .chunks(8)
+                            .map(|x| u64::from_le_bytes(x.try_into().unwrap()))
+                            .collect();
+                        eprintln!("fault *{name} @ {addr:#x}: {w:016x?}");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(DispatchOutcome::GuestException {
         exception: GuestException::Unhandled { pc, .. },
         ..
     }) = &last_outcome
@@ -1471,6 +1516,51 @@ fn proc3_probe_fork_cow_and_child_execve() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"kid\nexec ok\nproc3 ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn proc4_probe_child_execve_dynamic_and_per_process_mm_arenas() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Instala o probe dinâmico (PIE + linker64 + libc) como alvo do execve.
+    let dyn_bytes: &[u8] = include_bytes!("../../../tests/fixtures/dyn_libc_probe_aarch64.elf");
+    let dest = root.join("system").join("bin").join("hb_exec_dyn_test.elf");
+    let tmp = root
+        .join("system")
+        .join("bin")
+        .join("hb_exec_dyn_test.elf.tmp");
+    std::fs::write(&tmp, dyn_bytes).expect("gravar hb_exec_dyn_test.elf");
+    std::fs::rename(&tmp, &dest).expect("instalar hb_exec_dyn_test.elf no sysroot");
+
+    // fork() + execve de um binário dinâmico: o kernel carrega o PIE e o
+    // linker64 (PT_INTERP); o filho imprime "A"×16 e sai 9; o pai segue com
+    // a própria memória e arenas de mm.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/proc4_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 43
+        }),
+        "proc4 probe deveria sair com 43 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"AAAAAAAAAAAAAAAAproc4 ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

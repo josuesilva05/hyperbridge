@@ -102,6 +102,10 @@ impl Page {
 pub struct GuestMemory {
     pages: BTreeMap<u64, Page>,
     generation: u64,
+    /// Faixas de páginas alteradas desde a última drenagem: mapeamentos,
+    /// desmapeamentos, mudanças de proteção e escritas em páginas executáveis.
+    /// O executor usa para invalidar traduções do JIT nessas faixas.
+    dirty: Vec<(u64, u64)>,
 }
 
 impl GuestMemory {
@@ -121,6 +125,41 @@ impl GuestMemory {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Marca `[start, end)` (alinhado a página) como alterado.
+    fn mark_dirty(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.dirty.push((start, end));
+        }
+    }
+
+    /// Drena as faixas alteradas desde a última chamada, ordenadas e
+    /// coalescidas (intervalos `[início, fim)` alinhados a página).
+    pub fn take_dirty_ranges(&mut self) -> Vec<(u64, u64)> {
+        if self.dirty.is_empty() {
+            return Vec::new();
+        }
+        let mut ranges = std::mem::take(&mut self.dirty);
+        ranges.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match out.last_mut() {
+                Some(last) if start <= last.1 => {
+                    if end > last.1 {
+                        last.1 = end;
+                    }
+                }
+                _ => out.push((start, end)),
+            }
+        }
+        out
+    }
+
+    /// Descarta as faixas alteradas sem processá-las (ex.: troca de
+    /// espaço de endereços, quando o cache do JIT é limpo por inteiro).
+    pub fn clear_dirty(&mut self) {
+        self.dirty.clear();
     }
 
     fn validate_region(addr: u64, size: u64) -> Result<u64, MemoryError> {
@@ -159,6 +198,7 @@ impl GuestMemory {
             self.pages.insert(cursor, Page::zeroed(protection));
             cursor += PAGE_SIZE;
         }
+        self.mark_dirty(addr, end);
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -167,6 +207,9 @@ impl GuestMemory {
     pub fn unmap(&mut self, addr: u64, size: u64) -> Result<(), MemoryError> {
         let end = Self::validate_region(addr, size)?;
         let keys: Vec<u64> = self.pages.range(addr..end).map(|(&k, _)| k).collect();
+        if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
+            self.mark_dirty(*first, last + PAGE_SIZE);
+        }
         for key in keys {
             self.pages.remove(&key);
         }
@@ -192,6 +235,7 @@ impl GuestMemory {
         for (_, page) in self.pages.range_mut(addr..end) {
             page.protection = protection;
         }
+        self.mark_dirty(addr, end);
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -333,7 +377,11 @@ impl GuestMemory {
             let take = (page.data.len() - page_offset).min(data.len() - offset);
             page.data[page_offset..page_offset + take]
                 .copy_from_slice(&data[offset..offset + take]);
+            let executable = page.protection.exec;
             offset += take;
+            if executable {
+                self.dirty.push((page_base, page_base + PAGE_SIZE));
+            }
             if offset < data.len() {
                 cursor = cursor
                     .checked_add(take as u64)
@@ -441,5 +489,31 @@ mod tests {
         mem.unmap(0x4000, PAGE_SIZE).unwrap();
         assert!(!mem.is_mapped(0x4000));
         assert_eq!(mem.mapped_bytes(), 0);
+    }
+    #[test]
+    fn dirty_ranges_track_map_protect_unmap_and_exec_writes() {
+        let mut mem = GuestMemory::new();
+        assert!(mem.take_dirty_ranges().is_empty());
+        mem.map_zeroed(0x10000, PAGE_SIZE * 2, PageProtection::READ_WRITE)
+            .unwrap();
+        assert_eq!(mem.take_dirty_ranges(), vec![(0x10000, 0x12000)]);
+        assert!(mem.take_dirty_ranges().is_empty());
+        // Escrita em página não executável não marca (não invalida JIT).
+        mem.write_bytes(0x10000, &[1, 2, 3]).unwrap();
+        assert!(mem.take_dirty_ranges().is_empty());
+        // Mudança de proteção marca a faixa.
+        mem.protect(0x11000, PAGE_SIZE, PageProtection::READ_WRITE)
+            .unwrap();
+        assert_eq!(mem.take_dirty_ranges(), vec![(0x11000, 0x12000)]);
+        // Escrita em página executável marca (código modificado).
+        mem.protect(0x10000, PAGE_SIZE, PageProtection::ALL)
+            .unwrap();
+        assert_eq!(mem.take_dirty_ranges(), vec![(0x10000, 0x11000)]);
+        mem.write_bytes(0x10008, &[0xC0, 0x03]).unwrap();
+        assert_eq!(mem.take_dirty_ranges(), vec![(0x10000, 0x11000)]);
+        // Unmap marca só as páginas presentes e coalesce adjacentes.
+        mem.unmap(0x10000, PAGE_SIZE * 4).unwrap();
+        assert_eq!(mem.take_dirty_ranges(), vec![(0x10000, 0x12000)]);
+        assert!(mem.take_dirty_ranges().is_empty());
     }
 }

@@ -609,8 +609,46 @@ filho faz `execve` do ELF estático (`exec ok`, sai 39); pai coleta 39, a
 memória do pai segue intacta e imprime `proc3 ok` → `"kid\nexec ok\nproc3
 ok\n"`, exit 42 (~362 fatias, `unsupported: []`). +1 teste unitário no kernel
 ajustado (status do `wait4` pela fila de escritas). Limitações restantes:
-tabela de fds e arenas do kernel seguem globais (compartilhadas), e o
-snapshot é cópia integral (sem COW fino de páginas).
+tabela de fds global (compartilhada), arenas de mm globais (corrigido no 34º
+teste) e snapshot como cópia integral (sem COW fino de páginas).
+
+Trigésimo quarto teste (`proc4_probe_aarch64.elf`): **`execve` de binário
+dinâmico no kernel** (PIE + `PT_INTERP` → `linker64`) + **arenas de mm por
+processo** + invalidação do cache do JIT. O `execve` do kernel agora aceita
+`ET_DYN`: carrega o PIE em `EXEC_MAIN_BIAS` (`0x1000_0000`), lê o `PT_INTERP`
+(ex.: `/system/bin/linker64`), carrega-o em `EXEC_LINKER_BIAS`
+(`0x3000_0000`), monta o `auxv` completo (`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/
+`AT_PAGESZ`/`AT_BASE`/`AT_ENTRY`/`AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`/
+`AT_HWCAP`/`AT_CLKTCK`/`AT_SECURE`/`AT_RANDOM`/`AT_HWCAP2`/`AT_EXECFN`/`AT_NULL`)
+e começa no entry do interpretador — o linker real faz `DT_NEEDED`/relocações/
+CFI shadow/constructores. As arenas de `mmap`/`mremap`/`brk` e as reservas
+`PROT_NONE` saíram do kernel global para `proc_mm: BTreeMap<pid, ProcMm>`: o
+fork clona o estado do pai (cada processo aloca no seu espaço), o `execve`
+reinicia o do processo e a saída remove. O probe: `mmap` anônimo 4 KiB com
+padrão `0x5A` → `fork()` → filho faz `execve("/system/bin/hb_exec_dyn_test.elf")`
+(o `dyn_libc_probe_aarch64.elf` instalado no sysroot, que imprime `A`×16 e sai
+9) → pai coleta 9 no `wait4`, confere a página `0x5A` intacta (COW), faz novo
+`mmap` (precisa funcionar depois do execve do filho — com arena global zerada
+pelo exec colidiria com a página já mapeada e falharia), preenche/confere
+`0xA5` nas duas páginas e imprime `proc4 ok` → `"A"×16 + "proc4 ok\n"`, exit
+43 (~710 fatias, `unsupported: []`; +1 teste unitário no kernel e +1 na
+memória).
+
+**Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
+*page table* quando `GuestMemory::generation()` mudava, mas as traduções já
+compiladas no cache do Dynarmic continuam válidas por endereço — após um
+`execve` (ou `munmap`/`mremap`/`mmap` no mesmo endereço) o processo novo podia
+executar blocos traduzidos para a imagem antiga (o sintoma só aparecia em
+certas ordens de carga das bibliotecas, porque o linker bionic embaralha
+`load_list` com `arc4random` — trocar `AT_RANDOM`/`getrandom` mudava o
+desfecho de crash para loop; single-step em cima do crash fazia passar). A
+correção: `GuestMemory` registra faixas "sujas" (`dirty`, drenadas por
+`take_dirty_ranges`) em `map_zeroed`/`unmap`/`protect` e em `write_bytes` de
+página executável; o executor invalida essas faixas com
+`hb_jit_invalidate_range` (`InvalidateCacheRange`) a cada fatia, e ao trocar de
+memória (outro processo) limpa o cache inteiro (`hb_jit_clear_cache`). O
+diagnóstico ganhou `set_step_trace` (execução instrução a instrução no
+bridge, útil para achar o salto para 0).
 
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara

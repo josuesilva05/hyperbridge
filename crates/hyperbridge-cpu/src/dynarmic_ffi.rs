@@ -20,7 +20,7 @@ use std::marker::PhantomData;
 use hyperbridge_core::{
     ExitReason, GuestCpuContext, GuestException, GuestExecution, HostCallRequest, SyscallRequest,
 };
-use hyperbridge_memory::{GuestMemory, PAGE_SIZE};
+use hyperbridge_memory::GuestMemory;
 
 use crate::{CpuError, CpuExecutor, TimeSlice};
 
@@ -72,7 +72,10 @@ extern "C" {
     fn hb_jit_last_svc(jit: *const c_void) -> u32;
     fn hb_jit_exception_pc(jit: *const c_void) -> u64;
     fn hb_jit_fallback_pc(jit: *const c_void) -> u64;
+    fn hb_jit_invalidate_range(jit: *mut c_void, addr: u64, len: usize);
+    fn hb_jit_clear_cache(jit: *mut c_void);
     fn hb_jit_set_trace(jit: *mut c_void, enable: i32);
+    fn hb_jit_set_step_trace(jit: *mut c_void, enable: i32);
     fn hb_jit_trace_copy(jit: *const c_void, out: *mut u64, max_n: usize) -> usize;
 }
 
@@ -193,6 +196,12 @@ impl<'m> DynarmicExecutor<'m> {
         })
     }
 
+    /// Trace instrução a instrução (via `Step()` do Dynarmic) p/ depuração
+    /// de bring-up: registra o PC de cada instrução no ring de trace.
+    pub fn set_step_trace(&mut self, enabled: bool) {
+        unsafe { hb_jit_set_step_trace(self.jit, i32::from(enabled)) };
+    }
+
     /// Liga/desliga o trace de PCs de bloco (via `AddTicks`) p/ depuração
     /// de bring-up. Custo só quando ligado.
     pub fn set_trace(&mut self, enabled: bool) {
@@ -276,10 +285,26 @@ impl CpuExecutor for DynarmicExecutor<'_> {
             return Err(CpuError::InvalidTimeSlice);
         }
         let memory_id = memory as *const GuestMemory as usize;
-        if memory.generation() != self.generation || memory_id != self.memory_id {
+        if memory_id != self.memory_id {
+            // Outro espaço de endereços (processo forkado/exec'd): nenhuma
+            // tradução em cache é válida para esta memória.
+            unsafe { hb_jit_clear_cache(self.jit) };
+            memory.clear_dirty();
             refresh_page_table(memory, &mut self.page_table, &mut self.mapped_pages);
             self.generation = memory.generation();
             self.memory_id = memory_id;
+        } else {
+            // Mesma memória: invalida só os blocos nas páginas alteradas
+            // (mapeadas/desmapeadas/reprotegidas/escritas se executáveis) e
+            // reconstrói a page table se o mapa ou as permissões mudaram.
+            let generation = memory.generation();
+            if generation != self.generation {
+                refresh_page_table(memory, &mut self.page_table, &mut self.mapped_pages);
+                self.generation = generation;
+            }
+            for (start, end) in memory.take_dirty_ranges() {
+                unsafe { hb_jit_invalidate_range(self.jit, start, (end - start) as usize) };
+            }
         }
         let hb_ctx = to_hb(&execution.context);
         unsafe { hb_jit_load_context(self.jit, &hb_ctx) };

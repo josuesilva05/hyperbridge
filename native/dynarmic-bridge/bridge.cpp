@@ -29,6 +29,7 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint64_t fallback_pc = 0;
     // Trace opcional dos últimos PCs de bloco (via AddTicks), p/ bring-up.
     bool trace = false;
+    bool step_trace = false;
     std::vector<uint64_t> trace_pcs;
 
     // Acesso ao buffer fora dos callbacks (testes/spike preenchem código).
@@ -265,6 +266,19 @@ void hb_jit_save_context(const HbJit* hb, HbGuestContext* ctx) {
 uint32_t hb_jit_run(HbJit* hb, uint64_t ticks) {
     hb->callbacks.ticks_budget = ticks;
     hb->callbacks.last_svc = 0;
+    if (hb->callbacks.step_trace) {
+        uint32_t halt = 0;
+        for (size_t i = 0; i < 2000000; ++i) {
+            auto& pcs = hb->callbacks.trace_pcs;
+            pcs.push_back(hb->jit->GetPC());
+            if (pcs.size() > 8192) {
+                pcs.erase(pcs.begin(), pcs.begin() + 4096);
+            }
+            halt = static_cast<uint32_t>(hb->jit->Step());
+            if (halt != 0) break;
+        }
+        return halt;
+    }
     const auto reason = hb->jit->Run();
     return static_cast<uint32_t>(reason);
 }
@@ -275,10 +289,18 @@ void hb_jit_invalidate_range(HbJit* hb, uint64_t addr, size_t len) {
     hb->jit->InvalidateCacheRange(addr, len);
 }
 
+void hb_jit_clear_cache(HbJit* hb) {
+    hb->jit->ClearCache();
+}
+
 uint32_t hb_jit_last_svc(const HbJit* jit) { return jit->callbacks.last_svc; }
 uint32_t hb_jit_fallback_count(const HbJit* jit) { return jit->callbacks.fallback_count; }
 uint64_t hb_jit_exception_pc(const HbJit* jit) { return jit->callbacks.exception_pc; }
 uint64_t hb_jit_fallback_pc(const HbJit* jit) { return jit->callbacks.fallback_pc; }
+
+void hb_jit_set_step_trace(HbJit* jit, int enable) {
+    jit->callbacks.step_trace = (enable != 0);
+}
 
 void hb_jit_set_trace(HbJit* jit, int enable) {
     jit->callbacks.trace = (enable != 0);
