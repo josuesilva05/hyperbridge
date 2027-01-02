@@ -247,6 +247,21 @@ não-bloqueante/EAGAIN+F_GETFL, leitura bloqueante entre threads, escrita de
 EPIPE → `"pipe ok\n"`, exit 25 (~482 fatias, `unsupported: []`). +1 teste
 unitário no kernel.
 
+Décimo sétimo teste (`event_probe_aarch64.elf`): **`eventfd2` + `poll`/`ppoll`**
+— `eventfd2` (contador 64 bits, `EFD_NONBLOCK`/`EFD_SEMAPHORE`, leitura
+bloqueante acordada por `write` de outra thread, escritores bloqueados se
+estouraria `u64::MAX-1`); `poll`/`ppoll` com o mesmo modelo de timeout dos
+futex (relativo em ns), `poll_revents` por fd (pipe com `POLLIN`/`POLLOUT`/
+`POLLHUP`/`POLLERR`, eventfd com `POLLIN`/`POLLOUT`, arquivo sempre pronto,
+fd inválido → `POLLNVAL`) e `notify_pollers` gravando `revents` no array do
+guest quando `pipe2`/`eventfd`/`close` mudam o estado; timeout acorda o
+poller com `x0 = 0`. O probe cobre: eventfd básico+poll, `O_NONBLOCK`/EAGAIN,
+semáforo (3×1), `ppoll` com timeout de 30 ms em pipe vazio (tempo real ≥ 25 ms),
+`ppoll` bloqueante acordado por worker que escreve no pipe, leitura bloqueante
+de eventfd, `ppoll` em 2 fds (pipe+eventfd) e `POLLHUP`/`POLLNVAL` →
+`"ev ok\n"`, exit 26 (~516 fatias, `unsupported: []`). +1 teste unitário no
+kernel (eventfd/ppoll/expiração).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

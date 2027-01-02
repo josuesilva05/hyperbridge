@@ -216,7 +216,7 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
             // Nenhuma thread READY: pode haver futex com deadline (timeout).
             // Dorme até o próximo deadline, expira e tenta de novo.
             Ok(None) => {
-                let Some(deadline) = kernel.next_futex_deadline() else {
+                let Some(deadline) = kernel.next_wait_deadline() else {
                     break;
                 };
                 let now = kernel.now_ns();
@@ -814,6 +814,40 @@ fn pipe_probe_blocks_readers_writers_and_handles_nonblock_eof_epipe() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"pipe ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn event_probe_exercises_eventfd_and_poll_with_timeouts() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // eventfd (basico/O_NONBLOCK/EFD_SEMAPHORE/leitura bloqueante) +
+    // poll/ppoll (timeout, acordado por pipe, multiplos fds, POLLHUP/POLLNVAL).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/event_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 26
+        }),
+        "event probe deveria sair com 26 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"ev ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

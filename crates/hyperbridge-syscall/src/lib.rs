@@ -26,6 +26,7 @@ use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
 pub const HLE_HOST_LOG: u32 = 1;
 
 // Números da ABI Linux aarch64 (asm-generic/unistd.h).
+pub const NR_EVENTFD2: u64 = 19;
 pub const NR_DUP: u64 = 23;
 pub const NR_DUP3: u64 = 24;
 pub const NR_FCNTL: u64 = 25;
@@ -35,6 +36,7 @@ pub const NR_FSTATFS: u64 = 44;
 pub const NR_FACCESSAT: u64 = 48;
 pub const NR_OPENAT: u64 = 56;
 pub const NR_PIPE2: u64 = 59;
+pub const NR_PPOLL: u64 = 73;
 pub const NR_CLOSE: u64 = 57;
 pub const NR_GETDENTS64: u64 = 61;
 pub const NR_LSEEK: u64 = 62;
@@ -117,6 +119,15 @@ const PAGE_MASK: u64 = PAGE_SIZE - 1;
 const PIPE_CAP: usize = 65536;
 /// `O_NONBLOCK` do Linux (arm64).
 const O_NONBLOCK: u64 = 0o4000;
+/// Eventos de poll (Linux).
+const POLLIN: u16 = 0x1;
+const POLLOUT: u16 = 0x4;
+const POLLERR: u16 = 0x8;
+const POLLHUP: u16 = 0x10;
+const POLLNVAL: u16 = 0x20;
+/// `EFD_SEMAPHORE` / `EFD_NONBLOCK` do eventfd2.
+const EFD_SEMAPHORE: u64 = 1;
+const EFD_NONBLOCK: u64 = O_NONBLOCK;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SigAction {
@@ -158,6 +169,31 @@ enum PendingPipeOp {
     Write { remaining: Vec<u8>, done: usize },
 }
 
+/// Estado de um eventfd (`eventfd2`).
+#[derive(Debug, Default)]
+struct EventfdState {
+    counter: u64,
+    semaphore: bool,
+    waiters: Vec<u64>,
+    writers: Vec<u64>,
+}
+
+/// Operação bloqueada em eventfd.
+#[derive(Debug)]
+enum PendingEventfdOp {
+    Read { buf: u64 },
+    Write { value: u64 },
+}
+
+/// Thread bloqueada em `ppoll`/`poll`: array `pollfd` do guest + deadline.
+#[derive(Debug)]
+struct PollWaiter {
+    logical: u64,
+    fds_ptr: u64,
+    fds: Vec<(i64, u16)>,
+    deadline_ns: Option<u64>,
+}
+
 /// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
 #[derive(Debug, Clone, Copy)]
 struct FutexWaiter {
@@ -184,6 +220,10 @@ enum FileData {
     Pipe {
         pipe_id: u64,
         write: bool,
+    },
+    /// eventfd (`eventfd2`): id no kernel.
+    Eventfd {
+        id: u64,
     },
 }
 
@@ -229,6 +269,14 @@ impl OpenFile {
         }
     }
 
+    fn eventfd(id: u64, status_flags: u64) -> Self {
+        Self {
+            data: FileData::Eventfd { id },
+            path: PathBuf::from("anon_inode:[eventfd]"),
+            status_flags,
+        }
+    }
+
     /// Lê até `out.len()` bytes (de `offset` se dado; senão da posição atual).
     fn read_into(&mut self, offset: Option<u64>, out: &mut [u8]) -> std::io::Result<usize> {
         match &mut self.data {
@@ -257,7 +305,7 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } => Err(std::io::Error::new(
+            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "pipe",
             )),
@@ -280,7 +328,7 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } => Err(std::io::Error::new(
+            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "pipe",
             )),
@@ -292,7 +340,7 @@ impl OpenFile {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
-            FileData::Pipe { .. } => Ok(0),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } => Ok(0),
         }
     }
 
@@ -301,7 +349,7 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
-            FileData::Pipe { .. } => Ok(0),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } => Ok(0),
         }
     }
 
@@ -316,7 +364,7 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
-            FileData::Pipe { .. } => Err(std::io::Error::new(
+            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "ESPIPE",
             )),
@@ -338,6 +386,7 @@ impl OpenFile {
                 pipe_id: *pipe_id,
                 write: *write,
             },
+            FileData::Eventfd { id } => FileData::Eventfd { id: *id },
         };
         Ok(OpenFile {
             data,
@@ -367,6 +416,12 @@ impl OpenFile {
                 fill_stat_raw(0, false, out);
                 // S_IFIFO | 0600
                 out[16..20].copy_from_slice(&0o010600u32.to_le_bytes());
+                true
+            }
+            FileData::Eventfd { .. } => {
+                fill_stat_raw(0, false, out);
+                // S_IFREG | 0600 (anon_inode)
+                out[16..20].copy_from_slice(&0o100600u32.to_le_bytes());
                 true
             }
         }
@@ -434,6 +489,13 @@ pub struct MinimalKernel {
     next_pipe_id: u64,
     /// Operações bloqueadas em pipes, por tid lógico.
     pending_pipe_ops: BTreeMap<u64, PendingPipeOp>,
+    /// eventfds (`eventfd2`): id -> estado.
+    eventfds: BTreeMap<u64, EventfdState>,
+    next_eventfd_id: u64,
+    /// Operações bloqueadas em eventfd, por tid lógico.
+    pending_eventfd_ops: BTreeMap<u64, PendingEventfdOp>,
+    /// Threads bloqueadas em `ppoll`.
+    poll_waiters: Vec<PollWaiter>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -584,6 +646,10 @@ impl MinimalKernel {
             pipes: BTreeMap::new(),
             next_pipe_id: 1,
             pending_pipe_ops: BTreeMap::new(),
+            eventfds: BTreeMap::new(),
+            next_eventfd_id: 1,
+            pending_eventfd_ops: BTreeMap::new(),
+            poll_waiters: Vec::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -677,11 +743,14 @@ impl MinimalKernel {
         if read_guest(memory, buf, &mut data).is_err() {
             return err(EFAULT);
         }
-        if matches!(
-            self.files.get(&fd).map(|o| &o.data),
-            Some(FileData::Pipe { .. })
-        ) {
-            return self.pipe_write(thread_id, fd, data, memory);
+        match self.files.get(&fd).map(|o| &o.data) {
+            Some(FileData::Pipe { .. }) => {
+                return self.pipe_write(thread_id, fd, data, memory);
+            }
+            Some(FileData::Eventfd { .. }) => {
+                return self.eventfd_write(thread_id, fd, &data, count, memory);
+            }
+            _ => {}
         }
         self.write_bytes(fd, &data)
     }
@@ -714,11 +783,15 @@ impl MinimalKernel {
                 return err(EFAULT);
             }
         }
-        if matches!(
-            self.files.get(&fd).map(|o| &o.data),
-            Some(FileData::Pipe { .. })
-        ) {
-            return self.pipe_write(thread_id, fd, data, memory);
+        match self.files.get(&fd).map(|o| &o.data) {
+            Some(FileData::Pipe { .. }) => {
+                return self.pipe_write(thread_id, fd, data, memory);
+            }
+            Some(FileData::Eventfd { .. }) => {
+                let count = data.len() as u64;
+                return self.eventfd_write(thread_id, fd, &data, count, memory);
+            }
+            _ => {}
         }
         self.write_bytes(fd, &data)
     }
@@ -934,12 +1007,13 @@ impl MinimalKernel {
         err(EBADF)
     }
 
-    fn close(&mut self, fd: u64) -> SyscallDisposition {
+    fn close(&mut self, fd: u64, memory: &mut GuestMemory) -> SyscallDisposition {
         match self.files.remove(&fd) {
             Some(of) => {
                 if let FileData::Pipe { pipe_id, write } = of.data {
                     self.pipe_close_end(pipe_id, write);
                 }
+                self.notify_pollers(memory);
                 ok(0)
             }
             None => {
@@ -1152,6 +1226,19 @@ impl MinimalKernel {
         count: u64,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
+        let d = self.pipe_read_inner(thread_id, fd, buf, count, memory);
+        self.notify_pollers(memory);
+        d
+    }
+
+    fn pipe_read_inner(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         let Some(of) = self.files.get(&fd) else {
             return err(EBADF);
         };
@@ -1194,6 +1281,18 @@ impl MinimalKernel {
     }
 
     fn pipe_write(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        data: Vec<u8>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let d = self.pipe_write_inner(thread_id, fd, data, memory);
+        self.notify_pollers(memory);
+        d
+    }
+
+    fn pipe_write_inner(
         &mut self,
         thread_id: GuestThreadId,
         fd: u64,
@@ -1270,6 +1369,333 @@ impl MinimalKernel {
         }
     }
 
+    /// `eventfd2(initval, flags)`: contador de 64 bits; `EFD_SEMAPHORE`,
+    /// `EFD_NONBLOCK`. Devolve o fd (aberto O_RDWR).
+    fn eventfd2(&mut self, a: [u64; 6], _memory: &mut GuestMemory) -> SyscallDisposition {
+        let initval = a[0] as u32;
+        let flags = a[1];
+        if initval == u32::MAX {
+            return err(EINVAL);
+        }
+        let id = self.next_eventfd_id;
+        self.next_eventfd_id += 1;
+        self.eventfds.insert(
+            id,
+            EventfdState {
+                counter: initval as u64,
+                semaphore: flags & EFD_SEMAPHORE != 0,
+                waiters: Vec::new(),
+                writers: Vec::new(),
+            },
+        );
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        let status = 2 | if flags & EFD_NONBLOCK != 0 {
+            O_NONBLOCK
+        } else {
+            0
+        };
+        self.files.insert(fd, OpenFile::eventfd(id, status));
+        ok(fd)
+    }
+
+    /// Atende leitores/escritores de um eventfd enquanto possível.
+    fn eventfd_serve(&mut self, id: u64, memory: &mut GuestMemory) {
+        for _ in 0..1024 {
+            // Leitores primeiro: com contador > 0, o primeiro acorda.
+            let first = self.eventfds.get(&id).and_then(|ef| {
+                if ef.counter > 0 {
+                    ef.waiters.first().copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(logical) = first {
+                let Some(PendingEventfdOp::Read { buf }) =
+                    self.pending_eventfd_ops.remove(&logical)
+                else {
+                    if let Some(ef) = self.eventfds.get_mut(&id) {
+                        if !ef.waiters.is_empty() {
+                            ef.waiters.remove(0);
+                        }
+                    }
+                    continue;
+                };
+                let Some(ef) = self.eventfds.get_mut(&id) else {
+                    return;
+                };
+                let value = if ef.semaphore { 1 } else { ef.counter };
+                ef.counter -= value;
+                ef.waiters.remove(0);
+                let mut out = [0u8; 8];
+                out.copy_from_slice(&value.to_le_bytes());
+                let rv = if write_guest(memory, buf, &out).is_err() {
+                    -(EFAULT as i64)
+                } else {
+                    8
+                };
+                self.wake_with_x0(logical, rv);
+                continue;
+            }
+            // Escritores: aceita se couber sem estourar (máx u64::MAX - 1).
+            let first_w = self.eventfds.get(&id).and_then(|ef| {
+                ef.writers
+                    .first()
+                    .copied()
+                    .and_then(|l| match self.pending_eventfd_ops.get(&l) {
+                        Some(PendingEventfdOp::Write { value }) => Some((l, *value)),
+                        _ => None,
+                    })
+            });
+            if let Some((logical, value)) = first_w {
+                let Some(ef) = self.eventfds.get_mut(&id) else {
+                    return;
+                };
+                if ef.counter.checked_add(value).is_some() && ef.counter + value < u64::MAX {
+                    ef.counter += value;
+                    ef.writers.remove(0);
+                    self.pending_eventfd_ops.remove(&logical);
+                    self.wake_with_x0(logical, 8);
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn eventfd_read(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Eventfd { id } = of.data else {
+            return err(EBADF);
+        };
+        if count < 8 {
+            return err(EINVAL);
+        }
+        let nonblock = of.status_flags & O_NONBLOCK != 0;
+        let logical = self.logical_tid(thread_id);
+        let Some(ef) = self.eventfds.get_mut(&id) else {
+            return err(EBADF);
+        };
+        if ef.counter == 0 {
+            if nonblock {
+                return err(EAGAIN);
+            }
+            self.pending_eventfd_ops
+                .insert(logical, PendingEventfdOp::Read { buf });
+            ef.waiters.push(logical);
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
+        }
+        let value = if ef.semaphore { 1 } else { ef.counter };
+        ef.counter -= value;
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&value.to_le_bytes());
+        if write_guest(memory, buf, &out).is_err() {
+            return err(EFAULT);
+        }
+        self.eventfd_serve(id, memory);
+        self.notify_pollers(memory);
+        ok(8)
+    }
+
+    fn eventfd_write(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        data: &[u8],
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Eventfd { id } = of.data else {
+            return err(EBADF);
+        };
+        if count < 8 || data.len() < 8 {
+            return err(EINVAL);
+        }
+        let value = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        if value == u64::MAX {
+            return err(EINVAL);
+        }
+        let nonblock = of.status_flags & O_NONBLOCK != 0;
+        let logical = self.logical_tid(thread_id);
+        let Some(ef) = self.eventfds.get_mut(&id) else {
+            return err(EBADF);
+        };
+        if ef.counter.checked_add(value).is_some() && ef.counter + value < u64::MAX {
+            ef.counter += value;
+            self.eventfd_serve(id, memory);
+            self.notify_pollers(memory);
+            return ok(8);
+        }
+        if nonblock {
+            return err(EAGAIN);
+        }
+        self.pending_eventfd_ops
+            .insert(logical, PendingEventfdOp::Write { value });
+        ef.writers.push(logical);
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `revents` de um fd para os `events` pedidos (POLLIN/POLLOUT/...).
+    fn poll_revents(&self, fd: i64, events: u16) -> u16 {
+        if fd < 0 {
+            return 0;
+        }
+        let fd = fd as u64;
+        let mask = events | POLLERR | POLLHUP | POLLNVAL;
+        if let Some(of) = self.files.get(&fd) {
+            match &of.data {
+                FileData::Pipe { pipe_id, write } => {
+                    let Some(p) = self.pipes.get(pipe_id) else {
+                        return POLLNVAL;
+                    };
+                    let mut r = 0u16;
+                    if *write {
+                        if p.readers == 0 {
+                            r |= POLLERR;
+                        } else {
+                            r |= POLLOUT;
+                        }
+                    } else {
+                        if !p.buf.is_empty() {
+                            r |= POLLIN;
+                        }
+                        if p.writers == 0 {
+                            r |= POLLHUP;
+                        }
+                    }
+                    r & mask
+                }
+                FileData::Eventfd { id } => {
+                    let Some(ef) = self.eventfds.get(id) else {
+                        return POLLNVAL;
+                    };
+                    let mut r = POLLOUT;
+                    if ef.counter > 0 {
+                        r |= POLLIN;
+                    }
+                    r & mask
+                }
+                FileData::Host(_) | FileData::Mem { .. } => (POLLIN | POLLOUT) & mask,
+                FileData::Dir { .. } => POLLIN & mask,
+            }
+        } else if fd <= 2 {
+            (POLLIN | POLLOUT) & mask
+        } else {
+            POLLNVAL
+        }
+    }
+
+    /// Acorda pollers cujos fds ficaram prontos, gravando `revents` no array
+    /// do guest e deixando `x0 = nº de fds prontos`.
+    fn notify_pollers(&mut self, memory: &mut GuestMemory) {
+        if self.poll_waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.poll_waiters);
+        for w in waiters {
+            let mut ready = 0u64;
+            let mut revents: Vec<u16> = Vec::with_capacity(w.fds.len());
+            for &(fd, events) in &w.fds {
+                let r = self.poll_revents(fd, events);
+                if fd >= 0 && r != 0 {
+                    ready += 1;
+                }
+                revents.push(r);
+            }
+            if ready == 0 {
+                self.poll_waiters.push(w);
+                continue;
+            }
+            for (i, &r) in revents.iter().enumerate() {
+                let addr = w.fds_ptr + (i as u64) * 8 + 6;
+                let _ = write_guest(memory, addr, &r.to_le_bytes());
+            }
+            self.wake_with_x0(w.logical, ready as i64);
+        }
+    }
+
+    /// `ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)`: espera prontidão nos
+    /// fds com timeout opcional (relativo, ns monotônicos). Devolve o número
+    /// de fds com `revents != 0`, ou 0 no timeout.
+    fn ppoll(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fds_ptr, nfds, tmo_ptr) = (a[0], a[1], a[2]);
+        let nfds = nfds.min(256) as usize;
+        let mut fds: Vec<(i64, u16)> = Vec::with_capacity(nfds);
+        for i in 0..nfds {
+            let base = fds_ptr + (i as u64) * 8;
+            let mut ent = [0u8; 8];
+            if read_guest(memory, base, &mut ent).is_err() {
+                return err(EFAULT);
+            }
+            let fd = i32::from_le_bytes(ent[0..4].try_into().unwrap()) as i64;
+            let events = u16::from_le_bytes(ent[4..6].try_into().unwrap());
+            fds.push((fd, events));
+        }
+        let now = self.now_ns();
+        let deadline_ns = if tmo_ptr == 0 {
+            None
+        } else {
+            let ns = match Self::read_timespec_ns(memory, tmo_ptr) {
+                Ok(ns) => ns,
+                Err(e) => return err(e),
+            };
+            Some(now.saturating_add(ns))
+        };
+        let mut ready = 0u64;
+        for (i, &(fd, events)) in fds.iter().enumerate() {
+            let r = self.poll_revents(fd, events);
+            if fd >= 0 && r != 0 {
+                ready += 1;
+            }
+            let addr = fds_ptr + (i as u64) * 8 + 6;
+            if write_guest(memory, addr, &r.to_le_bytes()).is_err() {
+                return err(EFAULT);
+            }
+        }
+        if ready > 0 {
+            return ok(ready);
+        }
+        if let Some(dl) = deadline_ns {
+            if dl <= now {
+                return ok(0);
+            }
+        }
+        if nfds == 0 && deadline_ns.is_none() {
+            return ok(0);
+        }
+        let logical = self.logical_tid(thread_id);
+        self.poll_waiters.push(PollWaiter {
+            logical,
+            fds_ptr,
+            fds,
+            deadline_ns,
+        });
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
     fn read_common(
         &mut self,
         thread_id: GuestThreadId,
@@ -1279,11 +1705,14 @@ impl MinimalKernel {
         offset: Option<u64>,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
-        if matches!(
-            self.files.get(&fd).map(|o| &o.data),
-            Some(FileData::Pipe { .. })
-        ) {
-            return self.pipe_read(thread_id, fd, buf, count, memory);
+        match self.files.get(&fd).map(|o| &o.data) {
+            Some(FileData::Pipe { .. }) => {
+                return self.pipe_read(thread_id, fd, buf, count, memory);
+            }
+            Some(FileData::Eventfd { .. }) => {
+                return self.eventfd_read(thread_id, fd, buf, count, memory);
+            }
+            _ => {}
         }
         let len = count.min(MAX_IO_BYTES as u64) as usize;
         let Some(of) = self.files.get_mut(&fd) else {
@@ -1545,13 +1974,15 @@ impl MinimalKernel {
         self.pending_x0.remove(&logical)
     }
 
-    /// Menor deadline (ns monotônicos) entre os waiters de futex, ou `None`.
-    pub fn next_futex_deadline(&self) -> Option<u64> {
-        self.futex_waiters
+    /// Menor deadline (ns monotônicos) entre futex e poll waiters, ou `None`.
+    pub fn next_wait_deadline(&self) -> Option<u64> {
+        let futex = self
+            .futex_waiters
             .values()
             .flatten()
-            .filter_map(|w| w.deadline_ns)
-            .min()
+            .filter_map(|w| w.deadline_ns);
+        let poll = self.poll_waiters.iter().filter_map(|w| w.deadline_ns);
+        futex.chain(poll).min()
     }
 
     /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
@@ -1569,15 +2000,22 @@ impl MinimalKernel {
             !list.is_empty()
         });
         for (_key, logical) in &expired {
-            let real = self
-                .logical_to_real
-                .get(logical)
-                .copied()
-                .unwrap_or_else(|| GuestThreadId::from_raw(*logical));
-            self.wake_requests.push(real);
-            self.pending_x0.insert(*logical, -(ETIMEDOUT as i64));
+            self.wake_with_x0(*logical, -(ETIMEDOUT as i64));
         }
-        expired.len()
+        let mut count = expired.len();
+        // Pollers com deadline vencido: retorno 0 (revents já zerados na
+        // entrada do ppoll).
+        let mut kept = Vec::new();
+        for w in std::mem::take(&mut self.poll_waiters) {
+            if matches!(w.deadline_ns, Some(dl) if dl <= now_ns) {
+                self.wake_with_x0(w.logical, 0);
+                count += 1;
+            } else {
+                kept.push(w);
+            }
+        }
+        self.poll_waiters = kept;
+        count
     }
 
     /// Acorda até `max` waiters do endereço `key` cujo bitset casa com
@@ -2282,9 +2720,11 @@ impl MinimalKernel {
             NR_READ => self.read_common(thread_id, a[0], a[1], a[2], None, memory),
             NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
             NR_PIPE2 => self.pipe2(a, memory),
+            NR_EVENTFD2 => self.eventfd2(a, memory),
+            NR_PPOLL => self.ppoll(thread_id, a, memory),
             NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
             NR_GETDENTS64 => self.getdents64(a[0], a[1], a[2], memory),
-            NR_CLOSE => self.close(a[0]),
+            NR_CLOSE => self.close(a[0], memory),
             NR_FCNTL => self.fcntl(a[0], a[1], a[2]),
             NR_DUP3 => self.dup3(a[0], a[1], a[2]),
             NR_DUP => {
@@ -3058,7 +3498,7 @@ mod tests {
                 token: PendingOpId::from_raw(1)
             }
         );
-        let dl = k.next_futex_deadline().expect("deadline");
+        let dl = k.next_wait_deadline().expect("deadline");
         assert!(dl > k.now_ns());
         // Antes do deadline nada expira.
         assert_eq!(k.expire_futex_waits(dl - 1), 0);
@@ -3067,7 +3507,7 @@ mod tests {
         assert_eq!(k.expire_futex_waits(dl), 1);
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         assert_eq!(k.take_pending_x0(tid(1)), Some(-(ETIMEDOUT as i64)));
-        assert_eq!(k.next_futex_deadline(), None);
+        assert_eq!(k.next_wait_deadline(), None);
 
         // WAIT_BITSET absoluto no passado -> ETIMEDOUT imediato.
         mem.write_bytes(0x1110, &0u64.to_le_bytes()).unwrap();
@@ -3091,7 +3531,7 @@ mod tests {
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         assert_eq!(k.take_pending_x0(tid(1)), Some(0));
         // O segundo waiter (bitset 2) continua esperando.
-        assert_eq!(k.next_futex_deadline(), None);
+        assert_eq!(k.next_wait_deadline(), None);
         let req = SyscallRequest::new(NR_FUTEX, [0x1200, 10, 8, 0, 0, 2]);
         assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 1);
         assert_eq!(k.take_wake_requests(), vec![tid(2)]);
@@ -3188,5 +3628,95 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(EPIPE as i64)
         );
+    }
+
+    #[test]
+    fn eventfd_and_ppoll_readiness_timeout_wake() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // eventfd2(0, EFD_NONBLOCK) -> fd 3.
+        let req = SyscallRequest::new(NR_EVENTFD2, [0, EFD_NONBLOCK, 0, 0, 0, 0]);
+        let efd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        // read vazio -> EAGAIN.
+        let req = SyscallRequest::new(NR_READ, [efd, 0x1100, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // write(3) -> 8; read -> 3; read -> EAGAIN.
+        mem.write_bytes(0x1108, &3u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [efd, 0x1108, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        let req = SyscallRequest::new(NR_READ, [efd, 0x1100, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(mem.read_u64(0x1100).unwrap(), 3);
+        let req = SyscallRequest::new(NR_READ, [efd, 0x1100, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+
+        // EFD_SEMAPHORE: write(3) -> tres reads devolvem 1.
+        let req = SyscallRequest::new(NR_EVENTFD2, [0, EFD_SEMAPHORE | EFD_NONBLOCK, 0, 0, 0, 0]);
+        let sfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_WRITE, [sfd, 0x1108, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        for _ in 0..3 {
+            let req = SyscallRequest::new(NR_READ, [sfd, 0x1100, 8, 0, 0, 0]);
+            assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+            assert_eq!(mem.read_u64(0x1100).unwrap(), 1);
+        }
+        let req = SyscallRequest::new(NR_READ, [sfd, 0x1100, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+
+        // ppoll no efd (vazio) com timeout de 10 ms -> Block token 1.
+        // pollfd em 0x1200: fd=efd, events=POLLIN, revents=0.
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&(efd as u32).to_le_bytes());
+        pfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        mem.write_bytes(0x1200, &pfd).unwrap();
+        mem.write_bytes(0x1210, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1218, &10_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_PPOLL, [0x1200, 1, 0x1210, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // write(7) da tid 2 no eventfd: notify_pollers grava revents=POLLIN
+        // e acorda a tid 1 com x0 = 1.
+        mem.write_bytes(0x1108, &7u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [efd, 0x1108, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(1));
+        let mut rv = [0u8; 2];
+        mem.read_bytes(0x1206, &mut rv).unwrap();
+        assert_eq!(u16::from_le_bytes(rv), POLLIN);
+        // Consome o 7.
+        let req = SyscallRequest::new(NR_READ, [efd, 0x1100, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(mem.read_u64(0x1100).unwrap(), 7);
+
+        // ppoll de novo (vazio) com timeout -> expira com x0 = 0.
+        mem.write_bytes(0x1206, &0u16.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_PPOLL, [0x1200, 1, 0x1210, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        let dl = k.next_wait_deadline().expect("deadline do ppoll");
+        assert_eq!(k.expire_futex_waits(dl - 1), 0);
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(0));
+        assert_eq!(k.next_wait_deadline(), None);
     }
 }
