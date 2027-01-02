@@ -1,13 +1,20 @@
 //! Fronteira de CPU. O contexto arquitetural é puro; o backend Dynarmic é
 //! ligado via `native/dynarmic-bridge` (feature `dynarmic`).
-
-#![forbid(unsafe_code)]
+//!
+//! Todo o código é seguro, exceto o módulo `dynarmic_ffi` (feature
+//! `dynarmic`), a única ilha `unsafe` deste crate.
 
 pub mod context;
 pub mod dynarmic;
 pub mod step;
 
+#[cfg(feature = "dynarmic")]
+pub mod dynarmic_ffi;
+
 pub use step::MiniStepExecutor;
+
+#[cfg(feature = "dynarmic")]
+pub use dynarmic_ffi::{DynarmicExecutor, DynarmicMonitor};
 
 use std::fmt;
 

@@ -61,3 +61,20 @@ global via `UserConfig::global_monitor`.
 Build: ver `CMakeLists.txt` (CMake 3.31, Boost 1.86 headers, Ninja,
 `-DDYNARMIC_FRONTENDS=A64`); compilado c/ MinGW g++ 16 — a troca p/ MSVC
 fica p/ quando o `cc`/build de produção entrar.
+
+## FFI Rust (feature `dynarmic` do `hyperbridge-cpu`)
+
+O `build.rs` compila `bridge.cpp` via `cc` e linka as libs do spike.
+Como as libs foram buildadas com MinGW, o rustc precisa do target GNU:
+
+```powershell
+$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build"   # libs CMake
+$env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"                # headers Boost
+$env:CXX="g++"; $env:CC="gcc"
+cargo test -p hyperbridge-cpu --features dynarmic --target x86_64-pc-windows-gnu
+```
+
+O executor (`DynarmicExecutor`) sincroniza `GuestMemory` ↔ buffer plano
+por fatia; monitor exclusivo global via `DynarmicMonitor`. Limitação do
+spike: buffer plano cobre vaddrs até 256 MiB; a integração final usa a
+região fastmem (offset = vaddr) em vez de cópia por fatia.

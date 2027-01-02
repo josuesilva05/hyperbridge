@@ -8,7 +8,8 @@
 use crate::CpuError;
 
 pub const BACKEND_NAME: &str = "dynarmic";
-pub const BACKEND_IMPLEMENTED: bool = false;
+/// `true` quando a feature `dynarmic` está ligada (FFI em `dynarmic_ffi`).
+pub const BACKEND_IMPLEMENTED: bool = cfg!(feature = "dynarmic");
 
 #[derive(Debug, Default)]
 pub struct DynarmicBackend;

@@ -23,7 +23,7 @@ Implementado o esqueleto do workspace e o primeiro núcleo executável/testável
 - `tools/elf-inspector` e `tools/opcode-scanner`: relatório de ELF e inventário G0 de features AArch64 (LSE/RCpc/dotprod/FP16/CRC32/JSCVT/PAC/SVE) por máscaras de encoding, com `HWCAP_*` implicados.
 - Demais crates (`syscall`, `vfs`, `linker`, `bionic`, `jni`, `java`, `android`, `graphics`, `audio`, `input`, `network`, `workload-ff`): stubs reservados para os gates seguintes.
 
-Ainda não implementado: backend Dynarmic real (`native/dynarmic-bridge`), fastmem/VEH, syscalls reais, loader ELF/bionic, GPU/ANGLE.
+Backend Dynarmic: fork pinado + bridge C++ com spike de transferência de contexto PASS e FFI Rust sob a feature `dynarmic` (target GNU; ver `native/dynarmic-bridge/README.md`). Ainda não implementado: pool de instâncias/fastmem ligado ao Dynarmic, syscalls reais, loader dinâmico/bionic, GPU/ANGLE.
 
 ## Rodar os testes
 

@@ -186,6 +186,15 @@ impl GuestMemory {
         self.pages.get(&(addr & !PAGE_MASK)).map(|p| p.protection)
     }
 
+    /// Intervalo `[início, fim)` de páginas mapeadas (menor/maior página),
+    /// ou `None` se nada está mapeado. Buracos internos são ignorados —
+    /// quem consome deve checar `is_mapped` por página.
+    pub fn mapped_range(&self) -> Option<(u64, u64)> {
+        let first = *self.pages.keys().next()?;
+        let last = *self.pages.keys().next_back()?;
+        Some((first, last + PAGE_SIZE))
+    }
+
     pub fn mapped_pages(&self) -> usize {
         self.pages.len()
     }
