@@ -52,8 +52,10 @@ pub const NR_CLOCK_GETTIME: u64 = 113;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 pub const NR_SIGALTSTACK: u64 = 132;
+pub const NR_TGKILL: u64 = 131;
 pub const NR_RT_SIGACTION: u64 = 134;
 pub const NR_RT_SIGPROCMASK: u64 = 135;
+pub const NR_RT_SIGRETURN: u64 = 139;
 pub const NR_SOCKET: u64 = 198;
 pub const NR_UNAME: u64 = 160;
 pub const NR_PRCTL: u64 = 167;
@@ -102,6 +104,17 @@ const RESERVE_START: u64 = 0x1_0000_0000;
 const RESERVE_LIMIT: u64 = 0x4_0000_0000;
 const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SigAction {
+    handler: u64,
+    flags: u64,
+    restorer: u64,
+}
+
+/// Magic no início do frame de sinal na pilha do guest (`"HBSIGFRM"`).
+const SIG_FRAME_MAGIC: u64 = 0x4842_5349_4746_524D;
+const SIG_FRAME_SIZE: u64 = 0x200;
 
 #[derive(Debug)]
 enum FileData {
@@ -282,6 +295,8 @@ pub struct MinimalKernel {
     wake_requests: Vec<GuestThreadId>,
     /// `CLONE_CHILD_CLEARTID`: tid lógico -> endereço a zerar/acordar no exit.
     clear_child_tid: BTreeMap<u64, u64>,
+    /// Ações de sinal registradas por `rt_sigaction` (sig -> ação).
+    sigactions: BTreeMap<u64, SigAction>,
 }
 
 impl Default for MinimalKernel {
@@ -422,6 +437,7 @@ impl MinimalKernel {
             futex_waiters: BTreeMap::new(),
             wake_requests: Vec::new(),
             clear_child_tid: BTreeMap::new(),
+            sigactions: BTreeMap::new(),
         }
     }
 
@@ -1003,6 +1019,138 @@ impl MinimalKernel {
         ok(logical)
     }
 
+    fn rt_sigaction(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (sig, act, oldact) = (a[0], a[1], a[2]);
+        if sig == 0 || sig > 64 {
+            return err(EINVAL);
+        }
+        if oldact != 0 {
+            let mut buf = [0u8; 32];
+            if let Some(old) = self.sigactions.get(&sig) {
+                buf[0..8].copy_from_slice(&old.handler.to_le_bytes());
+                buf[8..16].copy_from_slice(&old.flags.to_le_bytes());
+                buf[16..24].copy_from_slice(&old.restorer.to_le_bytes());
+            }
+            if write_guest(memory, oldact, &buf).is_err() {
+                return err(EFAULT);
+            }
+        }
+        if act != 0 {
+            let mut buf = [0u8; 32];
+            if read_guest(memory, act, &mut buf).is_err() {
+                return err(EFAULT);
+            }
+            let handler = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let restorer = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            self.sigactions.insert(
+                sig,
+                SigAction {
+                    handler,
+                    flags,
+                    restorer,
+                },
+            );
+        }
+        ok(0)
+    }
+
+    /// `tgkill(tgid, tid, sig)`: entrega síncrona à thread corrente. Salva o
+    /// contexto num frame na pilha do guest (x0 salvo = 0, retorno do tgkill),
+    /// aponta PC para o handler e LR para o restorer; o handler retorna para o
+    /// restorer (`__restore_rt`), que chama `rt_sigreturn` para restaurar.
+    fn tgkill(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let _ = thread_id;
+        let sig = a[2];
+        if sig > 64 {
+            return err(EINVAL);
+        }
+        if sig == 0 {
+            return ok(0);
+        }
+        let Some(act) = self.sigactions.get(&sig).copied() else {
+            return ok(0);
+        };
+        if act.handler == 0 || act.handler == 1 {
+            // SIG_DFL/SIG_IGN: ignora (sem terminar o processo no G3).
+            return ok(0);
+        }
+        let frame_sp = context.sp.wrapping_sub(SIG_FRAME_SIZE) & !0xF;
+        let mut frame = vec![0u8; SIG_FRAME_SIZE as usize];
+        frame[0..8].copy_from_slice(&SIG_FRAME_MAGIC.to_le_bytes());
+        let mut saved = context.clone();
+        saved.x[0] = 0; // retorno do tgkill visto quando o handler terminar
+        for (i, reg) in saved.x.iter().enumerate() {
+            frame[8 + i * 8..16 + i * 8].copy_from_slice(&reg.to_le_bytes());
+        }
+        frame[256..264].copy_from_slice(&saved.sp.to_le_bytes());
+        frame[264..272].copy_from_slice(&saved.pc.to_le_bytes());
+        frame[272..276].copy_from_slice(&saved.nzcv.to_le_bytes());
+        frame[276..280].copy_from_slice(&saved.fpcr.to_le_bytes());
+        frame[280..284].copy_from_slice(&saved.fpsr.to_le_bytes());
+        if write_guest(memory, frame_sp, &frame).is_err() {
+            return err(EFAULT);
+        }
+        // No arm64 LP64 o bionic não preenche sa_restorer: deixa o kernel
+        // suprir o restorer padrão (vDSO `__kernel_rt_sigreturn`). Se o
+        // usuário não passou restorer, usamos um stub nosso:
+        //   mov x8, #139 (__NR_rt_sigreturn) ; svc #0 ; nop
+        let restorer = if act.restorer != 0 {
+            act.restorer
+        } else {
+            const DEFAULT_RESTORER: u64 = 0x7FFF_0000;
+            if !memory.is_mapped(DEFAULT_RESTORER) {
+                let _ = memory.map_zeroed(DEFAULT_RESTORER, PAGE_SIZE, PageProtection::ALL);
+                let code = [0xD280_1168u32, 0xD400_0001, 0xD503_201F];
+                for (i, insn) in code.iter().enumerate() {
+                    let _ =
+                        memory.write_bytes(DEFAULT_RESTORER + (i as u64) * 4, &insn.to_le_bytes());
+                }
+                let _ = memory.protect(DEFAULT_RESTORER, PAGE_SIZE, PageProtection::READ_EXEC);
+            }
+            DEFAULT_RESTORER
+        };
+        let sa_siginfo = act.flags & 0x4 != 0;
+        context.sp = frame_sp;
+        context.pc = act.handler;
+        context.x[30] = restorer;
+        context.x[1] = if sa_siginfo { frame_sp + 0x180 } else { 0 };
+        context.x[2] = if sa_siginfo { frame_sp + 0x1c0 } else { 0 };
+        // O dispatcher escreve x0 = return_value: devolve o sinal para o handler.
+        ok(sig)
+    }
+
+    fn rt_sigreturn(
+        &mut self,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let frame_sp = context.sp;
+        let mut frame = vec![0u8; SIG_FRAME_SIZE as usize];
+        if read_guest(memory, frame_sp, &mut frame).is_err() {
+            return err(EFAULT);
+        }
+        if u64::from_le_bytes(frame[0..8].try_into().unwrap()) != SIG_FRAME_MAGIC {
+            return err(EINVAL);
+        }
+        for (i, reg) in context.x.iter_mut().enumerate() {
+            *reg = u64::from_le_bytes(frame[8 + i * 8..16 + i * 8].try_into().unwrap());
+        }
+        context.sp = u64::from_le_bytes(frame[256..264].try_into().unwrap());
+        context.pc = u64::from_le_bytes(frame[264..272].try_into().unwrap());
+        context.nzcv = u32::from_le_bytes(frame[272..276].try_into().unwrap());
+        context.fpcr = u32::from_le_bytes(frame[276..280].try_into().unwrap());
+        context.fpsr = u32::from_le_bytes(frame[280..284].try_into().unwrap());
+        // O dispatcher sobrescreve x0 com o return_value: devolve o x0 salvo (0).
+        ok(context.x[0])
+    }
+
     fn is_reserved(&self, page: u64) -> bool {
         self.reservations
             .iter()
@@ -1297,7 +1445,7 @@ impl MinimalKernel {
         &mut self,
         thread_id: GuestThreadId,
         request: SyscallRequest,
-        context: &GuestCpuContext,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let a = request.args;
@@ -1349,13 +1497,9 @@ impl MinimalKernel {
             NR_MPROTECT => self.mprotect(a[0], a[1], a[2], memory),
             NR_PRCTL => self.prctl(a, memory),
             NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
-            NR_RT_SIGACTION => {
-                // oldact (a[2]) = struct kernel_sigaction de 32 bytes; devolve "SIG_DFL".
-                if a[2] != 0 && write_guest(memory, a[2], &[0u8; 32]).is_err() {
-                    return err(EFAULT);
-                }
-                ok(0)
-            }
+            NR_RT_SIGACTION => self.rt_sigaction(a, memory),
+            NR_TGKILL => self.tgkill(thread_id, a, context, memory),
+            NR_RT_SIGRETURN => self.rt_sigreturn(context, memory),
             NR_SIGALTSTACK => {
                 // ss_sp(0), ss_flags(8), ss_size(16) — devolve "desabilitado".
                 if a[1] != 0 && write_guest(memory, a[1], &[0u8; 24]).is_err() {

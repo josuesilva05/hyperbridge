@@ -457,6 +457,40 @@ fn libc_io_probe_uses_snprintf_stdio_and_qsort() {
 }
 
 #[test]
+fn signal_probe_installs_handler_and_receives_sigusr1() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // signal(SIGUSR1, handler) -> raise(SIGUSR1) -> handler roda e retorna
+    // (rt_sigreturn pelo __restore_rt da libc) -> fluxo continua.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/signal_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 17
+        }),
+        "signal probe deveria sair com 17 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"sig ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

@@ -142,6 +142,16 @@ de arquivo** (`fopen`/`fread`/`fclose` lendo `/system/build.prop` do sysroot)
 e `qsort` com função de comparação chamada de volta pela libc — saída
 `"io ok\n"`, exit 16 (~355 fatias, `unsupported: []`).
 
+Oitavo teste (`signal_probe_aarch64.elf`): **sinais** — `signal(SIGUSR1, h)`
+(`rt_sigaction` real com handler/flags/restorer) + `raise(SIGUSR1)` (`tgkill`).
+O kernel entrega o sinal montando um frame na pilha do guest (salva
+x0..x30/sp/pc/nzcv/fpcr/fpsr com x0=0, PC=handler, LR=restorer), o handler roda
+e retorna; o restorer padrão faz `rt_sigreturn` (139) que restaura o contexto
+e retoma o fluxo. Achado: no arm64 LP64 o `sigaction()` do bionic **não**
+preenche `sa_restorer` (deixa o kernel suprir o restorer padrão do vDSO);
+o kernel instala um stub `mov x8,#139; svc #0; nop` em `0x7FFF_0000`.
+Saída `"sig ok\n"`, exit 17 (~352 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
