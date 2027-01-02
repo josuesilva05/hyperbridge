@@ -5843,12 +5843,11 @@ impl MinimalKernel {
                 let Some(of) = self.files.get_mut(&fd_in) else {
                     return err(EBADF);
                 };
-                let n = match of.read_for_sendfile(explicit_in, &mut data) {
+                match of.read_for_sendfile(explicit_in, &mut data) {
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return err(EINVAL),
                     Err(e) => return err(Self::io_errno(&e)),
-                };
-                n
+                }
             }
             None => return err(EINVAL),
         };
@@ -5980,11 +5979,7 @@ impl MinimalKernel {
         };
         let avail = PIPE_CAP.saturating_sub(dst.buf.len());
         if avail == 0 {
-            return if flags & 2 != 0 {
-                err(EAGAIN)
-            } else {
-                err(EAGAIN)
-            };
+            return err(EAGAIN);
         }
         let n = max.min(src.buf.len()).min(avail);
         let bytes: Vec<u8> = (0..n).map(|i| src.buf[i]).collect();
