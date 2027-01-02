@@ -23,7 +23,7 @@ use hyperbridge_core::{
 use hyperbridge_dispatcher::{
     ExitServices, HostCallDisposition, MemoryFaultAction, SyscallDisposition,
 };
-use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
+use hyperbridge_memory::{GuestMemory, PageProtection, SharedPage, PAGE_SIZE};
 
 /// `svc #1` — HLE de libs de vendor (proposta §3.5). Id 1: `log(ptr, len)`
 /// lê `len` bytes da memória guest e anexa a `MinimalKernel::hle_logs`.
@@ -359,6 +359,28 @@ struct PendingSplice {
     explicit_out: Option<u64>,
 }
 
+/// `tee` bloqueado aguardando dados na origem ou espaço no destino.
+#[derive(Debug, Clone)]
+struct PendingTee {
+    fd_in: u64,
+    fd_out: u64,
+    len: usize,
+}
+
+/// `vmsplice` bloqueado: dados já copiados para o pipe (iovecs→pipe) ou
+/// iovecs de destino à espera de dados do pipe (pipe→iovecs).
+#[derive(Debug, Clone)]
+enum PendingVmSplice {
+    ToPipe {
+        pipe_id: u64,
+        data: Vec<u8>,
+    },
+    FromPipe {
+        pipe_id: u64,
+        iovecs: Vec<(u64, usize)>,
+    },
+}
+
 /// Operação de pipe bloqueada, por tid lógico.
 #[derive(Debug)]
 enum PendingPipeOp {
@@ -578,15 +600,111 @@ const F_GET_SEALS: u64 = 1034;
 const MEMFD_CLOEXEC: u64 = 1;
 const MEMFD_ALLOW_SEALING: u64 = 2;
 
-/// Estado de um memfd: conteúdo/posição compartilhados entre dup/fork (o
-/// `Rc` garante que cópias da descrição aberta vejam os mesmos bytes) e
-/// selos (`F_ADD_SEALS`/`F_GET_SEALS`).
+/// Estado de um memfd: páginas físicas compartilhadas (`SharedPage`) com
+/// mapeamentos `MAP_SHARED` (visibilidade ao vivo entre mapeamentos/fork e
+/// leitura/escrita por fd), posição compartilhada e selos.
 #[derive(Debug)]
 struct MemfdState {
-    data: Vec<u8>,
+    pages: BTreeMap<u64, SharedPage>,
+    len: usize,
     pos: u64,
     seals: u32,
     allow_sealing: bool,
+}
+
+impl MemfdState {
+    fn new(allow_sealing: bool) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            len: 0,
+            pos: 0,
+            seals: 0,
+            allow_sealing,
+        }
+    }
+
+    /// Obtém/cria a página física do índice `page`.
+    fn page(&mut self, page: u64) -> SharedPage {
+        self.pages
+            .entry(page)
+            .or_insert_with(SharedPage::zeroed)
+            .clone()
+    }
+
+    fn read_at(&self, offset: usize, out: &mut [u8]) {
+        out.fill(0);
+        let n = out.len().min(self.len.saturating_sub(offset));
+        let mut done = 0usize;
+        while done < n {
+            let abs = offset + done;
+            let page_idx = (abs / PAGE_SIZE as usize) as u64;
+            let off = abs % PAGE_SIZE as usize;
+            let take = (PAGE_SIZE as usize - off).min(n - done);
+            if let Some(page) = self.pages.get(&page_idx) {
+                page.read_bytes(off, &mut out[done..done + take]);
+            }
+            done += take;
+        }
+    }
+
+    fn write_at(&mut self, offset: usize, data: &[u8]) {
+        let end = offset.saturating_add(data.len());
+        if end > self.len {
+            self.len = end;
+        }
+        let mut done = 0usize;
+        while done < data.len() {
+            let abs = offset + done;
+            let page_idx = (abs / PAGE_SIZE as usize) as u64;
+            let off = abs % PAGE_SIZE as usize;
+            let take = (PAGE_SIZE as usize - off).min(data.len() - done);
+            let page = self.page(page_idx);
+            page.write_bytes(off, &data[done..done + take]);
+            done += take;
+        }
+    }
+
+    fn zero_range(&mut self, start: usize, end: usize) {
+        let end = end.min(self.len);
+        if start >= end {
+            return;
+        }
+        let mut done = start;
+        while done < end {
+            let page_idx = (done / PAGE_SIZE as usize) as u64;
+            let off = done % PAGE_SIZE as usize;
+            let take = (PAGE_SIZE as usize - off).min(end - done);
+            if let Some(page) = self.pages.get(&page_idx) {
+                page.fill_range(off, off + take, 0);
+            }
+            done += take;
+        }
+    }
+
+    fn set_len(&mut self, new_len: usize) {
+        if new_len < self.len {
+            let first_drop = new_len.div_ceil(PAGE_SIZE as usize) as u64;
+            self.pages.retain(|&idx, _| idx < first_drop);
+            let tail_off = new_len % PAGE_SIZE as usize;
+            if tail_off != 0 {
+                if let Some(page) = self.pages.get(&((new_len / PAGE_SIZE as usize) as u64)) {
+                    page.fill_range(tail_off, PAGE_SIZE as usize, 0);
+                }
+            }
+        } else if new_len > self.len {
+            let old_len = self.len;
+            self.len = new_len;
+            self.zero_range(old_len, new_len);
+        }
+        self.len = new_len;
+    }
+
+    /// Páginas físicas para `mmap(MAP_SHARED)` cobrindo `[offset, offset+len)`.
+    fn mmap_pages(&mut self, offset: u64, len: u64) -> Vec<SharedPage> {
+        let start_page = offset / PAGE_SIZE;
+        let count = len.div_ceil(PAGE_SIZE);
+        (0..count).map(|i| self.page(start_page + i)).collect()
+    }
 }
 
 fn sealed_error() -> std::io::Error {
@@ -677,8 +795,11 @@ impl Default for FdTable {
 #[derive(Debug)]
 struct OpenFile {
     data: FileData,
+    /// Caminho host (usado por dirfd/resolve de arquivos reais).
     #[allow(dead_code)]
     path: PathBuf,
+    /// Caminho guest (`/system/lib64/libc.so`) para `/proc/self/fd` e maps.
+    guest_path: PathBuf,
     /// Flags de status (`O_NONBLOCK` etc.; modo de acesso nos 2 bits baixos).
     status_flags: u64,
     /// `FD_CLOEXEC`: fechado num `execve` bem-sucedido (por fd).
@@ -689,6 +810,7 @@ impl OpenFile {
     fn host(file: File, path: PathBuf) -> Self {
         Self {
             data: FileData::Host(file),
+            guest_path: path.clone(),
             path,
             status_flags: 0,
             cloexec: false,
@@ -698,6 +820,7 @@ impl OpenFile {
     fn mem(data: Vec<u8>, path: PathBuf) -> Self {
         Self {
             data: FileData::Mem { data, pos: 0 },
+            guest_path: path.clone(),
             path,
             status_flags: 0,
             cloexec: false,
@@ -707,6 +830,7 @@ impl OpenFile {
     fn dir(entries: Vec<(String, u8)>, path: PathBuf) -> Self {
         Self {
             data: FileData::Dir { entries, pos: 0 },
+            guest_path: path.clone(),
             path,
             status_flags: 0,
             cloexec: false,
@@ -716,6 +840,7 @@ impl OpenFile {
     fn zero() -> Self {
         Self {
             data: FileData::Zero,
+            guest_path: PathBuf::from("/dev/zero"),
             path: PathBuf::from("/dev/zero"),
             status_flags: 2,
             cloexec: false,
@@ -723,72 +848,88 @@ impl OpenFile {
     }
 
     fn memfd(state: Rc<RefCell<MemfdState>>, name: &str) -> Self {
+        let path = PathBuf::from(format!("/memfd:{name} (deleted)"));
         Self {
             data: FileData::Memfd { state },
-            path: PathBuf::from(format!("/memfd:{name} (deleted)")),
+            guest_path: path.clone(),
+            path,
             status_flags: 2,
             cloexec: false,
         }
     }
 
     fn console(fd: u64) -> Self {
+        let path = PathBuf::from(if fd == 0 { "/dev/stdin" } else { "/dev/stdout" });
         Self {
             data: FileData::Console { fd: fd as u8 },
-            path: PathBuf::from(if fd == 0 { "/dev/stdin" } else { "/dev/stdout" }),
+            guest_path: path.clone(),
+            path,
             status_flags: 2,
             cloexec: false,
         }
     }
 
     fn pipe(pipe_id: u64, write: bool, status_flags: u64) -> Self {
+        let path = PathBuf::from(if write { "pipe:[w]" } else { "pipe:[r]" });
         Self {
             data: FileData::Pipe { pipe_id, write },
-            path: PathBuf::from(if write { "pipe:[w]" } else { "pipe:[r]" }),
+            guest_path: path.clone(),
+            path,
             status_flags,
             cloexec: false,
         }
     }
 
     fn eventfd(id: u64, status_flags: u64) -> Self {
+        let path = PathBuf::from("anon_inode:[eventfd]");
         Self {
             data: FileData::Eventfd { id },
-            path: PathBuf::from("anon_inode:[eventfd]"),
+            guest_path: path.clone(),
+            path,
             status_flags,
             cloexec: false,
         }
     }
 
     fn signalfd(id: u64, status_flags: u64) -> Self {
+        let path = PathBuf::from("anon_inode:[signalfd]");
         Self {
             data: FileData::Signalfd { id },
-            path: PathBuf::from("anon_inode:[signalfd]"),
+            guest_path: path.clone(),
+            path,
             status_flags,
             cloexec: false,
         }
     }
 
     fn timerfd(id: u64, status_flags: u64) -> Self {
+        let path = PathBuf::from("anon_inode:[timerfd]");
         Self {
             data: FileData::Timerfd { id },
-            path: PathBuf::from("anon_inode:[timerfd]"),
+            guest_path: path.clone(),
+            path,
             status_flags,
             cloexec: false,
         }
     }
 
     fn epoll(id: u64) -> Self {
+        let path = PathBuf::from("anon_inode:[eventpoll]");
         Self {
             data: FileData::Epoll { id },
-            path: PathBuf::from("anon_inode:[eventpoll]"),
+            guest_path: path.clone(),
+            path,
             status_flags: 2,
             cloexec: false,
         }
     }
 
     fn socket(id: u64, status_flags: u64) -> Self {
+        let path = PathBuf::from("socket:[unix]");
         Self {
             data: FileData::Socket { id },
-            path: PathBuf::from("socket:[unix]"),
+            guest_path: path.clone(),
+            path,
             status_flags,
             cloexec: false,
         }
@@ -829,14 +970,14 @@ impl OpenFile {
             FileData::Memfd { state } => {
                 let mut st = state.borrow_mut();
                 let start = offset.unwrap_or(st.pos) as usize;
-                if start >= st.data.len() {
+                if start >= st.len {
                     if offset.is_none() {
-                        st.pos = st.data.len() as u64;
+                        st.pos = st.len as u64;
                     }
                     return Ok(0);
                 }
-                let n = out.len().min(st.data.len() - start);
-                out[..n].copy_from_slice(&st.data[start..start + n]);
+                let n = out.len().min(st.len - start);
+                st.read_at(start, &mut out[..n]);
                 if offset.is_none() {
                     st.pos = (start + n) as u64;
                 }
@@ -884,16 +1025,13 @@ impl OpenFile {
                     return Err(sealed_error());
                 }
                 if append {
-                    st.pos = st.data.len() as u64;
+                    st.pos = st.len as u64;
                 }
                 let start = st.pos as usize;
-                if start.saturating_add(buf.len()) > st.data.len() && st.seals & F_SEAL_GROW != 0 {
+                if start.saturating_add(buf.len()) > st.len && st.seals & F_SEAL_GROW != 0 {
                     return Err(sealed_error());
                 }
-                if start + buf.len() > st.data.len() {
-                    st.data.resize(start + buf.len(), 0);
-                }
-                st.data[start..start + buf.len()].copy_from_slice(buf);
+                st.write_at(start, buf);
                 st.pos = (start + buf.len()) as u64;
                 Ok(buf.len())
             }
@@ -920,13 +1058,13 @@ impl OpenFile {
             FileData::Memfd { state } => {
                 let mut st = state.borrow_mut();
                 let new_len = len as usize;
-                if new_len < st.data.len() && st.seals & F_SEAL_SHRINK != 0 {
+                if new_len < st.len && st.seals & F_SEAL_SHRINK != 0 {
                     return Err(sealed_error());
                 }
-                if new_len > st.data.len() && st.seals & F_SEAL_GROW != 0 {
+                if new_len > st.len && st.seals & F_SEAL_GROW != 0 {
                     return Err(sealed_error());
                 }
-                st.data.resize(new_len, 0);
+                st.set_len(new_len);
                 Ok(())
             }
             _ => Err(std::io::Error::new(
@@ -973,14 +1111,14 @@ impl OpenFile {
             FileData::Memfd { state } => {
                 let mut st = state.borrow_mut();
                 let start = explicit.unwrap_or(st.pos) as usize;
-                if start >= st.data.len() {
+                if start >= st.len {
                     if explicit.is_none() {
-                        st.pos = st.data.len() as u64;
+                        st.pos = st.len as u64;
                     }
                     return Ok(0);
                 }
-                let n = buf.len().min(st.data.len() - start);
-                buf[..n].copy_from_slice(&st.data[start..start + n]);
+                let n = buf.len().min(st.len - start);
+                st.read_at(start, &mut buf[..n]);
                 if explicit.is_none() {
                     st.pos = (start + n) as u64;
                 }
@@ -1053,28 +1191,24 @@ impl OpenFile {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
                 })?;
                 if punch {
-                    let a = (offset as usize).min(st.data.len());
-                    let b = end_u.min(st.data.len());
-                    if a < b {
-                        st.data[a..b].fill(0);
-                    }
+                    let a = (offset as usize).min(st.len);
+                    let b = end_u.min(st.len);
+                    st.zero_range(a, b);
                 } else if zero {
-                    if !keep_size && end_u > st.data.len() {
+                    if !keep_size && end_u > st.len {
                         if st.seals & F_SEAL_GROW != 0 {
                             return Err(sealed_error());
                         }
-                        st.data.resize(end_u, 0);
+                        st.set_len(end_u);
                     }
-                    let a = (offset as usize).min(st.data.len());
-                    let b = end_u.min(st.data.len());
-                    if a < b {
-                        st.data[a..b].fill(0);
-                    }
-                } else if !keep_size && end_u > st.data.len() {
+                    let a = (offset as usize).min(st.len);
+                    let b = end_u.min(st.len);
+                    st.zero_range(a, b);
+                } else if !keep_size && end_u > st.len {
                     if st.seals & F_SEAL_GROW != 0 {
                         return Err(sealed_error());
                     }
-                    st.data.resize(end_u, 0);
+                    st.set_len(end_u);
                 }
                 Ok(())
             }
@@ -1124,7 +1258,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
-            FileData::Memfd { state } => Ok(state.borrow().data.len() as u64),
+            FileData::Memfd { state } => Ok(state.borrow().len as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
             FileData::Zero
             | FileData::Console { .. }
@@ -1194,6 +1328,7 @@ impl OpenFile {
         Ok(OpenFile {
             data,
             path: self.path.clone(),
+            guest_path: self.guest_path.clone(),
             status_flags: self.status_flags,
             cloexec: self.cloexec,
         })
@@ -1213,7 +1348,7 @@ impl OpenFile {
                 true
             }
             FileData::Memfd { state } => {
-                fill_stat_raw(state.borrow().data.len() as u64, false, out);
+                fill_stat_raw(state.borrow().len as u64, false, out);
                 true
             }
             FileData::Dir { .. } => {
@@ -1266,22 +1401,22 @@ pub struct CloneRequest {
 /// Estado de memória virtual de um processo: arenas de alocação (`brk`,
 /// `mmap`/`mremap`) e reservas `PROT_NONE` ainda sem páginas materiais.
 /// Cada processo forkado tem o seu (o filho herda uma cópia no fork).
-/// Região mmap(MAP_SHARED) de um memfd: escritas nas páginas guest são
-/// sincronizadas de volta ao `MemfdState` em msync/munmap (e no mremap).
-#[derive(Debug, Clone)]
-struct SharedMap {
-    addr: u64,
-    len: u64,
-    state: Rc<RefCell<MemfdState>>,
-    file_offset: u64,
-}
-
 /// Região de um mapeamento de arquivo de propriedades (`/dev/__properties__/
 /// <contexto>`): patched ao vivo quando o property service atualiza o store.
 #[derive(Debug, Clone, Copy)]
 struct PropMap {
     addr: u64,
     len: u64,
+}
+
+/// Nome de arquivo de um mapeamento (`/proc/self/maps` coerente): cobre
+/// `[addr, addr+len)` a partir de `offset` do arquivo `path`.
+#[derive(Debug, Clone)]
+struct MapName {
+    addr: u64,
+    len: u64,
+    offset: u64,
+    path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1291,8 +1426,8 @@ struct ProcMm {
     reservations: Vec<(u64, u64)>,
     reserve_next: u64,
     huge_next: u64,
-    shared_maps: Vec<SharedMap>,
     prop_maps: Vec<PropMap>,
+    map_names: Vec<MapName>,
 }
 
 impl Default for ProcMm {
@@ -1303,8 +1438,8 @@ impl Default for ProcMm {
             reservations: Vec::new(),
             reserve_next: RESERVE_START,
             huge_next: HUGE_START,
-            shared_maps: Vec::new(),
             prop_maps: Vec::new(),
+            map_names: Vec::new(),
         }
     }
 }
@@ -1466,6 +1601,10 @@ pub struct MinimalKernel {
     pending_pipe_ops: BTreeMap<u64, PendingPipeOp>,
     /// `splice` bloqueados por tid lógico (fonte vazia / destino cheio).
     pending_splices: BTreeMap<u64, PendingSplice>,
+    /// `tee` bloqueados (origem vazia / destino cheio).
+    pending_tees: BTreeMap<u64, PendingTee>,
+    /// `vmsplice` bloqueados (pipe cheio na escrita / vazio na leitura).
+    pending_vmsplices: BTreeMap<u64, PendingVmSplice>,
     /// eventfds (`eventfd2`): id -> estado.
     eventfds: BTreeMap<u64, EventfdState>,
     next_eventfd_id: u64,
@@ -1496,8 +1635,9 @@ pub struct MinimalKernel {
     pending_accept_ops: BTreeMap<u64, PendingAccept>,
     /// Nome de thread (`prctl(PR_SET_NAME)`), por tid lógico; padrão "probe".
     thread_names: BTreeMap<u64, String>,
-    /// Controle pendente por canal (fds enviados via `SCM_RIGHTS` em sendmsg).
-    ancillary: BTreeMap<u64, VecDeque<(u64, Vec<i32>)>>,
+    /// Controle pendente por canal (fds já clonados/ref-contados no envio
+    /// via `SCM_RIGHTS`, independentes do fechamento/remoção pelo remetente).
+    ancillary: BTreeMap<u64, VecDeque<Vec<OpenFile>>>,
     /// Máscara de criação de arquivos (`umask`).
     umask: u32,
     /// Diretório de trabalho atual (virtual).
@@ -1572,33 +1712,60 @@ fn read_guest_u64(memory: &GuestMemory, addr: u64) -> Result<u64, hyperbridge_me
 
 /// Gera o texto de `/proc/self/maps` a partir das páginas materiais do
 /// `GuestMemory` (agrupa páginas contíguas com a mesma proteção).
-fn build_proc_maps(memory: &GuestMemory) -> String {
+fn build_proc_maps(memory: &GuestMemory, map_names: &[MapName]) -> String {
     let mut out = String::new();
-    let mut cur: Option<(u64, u64, PageProtection)> = None;
+    let label_for = |addr: u64| -> Option<(String, u64)> {
+        map_names
+            .iter()
+            .find(|m| addr >= m.addr && addr < m.addr.saturating_add(m.len))
+            .map(|m| (m.path.clone(), m.offset + (addr - m.addr)))
+    };
+    type MapsRun = (u64, u64, PageProtection, Option<(String, u64)>);
+    let mut cur: Option<MapsRun> = None;
     for (addr, _ptr, prot) in memory.iter_pages() {
-        match cur {
-            Some((start, end, p)) if p == prot && end == addr => {
-                cur = Some((start, addr + PAGE_SIZE, p));
+        let label = label_for(addr);
+        match cur.take() {
+            Some((start, end, p, l))
+                if p == prot
+                    && end == addr
+                    && l.as_ref().map(|x| x.0.as_str()) == label.as_ref().map(|x| x.0.as_str())
+                    && match (&l, &label) {
+                        (Some(a), Some(b)) => b.1 == a.1 + PAGE_SIZE,
+                        (None, None) => true,
+                        _ => false,
+                    } =>
+            {
+                cur = Some((start, addr + PAGE_SIZE, p, l));
             }
-            Some((start, end, p)) => {
-                push_maps_line(&mut out, start, end, p);
-                cur = Some((addr, addr + PAGE_SIZE, prot));
+            Some((start, end, p, l)) => {
+                push_maps_line(&mut out, start, end, p, l.as_ref());
+                cur = Some((addr, addr + PAGE_SIZE, prot, label));
             }
-            None => cur = Some((addr, addr + PAGE_SIZE, prot)),
+            None => cur = Some((addr, addr + PAGE_SIZE, prot, label)),
         }
     }
-    if let Some((start, end, p)) = cur {
-        push_maps_line(&mut out, start, end, p);
+    if let Some((start, end, p, l)) = cur {
+        push_maps_line(&mut out, start, end, p, l.as_ref());
     }
     out
 }
 
-fn push_maps_line(out: &mut String, start: u64, end: u64, p: PageProtection) {
+fn push_maps_line(
+    out: &mut String,
+    start: u64,
+    end: u64,
+    p: PageProtection,
+    label: Option<&(String, u64)>,
+) {
     let r = if p.read { 'r' } else { '-' };
     let w = if p.write { 'w' } else { '-' };
     let x = if p.exec { 'x' } else { '-' };
+    let (offset, path) = match label {
+        Some((path, off)) => (*off, path.as_str()),
+        None => (0, ""),
+    };
     out.push_str(&format!(
-        "{start:08x}-{end:08x} {r}{w}{x}p 00000000 00:00 0 \n"
+        "{start:08x}-{end:08x} {r}{w}{x}p {offset:08x} 00:00 0 {path}\n"
     ));
 }
 
@@ -2130,6 +2297,8 @@ impl MinimalKernel {
             next_pipe_id: 1,
             pending_pipe_ops: BTreeMap::new(),
             pending_splices: BTreeMap::new(),
+            pending_tees: BTreeMap::new(),
+            pending_vmsplices: BTreeMap::new(),
             eventfds: BTreeMap::new(),
             next_eventfd_id: 1,
             pending_eventfd_ops: BTreeMap::new(),
@@ -2747,6 +2916,16 @@ impl MinimalKernel {
         let fd = self.next_fd;
         self.next_fd += 1;
         let mut of = OpenFile::host(file, host_path);
+        of.guest_path = if path.starts_with('/') {
+            PathBuf::from(&path)
+        } else {
+            let mut g = self.cwd.clone();
+            if !g.ends_with('/') {
+                g.push('/');
+            }
+            g.push_str(&path);
+            PathBuf::from(g)
+        };
         of.status_flags = status;
         of.cloexec = cloexec;
         self.files.insert(fd, of);
@@ -3007,7 +3186,7 @@ impl MinimalKernel {
             let first = a[0] & !PAGE_MASK;
             let end = (a[0].saturating_add(a[1]) + PAGE_MASK) & !PAGE_MASK;
             let pid = self.active_pid;
-            self.sync_shared_region(pid, first, end, false, memory);
+            let _ = (pid, first, end);
         }
         ok(0)
     }
@@ -3188,9 +3367,9 @@ impl MinimalKernel {
         }
     }
 
-    /// Libera a descrição `of` associada ao fd `fd` do processo `owner_pid`
-    /// (decrementa refs de pipe/socket/epoll e tira o fd dos epolls do dono).
-    fn release_open_file(&mut self, fd: u64, of: OpenFile, owner_pid: u64) {
+    /// Solta as referências de um fd clonado (descrição interna), sem
+    /// remover interesse de epoll de um fd de usuário.
+    fn release_open_file_refs(&mut self, of: OpenFile) {
         match of.data {
             FileData::Pipe { pipe_id, write } => self.pipe_close_end(pipe_id, write),
             FileData::Epoll { id } => {
@@ -3229,6 +3408,45 @@ impl MinimalKernel {
             FileData::Socket { id } => self.socket_close(id),
             _ => {}
         }
+    }
+
+    /// Descarta o controle `SCM_RIGHTS` pendente de um canal fechado.
+    fn drop_ancillary_channel(&mut self, chan: u64) {
+        if let Some(q) = self.ancillary.remove(&chan) {
+            for files in q {
+                for of in files {
+                    self.release_open_file_refs(of);
+                }
+            }
+        }
+    }
+
+    /// Clona os fds do processo ativo para uma mensagem `SCM_RIGHTS`,
+    /// incrementando refs de pipe/socket/etc já no envio.
+    fn clone_sent_fds(&mut self, fds: &[i32]) -> Result<Vec<OpenFile>, u64> {
+        let mut files = Vec::with_capacity(fds.len());
+        for &fd in fds {
+            if fd < 0 {
+                return Err(EBADF);
+            }
+            let Some(of) = self.files.get(&(fd as u64)) else {
+                return Err(EBADF);
+            };
+            let Ok(clone) = of.try_clone() else {
+                return Err(EIO);
+            };
+            files.push(clone);
+        }
+        for of in &files {
+            self.note_dup(of);
+        }
+        Ok(files)
+    }
+
+    /// Libera a descrição `of` associada ao fd `fd` do processo `owner_pid`
+    /// (decrementa refs de pipe/socket/epoll e tira o fd dos epolls do dono).
+    fn release_open_file(&mut self, fd: u64, of: OpenFile, owner_pid: u64) {
+        self.release_open_file_refs(of);
         for e in self.epolls.values_mut() {
             if e.owner_pid == owner_pid {
                 e.items.remove(&fd);
@@ -3435,6 +3653,7 @@ impl MinimalKernel {
         }
         if writers == 0 && readers == 0 {
             self.pipes.remove(&pipe_id);
+            self.drop_ancillary_channel(pipe_id);
         }
     }
 
@@ -3628,19 +3847,10 @@ impl MinimalKernel {
             .ancillary
             .get_mut(&target.chan)
             .and_then(|q| q.pop_front());
-        if let Some((sender_pid, fds)) = sent {
+        if let Some(files) = sent {
             let recv_pid = self.pid_of(target.logical);
             let mut newfds: Vec<i32> = Vec::new();
-            for sent_fd in fds {
-                let clone = self.with_process(sender_pid, |k| {
-                    let of = k.files.get(&(sent_fd as u64))?;
-                    let c = of.try_clone().ok()?;
-                    k.note_dup(&c);
-                    Some(c)
-                });
-                let Some(mut clone) = clone else {
-                    continue;
-                };
+            for mut clone in files {
                 let nfd = self.with_process(recv_pid, move |k| {
                     let nfd = k.next_fd;
                     k.next_fd += 1;
@@ -3786,27 +3996,34 @@ impl MinimalKernel {
                     if len + 4 > PIPE_CAP {
                         return err(EMSGSIZE);
                     }
-                    let Some(p) = self.pipes.get_mut(&rx) else {
-                        return err(ECONNREFUSED);
+                    let (readers, space) = match self.pipes.get(&rx) {
+                        Some(p) => (p.readers, PIPE_CAP.saturating_sub(p.buf.len())),
+                        None => return err(ECONNREFUSED),
                     };
-                    if p.readers == 0 {
+                    if readers == 0 {
                         return err(ECONNREFUSED);
                     }
-                    if len + 4 > PIPE_CAP.saturating_sub(p.buf.len()) {
+                    if len + 4 > space {
                         return err(EAGAIN);
                     }
-                    for b in (len as u32).to_le_bytes() {
-                        p.buf.push_back(b);
+                    let files = if !sent_fds.is_empty() {
+                        match self.clone_sent_fds(&sent_fds) {
+                            Ok(f) => Some(f),
+                            Err(e) => return err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(p) = self.pipes.get_mut(&rx) {
+                        for b in (len as u32).to_le_bytes() {
+                            p.buf.push_back(b);
+                        }
+                        for &b in &data {
+                            p.buf.push_back(b);
+                        }
                     }
-                    for &b in &data {
-                        p.buf.push_back(b);
-                    }
-                    if !sent_fds.is_empty() {
-                        let sender = self.active_pid;
-                        self.ancillary
-                            .entry(rx)
-                            .or_default()
-                            .push_back((sender, sent_fds));
+                    if let Some(files) = files {
+                        self.ancillary.entry(rx).or_default().push_back(files);
                     }
                     self.pipe_serve_readers(rx, self.logical_tid(thread_id), memory);
                     self.notify_pollers(memory);
@@ -3817,12 +4034,16 @@ impl MinimalKernel {
             }
         }
         let tx = self.sockets.get(&id).map(|s| s.tx_pipe).unwrap_or(0);
-        let pushed = if !sent_fds.is_empty() && tx != 0 {
-            let sender = self.active_pid;
-            self.ancillary
-                .entry(tx)
-                .or_default()
-                .push_back((sender, sent_fds.clone()));
+        let sent_files = if !sent_fds.is_empty() && tx != 0 {
+            match self.clone_sent_fds(&sent_fds) {
+                Ok(files) => Some(files),
+                Err(e) => return err(e),
+            }
+        } else {
+            None
+        };
+        let pushed = if let Some(files) = sent_files {
+            self.ancillary.entry(tx).or_default().push_back(files);
             true
         } else {
             false
@@ -3831,8 +4052,10 @@ impl MinimalKernel {
         if pushed {
             if let SyscallDisposition::Complete { return_value } = &d {
                 if (*return_value as i64) < 0 {
-                    if let Some(q) = self.ancillary.get_mut(&tx) {
-                        q.pop_back();
+                    if let Some(files) = self.ancillary.get_mut(&tx).and_then(|q| q.pop_back()) {
+                        for of in files {
+                            self.release_open_file_refs(of);
+                        }
                     }
                 }
             }
@@ -4225,36 +4448,109 @@ impl MinimalKernel {
             let ty = u16::from_le_bytes([data[off + 4], data[off + 5]]);
             let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
             let seq = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
-            if proto == 0 && (ty == 18 || ty == 22 || (flags & 0x300) != 0 && ty <= 26) {
-                if ty == 18 {
-                    let mut body = Vec::new();
-                    body.push(0u8); // family AF_UNSPEC
-                    body.push(0u8);
-                    body.extend(772u16.to_le_bytes()); // ARPHRD_LOOPBACK
-                    body.extend(1i32.to_le_bytes()); // ifindex
-                    body.extend(0x49u32.to_le_bytes()); // UP|LOOPBACK|RUNNING
-                    body.extend(0u32.to_le_bytes()); // change
-                    Self::nl_attr(&mut body, 3, b"lo\0"); // IFLA_IFNAME
-                    Self::nl_attr(&mut body, 4, &65536u32.to_le_bytes()); // IFLA_MTU
-                    replies.extend(Self::nl_msg(16, 2, seq, &body)); // RTM_NEWLINK
-                } else if ty == 22 {
-                    let mut body = vec![2u8, 8, 0, 254]; // AF_INET, /8, flags, scope host
-                    body.extend(1u32.to_le_bytes());
-                    Self::nl_attr(&mut body, 1, &[127, 0, 0, 1]); // IFA_ADDRESS
-                    Self::nl_attr(&mut body, 2, &[127, 0, 0, 1]); // IFA_LOCAL
-                    Self::nl_attr(&mut body, 3, b"lo\0");
-                    replies.extend(Self::nl_msg(20, 2, seq, &body)); // RTM_NEWADDR
-                    let mut b6 = vec![10u8, 128, 0, 254]; // AF_INET6, /128, flags, scope host
-                    b6.extend(1u32.to_le_bytes());
-                    let mut ip6 = [0u8; 16];
-                    ip6[15] = 1;
-                    Self::nl_attr(&mut b6, 1, &ip6);
-                    Self::nl_attr(&mut b6, 2, &ip6);
-                    Self::nl_attr(&mut b6, 3, b"lo\0");
-                    replies.extend(Self::nl_msg(20, 2, seq, &b6));
+            if proto == 0 && matches!(ty, 18 | 22 | 26 | 30) {
+                let family = if mlen > 16 { data[off + 16] } else { 0 };
+                match ty {
+                    18 => {
+                        let mut body = Vec::new();
+                        body.push(0u8); // family AF_UNSPEC
+                        body.push(0u8);
+                        body.extend(772u16.to_le_bytes()); // ARPHRD_LOOPBACK
+                        body.extend(1i32.to_le_bytes()); // ifindex
+                        body.extend(0x49u32.to_le_bytes()); // UP|LOOPBACK|RUNNING
+                        body.extend(0u32.to_le_bytes()); // change
+                        Self::nl_attr(&mut body, 3, b"lo\0"); // IFLA_IFNAME
+                        Self::nl_attr(&mut body, 4, &65536u32.to_le_bytes()); // IFLA_MTU
+                        replies.extend(Self::nl_msg(16, 2, seq, &body)); // RTM_NEWLINK
+                        replies.extend(Self::nl_msg(3, 2, seq, &0u32.to_le_bytes()));
+                    }
+                    22 => {
+                        let mut body = vec![2u8, 8, 0, 254]; // AF_INET, /8, flags, scope host
+                        body.extend(1u32.to_le_bytes());
+                        Self::nl_attr(&mut body, 1, &[127, 0, 0, 1]); // IFA_ADDRESS
+                        Self::nl_attr(&mut body, 2, &[127, 0, 0, 1]); // IFA_LOCAL
+                        Self::nl_attr(&mut body, 3, b"lo\0");
+                        replies.extend(Self::nl_msg(20, 2, seq, &body)); // RTM_NEWADDR
+                        let mut b6 = vec![10u8, 128, 0, 254]; // AF_INET6, /128, flags, scope host
+                        b6.extend(1u32.to_le_bytes());
+                        let mut ip6 = [0u8; 16];
+                        ip6[15] = 1;
+                        Self::nl_attr(&mut b6, 1, &ip6);
+                        Self::nl_attr(&mut b6, 2, &ip6);
+                        Self::nl_attr(&mut b6, 3, b"lo\0");
+                        replies.extend(Self::nl_msg(20, 2, seq, &b6));
+                        replies.extend(Self::nl_msg(3, 2, seq, &0u32.to_le_bytes()));
+                    }
+                    26 | 30 => {
+                        if ty == 26 {
+                            if family == 0 || family == 2 {
+                                // 127.0.0.0/8 dev lo scope link (tabela main).
+                                let mut b = vec![2u8, 8, 0, 0, 254, 2, 253, 1];
+                                b.extend(0u32.to_le_bytes());
+                                Self::nl_attr(&mut b, 1, &[127, 0, 0, 0]); // RTA_DST
+                                Self::nl_attr(&mut b, 4, &1u32.to_le_bytes()); // RTA_OIF
+                                Self::nl_attr(&mut b, 7, &[127, 0, 0, 1]); // RTA_PREFSRC
+                                Self::nl_attr(&mut b, 15, &254u32.to_le_bytes()); // RTA_TABLE
+                                replies.extend(Self::nl_msg(24, 2, seq, &b)); // RTM_NEWROUTE
+                                                                              // 127.0.0.0/8 local proto kernel scope host.
+                                let mut b2 = vec![2u8, 8, 0, 0, 255, 2, 254, 2];
+                                b2.extend(0u32.to_le_bytes());
+                                Self::nl_attr(&mut b2, 1, &[127, 0, 0, 0]);
+                                Self::nl_attr(&mut b2, 4, &1u32.to_le_bytes());
+                                Self::nl_attr(&mut b2, 7, &[127, 0, 0, 1]);
+                                Self::nl_attr(&mut b2, 15, &255u32.to_le_bytes());
+                                replies.extend(Self::nl_msg(24, 2, seq, &b2));
+                                // 127.0.0.1/32 local host route.
+                                let mut b3 = vec![2u8, 32, 0, 0, 255, 2, 254, 2];
+                                b3.extend(0u32.to_le_bytes());
+                                Self::nl_attr(&mut b3, 1, &[127, 0, 0, 1]);
+                                Self::nl_attr(&mut b3, 4, &1u32.to_le_bytes());
+                                Self::nl_attr(&mut b3, 7, &[127, 0, 0, 1]);
+                                Self::nl_attr(&mut b3, 15, &255u32.to_le_bytes());
+                                replies.extend(Self::nl_msg(24, 2, seq, &b3));
+                            }
+                            if family == 0 || family == 10 {
+                                // ::1/128 local.
+                                let mut b6 = vec![10u8, 128, 0, 0, 255, 2, 254, 2];
+                                b6.extend(0u32.to_le_bytes());
+                                let mut ip6 = [0u8; 16];
+                                ip6[15] = 1;
+                                Self::nl_attr(&mut b6, 1, &ip6);
+                                Self::nl_attr(&mut b6, 4, &1u32.to_le_bytes());
+                                Self::nl_attr(&mut b6, 7, &ip6);
+                                Self::nl_attr(&mut b6, 15, &255u32.to_le_bytes());
+                                replies.extend(Self::nl_msg(24, 2, seq, &b6));
+                            }
+                        } else if ty == 30 {
+                            if family == 0 || family == 2 {
+                                let mut body = vec![2u8, 0, 0, 0];
+                                body.extend(1i32.to_le_bytes()); // ifindex
+                                body.extend(0x80u16.to_le_bytes()); // NUD_PERMANENT
+                                body.push(0); // flags
+                                body.push(1); // RTN_UNICAST
+                                Self::nl_attr(&mut body, 1, &[127, 0, 0, 1]); // NDA_DST
+                                Self::nl_attr(&mut body, 2, &[0u8; 6]); // NDA_LLADDR
+                                replies.extend(Self::nl_msg(28, 2, seq, &body));
+                                // RTM_NEWNEIGH
+                            }
+                            if family == 0 || family == 10 {
+                                let mut body = vec![10u8, 0, 0, 0];
+                                body.extend(1i32.to_le_bytes());
+                                body.extend(0x80u16.to_le_bytes());
+                                body.push(0);
+                                body.push(1);
+                                let mut ip6 = [0u8; 16];
+                                ip6[15] = 1;
+                                Self::nl_attr(&mut body, 1, &ip6);
+                                Self::nl_attr(&mut body, 2, &[0u8; 6]);
+                                replies.extend(Self::nl_msg(28, 2, seq, &body));
+                            }
+                        }
+                        replies.extend(Self::nl_msg(3, 2, seq, &0u32.to_le_bytes()));
+                    }
+                    _ => {}
                 }
-                replies.extend(Self::nl_msg(3, 2, seq, &0u32.to_le_bytes()));
-            } else if (ty == 18 || ty == 22) && proto != 0 {
+            } else if matches!(ty, 18 | 22 | 26 | 30) && proto != 0 {
                 // protocolo não roteado: nada
             } else if flags & 4 != 0 {
                 // NLM_F_ACK genérico: erro 0.
@@ -5214,6 +5510,7 @@ impl MinimalKernel {
             self.pipe_close_end(st.tx_pipe, true);
         }
         if st.rx_owned && st.rx_pipe != 0 {
+            self.drop_ancillary_channel(st.rx_pipe);
             if st.logdr_client || st.netlink {
                 if let Some(p) = self.pipes.get_mut(&st.rx_pipe) {
                     p.writers = 0;
@@ -5990,12 +6287,9 @@ impl MinimalKernel {
         let Some(name) = read_c_string(memory, name_ptr, 256) else {
             return err(EFAULT);
         };
-        let state = Rc::new(RefCell::new(MemfdState {
-            data: Vec::new(),
-            pos: 0,
-            seals: 0,
-            allow_sealing: flags & MEMFD_ALLOW_SEALING != 0,
-        }));
+        let state = Rc::new(RefCell::new(MemfdState::new(
+            flags & MEMFD_ALLOW_SEALING != 0,
+        )));
         let fd = self.next_fd;
         self.next_fd += 1;
         let mut of = OpenFile::memfd(state, &name);
@@ -6056,13 +6350,10 @@ impl MinimalKernel {
                 let Some(end) = off.checked_add(len) else {
                     return err(EINVAL);
                 };
-                if end > st.data.len() {
-                    if st.seals & F_SEAL_GROW != 0 {
-                        return err(EPERM);
-                    }
-                    st.data.resize(end, 0);
+                if end > st.len && st.seals & F_SEAL_GROW != 0 {
+                    return err(EPERM);
                 }
-                st.data[off..end].copy_from_slice(&data);
+                st.write_at(off, &data);
                 ok(len as u64)
             }
             FileData::Zero => ok(len as u64),
@@ -6074,7 +6365,13 @@ impl MinimalKernel {
     /// para arquivo/memfd/pipe/socket/console, respeitando offset opcional.
     /// `vmsplice(fd, iov, nr_segs, flags)`: transfere entre iovecs do guest
     /// e uma ponta de pipe (escrita: iovecs → pipe; leitura: pipe → iovecs).
-    fn vmsplice(&mut self, fd: u64, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+    fn vmsplice(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         let (iov_ptr, nr_segs, flags) = (a[1], a[2], a[3]);
         if flags & !0x7 != 0 {
             return err(EINVAL);
@@ -6104,7 +6401,37 @@ impl MinimalKernel {
                 .map(|p| PIPE_CAP.saturating_sub(p.buf.len()))
                 .unwrap_or(0);
             if avail == 0 {
-                return err(EAGAIN);
+                if flags & 2 != 0 {
+                    return err(EAGAIN);
+                }
+                let mut captured = Vec::new();
+                let mut budget = PIPE_CAP;
+                for (ptr, len) in iovecs {
+                    if budget == 0 {
+                        break;
+                    }
+                    if len == 0 {
+                        continue;
+                    }
+                    let take = len.min(budget);
+                    let mut buf = vec![0u8; take];
+                    if read_guest(memory, ptr, &mut buf).is_err() {
+                        return err(EFAULT);
+                    }
+                    captured.extend_from_slice(&buf);
+                    budget -= take;
+                }
+                let logical = self.logical_tid(thread_id);
+                self.pending_vmsplices.insert(
+                    logical,
+                    PendingVmSplice::ToPipe {
+                        pipe_id,
+                        data: captured,
+                    },
+                );
+                return SyscallDisposition::Block {
+                    token: PendingOpId::from_raw(logical),
+                };
             }
             let mut budget = avail;
             let mut total = 0usize;
@@ -6132,11 +6459,23 @@ impl MinimalKernel {
             }
             ok(total as u64)
         } else {
-            let Some(p) = self.pipes.get(&pipe_id) else {
-                return err(EBADF);
+            let (empty, eof) = match self.pipes.get(&pipe_id) {
+                Some(p) => (p.buf.is_empty(), p.writers == 0),
+                None => return err(EBADF),
             };
-            if p.buf.is_empty() {
-                return if p.writers == 0 { ok(0) } else { err(EAGAIN) };
+            if empty {
+                if eof {
+                    return ok(0);
+                }
+                if flags & 2 != 0 {
+                    return err(EAGAIN);
+                }
+                let logical = self.logical_tid(thread_id);
+                self.pending_vmsplices
+                    .insert(logical, PendingVmSplice::FromPipe { pipe_id, iovecs });
+                return SyscallDisposition::Block {
+                    token: PendingOpId::from_raw(logical),
+                };
             }
             let mut total = 0usize;
             for (ptr, len) in iovecs {
@@ -6165,6 +6504,173 @@ impl MinimalKernel {
                 self.notify_pollers(memory);
             }
             ok(total as u64)
+        }
+    }
+
+    /// Reavalia `tee`/`vmsplice` bloqueados após mudanças em pipes.
+    fn serve_pending_tee_vmsplice(&mut self, memory: &mut GuestMemory) {
+        if !self.pending_tees.is_empty() {
+            let logics: Vec<u64> = self.pending_tees.keys().copied().collect();
+            for logical in logics {
+                let Some(op) = self.pending_tees.get(&logical).cloned() else {
+                    continue;
+                };
+                let pid = self.pid_of(logical);
+                let outcome =
+                    self.with_process(pid, |k| k.try_finish_pending_tee(logical, &op, memory));
+                if let Some(rv) = outcome {
+                    self.pending_tees.remove(&logical);
+                    self.wake_with_x0(logical, rv);
+                }
+            }
+        }
+        if !self.pending_vmsplices.is_empty() {
+            let caller_pid = self.active_pid;
+            let logics: Vec<u64> = self.pending_vmsplices.keys().copied().collect();
+            for logical in logics {
+                let Some(op) = self.pending_vmsplices.get(&logical).cloned() else {
+                    continue;
+                };
+                let pid = self.pid_of(logical);
+                let outcome = self.with_process(pid, |k| {
+                    k.try_finish_pending_vmsplice(logical, &op, caller_pid, memory)
+                });
+                if let Some(rv) = outcome {
+                    self.pending_vmsplices.remove(&logical);
+                    self.wake_with_x0(logical, rv);
+                }
+            }
+        }
+    }
+
+    fn try_finish_pending_tee(
+        &mut self,
+        logical: u64,
+        op: &PendingTee,
+        memory: &mut GuestMemory,
+    ) -> Option<i64> {
+        let in_pipe = match self.files.get(&op.fd_in).map(|o| &o.data) {
+            Some(FileData::Pipe {
+                pipe_id,
+                write: false,
+            }) => *pipe_id,
+            _ => return Some(-(EBADF as i64)),
+        };
+        let out_pipe = match self.files.get(&op.fd_out).map(|o| &o.data) {
+            Some(FileData::Pipe {
+                pipe_id,
+                write: true,
+            }) => *pipe_id,
+            _ => return Some(-(EBADF as i64)),
+        };
+        let (empty, eof) = match self.pipes.get(&in_pipe) {
+            Some(p) => (p.buf.is_empty(), p.writers == 0),
+            None => return Some(-(EBADF as i64)),
+        };
+        if empty {
+            if eof {
+                return Some(0);
+            }
+            return None;
+        }
+        let avail = match self.pipes.get(&out_pipe) {
+            Some(p) => PIPE_CAP.saturating_sub(p.buf.len()),
+            None => return Some(-(EBADF as i64)),
+        };
+        if avail == 0 {
+            return None;
+        }
+        let max = op.len.min(PIPE_CAP);
+        let n = {
+            let Some(src) = self.pipes.get(&in_pipe) else {
+                return Some(-(EBADF as i64));
+            };
+            max.min(src.buf.len()).min(avail)
+        };
+        let bytes: Vec<u8> = match self.pipes.get(&in_pipe) {
+            Some(src) => (0..n).map(|i| src.buf[i]).collect(),
+            None => return Some(-(EBADF as i64)),
+        };
+        if let Some(dst) = self.pipes.get_mut(&out_pipe) {
+            dst.buf.extend(bytes);
+        } else {
+            return Some(-(EBADF as i64));
+        }
+        self.pipe_serve_readers(out_pipe, logical, memory);
+        Some(n as i64)
+    }
+
+    fn try_finish_pending_vmsplice(
+        &mut self,
+        logical: u64,
+        op: &PendingVmSplice,
+        caller_pid: u64,
+        memory: &mut GuestMemory,
+    ) -> Option<i64> {
+        match op {
+            PendingVmSplice::ToPipe { pipe_id, data } => {
+                let Some(p) = self.pipes.get(pipe_id) else {
+                    return Some(-(EBADF as i64));
+                };
+                let avail = PIPE_CAP.saturating_sub(p.buf.len());
+                if avail == 0 {
+                    return None;
+                }
+                if data.is_empty() {
+                    return Some(0);
+                }
+                let take = avail.min(data.len());
+                if let Some(p) = self.pipes.get_mut(pipe_id) {
+                    p.buf.extend(data[..take].iter().copied());
+                } else {
+                    return Some(-(EBADF as i64));
+                }
+                self.pipe_serve_readers(*pipe_id, logical, memory);
+                Some(take as i64)
+            }
+            PendingVmSplice::FromPipe { pipe_id, iovecs } => {
+                let (empty, eof) = match self.pipes.get(pipe_id) {
+                    Some(p) => (p.buf.is_empty(), p.writers == 0),
+                    None => return Some(-(EBADF as i64)),
+                };
+                if empty {
+                    if eof {
+                        return Some(0);
+                    }
+                    return None;
+                }
+                let same_proc = self.pid_of(logical) == caller_pid;
+                let mut total = 0usize;
+                for &(ptr, len) in iovecs {
+                    if len == 0 {
+                        continue;
+                    }
+                    let Some(p) = self.pipes.get_mut(pipe_id) else {
+                        return Some(-(EBADF as i64));
+                    };
+                    if p.buf.is_empty() {
+                        break;
+                    }
+                    let take = len.min(p.buf.len());
+                    let mut buf = vec![0u8; take];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = p.buf[i];
+                    }
+                    p.buf.drain(..take);
+                    if same_proc {
+                        if write_guest(memory, ptr, &buf).is_err() {
+                            return Some(-(EFAULT as i64));
+                        }
+                    } else {
+                        self.queue_write(logical, ptr, &buf);
+                    }
+                    total += take;
+                }
+                if total > 0 {
+                    self.pipe_serve_writers(*pipe_id);
+                }
+                Some(total as i64)
+            }
         }
     }
 
@@ -6651,22 +7157,59 @@ impl MinimalKernel {
             _ => return err(EBADF),
         };
         let max = (len.min(MAX_IO_BYTES as u64) as usize).min(PIPE_CAP);
-        let Some(src) = self.pipes.get(&in_pipe) else {
-            return err(EBADF);
+        let (empty, eof) = match self.pipes.get(&in_pipe) {
+            Some(src) => (src.buf.is_empty(), src.writers == 0),
+            None => return err(EBADF),
         };
-        if src.buf.is_empty() {
-            return ok(0);
+        if empty {
+            if eof {
+                return ok(0);
+            }
+            if flags & 2 != 0 {
+                return err(EAGAIN);
+            }
+            let logical = self.logical_tid(thread_id);
+            self.pending_tees.insert(
+                logical,
+                PendingTee {
+                    fd_in,
+                    fd_out,
+                    len: max,
+                },
+            );
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
         }
-        let Some(dst) = self.pipes.get(&out_pipe) else {
-            return err(EBADF);
+        let avail = match self.pipes.get(&out_pipe) {
+            Some(dst) => PIPE_CAP.saturating_sub(dst.buf.len()),
+            None => return err(EBADF),
         };
-        let avail = PIPE_CAP.saturating_sub(dst.buf.len());
         if avail == 0 {
-            return err(EAGAIN);
+            if flags & 2 != 0 {
+                return err(EAGAIN);
+            }
+            let logical = self.logical_tid(thread_id);
+            self.pending_tees.insert(
+                logical,
+                PendingTee {
+                    fd_in,
+                    fd_out,
+                    len: max,
+                },
+            );
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
         }
-        let n = max.min(src.buf.len()).min(avail);
-        let bytes: Vec<u8> = (0..n).map(|i| src.buf[i]).collect();
-        let _ = thread_id;
+        let n = match self.pipes.get(&in_pipe) {
+            Some(src) => max.min(src.buf.len()).min(avail),
+            None => return err(EBADF),
+        };
+        let bytes: Vec<u8> = match self.pipes.get(&in_pipe) {
+            Some(src) => (0..n).map(|i| src.buf[i]).collect(),
+            None => return err(EBADF),
+        };
         if let Some(dst) = self.pipes.get_mut(&out_pipe) {
             dst.buf.extend(bytes);
         }
@@ -6877,7 +7420,7 @@ impl MinimalKernel {
                     }
                     Some(FileData::Memfd { state }) => {
                         let st = state.borrow();
-                        st.data.len().saturating_sub(st.pos as usize) as u32
+                        st.len.saturating_sub(st.pos as usize) as u32
                     }
                     _ => 0,
                 };
@@ -7403,6 +7946,7 @@ impl MinimalKernel {
     /// do guest e deixando `x0 = nº de fds prontos`.
     fn notify_pollers(&mut self, memory: &mut GuestMemory) {
         self.serve_pending_splices(memory);
+        self.serve_pending_tee_vmsplice(memory);
         self.notify_epollers(memory);
         if self.poll_waiters.is_empty() {
             return;
@@ -7999,7 +8543,7 @@ impl MinimalKernel {
                     rest.parse::<u64>()
                         .ok()
                         .and_then(|fd| self.files.get(&fd))
-                        .map(|of| "/".to_string() + &of.path.to_string_lossy().replace('\\', "/"))
+                        .map(|of| of.guest_path.to_string_lossy().replace('\\', "/"))
                 } else {
                     // Host não tem symlink; devolve EINVAL se existir, ENOENT se não.
                     let host = self.resolve_guest_path(dirfd, &path);
@@ -10924,7 +11468,14 @@ impl MinimalKernel {
     fn synthetic_proc_file(&self, path: &str, memory: &GuestMemory) -> Option<Vec<u8>> {
         let pid = self.active_pid;
         match path {
-            "/proc/self/maps" => Some(build_proc_maps(memory).into_bytes()),
+            "/proc/self/maps" => {
+                let names = self
+                    .proc_mm
+                    .get(&pid)
+                    .map(|m| m.map_names.as_slice())
+                    .unwrap_or(&[]);
+                Some(build_proc_maps(memory, names).into_bytes())
+            }
             "/proc/self/cmdline" => Some(self.proc_cmdline_for(pid)),
             "/proc/self/status" => Some(self.build_proc_status(pid, memory).into_bytes()),
             "/proc/self/stat" => Some(self.build_proc_stat(pid, memory).into_bytes()),
@@ -11065,6 +11616,13 @@ impl MinimalKernel {
                 .files
                 .get(&fd)
                 .is_some_and(|of| is_property_context_path(&of.path));
+        let map_file = if !anon && fd as i64 >= 0 {
+            self.files
+                .get(&fd)
+                .map(|of| (of.guest_path.to_string_lossy().replace('\\', "/"), offset))
+        } else {
+            None
+        };
         // Reserva grande PROT_NONE (ex.: arena primária do scudo): só anota,
         // sem materializar páginas; `mprotect` materializa sob demanda.
         if !map_fixed && protection == PageProtection::NONE {
@@ -11121,8 +11679,8 @@ impl MinimalKernel {
             return err(ENOMEM);
         }
         if map_fixed {
-            self.sync_shared_region(pid, target, target.saturating_add(len), true, memory);
             self.clear_prop_maps_range(pid, target, target.saturating_add(len));
+            self.clear_map_names_range(pid, target, target.saturating_add(len));
         }
         // MAP_FIXED substitui páginas existentes no intervalo.
         let mut page = target;
@@ -11148,6 +11706,33 @@ impl MinimalKernel {
                 {
                     return err(EPERM);
                 }
+            }
+            if let Some(state) = &shared_state {
+                // MAP_SHARED de memfd: as páginas do mapeamento são as
+                // mesmas páginas físicas do estado do memfd (coerência viva).
+                if offset & PAGE_MASK != 0 {
+                    return err(EINVAL);
+                }
+                let pages = state.borrow_mut().mmap_pages(offset, len);
+                if let Err(e) = memory.map_shared_pages(target, len, protection, &pages) {
+                    return match e {
+                        hyperbridge_memory::MemoryError::AlreadyMapped { .. } => err(ENOMEM),
+                        _ => err(EINVAL),
+                    };
+                }
+                if let Some((path, off)) = map_file {
+                    self.proc_mm
+                        .entry(pid)
+                        .or_default()
+                        .map_names
+                        .push(MapName {
+                            addr: target,
+                            len,
+                            offset: off,
+                            path,
+                        });
+                }
+                return ok(target);
             }
             let Some(of) = self.files.get_mut(&fd) else {
                 return err(EBADF);
@@ -11180,24 +11765,24 @@ impl MinimalKernel {
                 }
             }
             let _ = memory.protect(target, len, protection);
-            if let Some(state) = shared_state {
-                self.proc_mm
-                    .entry(pid)
-                    .or_default()
-                    .shared_maps
-                    .push(SharedMap {
-                        addr: target,
-                        len,
-                        state,
-                        file_offset: offset,
-                    });
-            }
             if file_is_prop_area {
                 self.proc_mm
                     .entry(pid)
                     .or_default()
                     .prop_maps
                     .push(PropMap { addr: target, len });
+            }
+            if let Some((path, off)) = map_file {
+                self.proc_mm
+                    .entry(pid)
+                    .or_default()
+                    .map_names
+                    .push(MapName {
+                        addr: target,
+                        len,
+                        offset: off,
+                        path,
+                    });
             }
             return ok(target);
         }
@@ -11208,6 +11793,41 @@ impl MinimalKernel {
             };
         }
         ok(target)
+    }
+
+    fn clear_map_names_range(&mut self, pid: u64, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let Some(m) = self.proc_mm.get_mut(&pid) else {
+            return;
+        };
+        let maps = std::mem::take(&mut m.map_names);
+        let mut kept = Vec::new();
+        for map in maps {
+            let mend = map.addr.saturating_add(map.len);
+            if mend <= start || map.addr >= end {
+                kept.push(map);
+                continue;
+            }
+            if map.addr < start {
+                kept.push(MapName {
+                    addr: map.addr,
+                    len: start - map.addr,
+                    offset: map.offset,
+                    path: map.path.clone(),
+                });
+            }
+            if mend > end {
+                kept.push(MapName {
+                    addr: end,
+                    len: mend - end,
+                    offset: map.offset + (end - map.addr),
+                    path: map.path,
+                });
+            }
+        }
+        m.map_names = kept;
     }
 
     /// Remove/recorta os mapeamentos da área de propriedades em `[start, end)`.
@@ -11242,81 +11862,6 @@ impl MinimalKernel {
         m.prop_maps = kept;
     }
 
-    /// Sincroniza `[start, end)` das regiões memfd MAP_SHARED com o estado
-    /// do memfd; com `unmap`, recorta/remove as regiões cobertas.
-    fn sync_shared_region(
-        &mut self,
-        pid: u64,
-        start: u64,
-        end: u64,
-        unmap: bool,
-        memory: &GuestMemory,
-    ) {
-        if start >= end {
-            return;
-        }
-        let Some(m) = self.proc_mm.get_mut(&pid) else {
-            return;
-        };
-        let maps = std::mem::take(&mut m.shared_maps);
-        let mut kept = Vec::new();
-        for map in maps {
-            let mend = map.addr.saturating_add(map.len);
-            if mend <= start || map.addr >= end {
-                kept.push(map);
-                continue;
-            }
-            let lo = map.addr.max(start);
-            let hi = mend.min(end);
-            {
-                let mut st = map.state.borrow_mut();
-                if st.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0 {
-                    let mut cur = lo;
-                    let mut off = map.file_offset + (lo - map.addr);
-                    let mut buf = vec![0u8; 64 * 1024];
-                    while cur < hi {
-                        let take = ((hi - cur) as usize).min(buf.len());
-                        if memory.read_bytes(cur, &mut buf[..take]).is_ok() {
-                            let foff = off as usize;
-                            if foff.saturating_add(take) > st.data.len() {
-                                if st.seals & F_SEAL_GROW != 0 {
-                                    break;
-                                }
-                                st.data.resize(foff + take, 0);
-                            }
-                            st.data[foff..foff + take].copy_from_slice(&buf[..take]);
-                        }
-                        cur += take as u64;
-                        off += take as u64;
-                    }
-                }
-            }
-            if unmap {
-                if map.addr < lo {
-                    kept.push(SharedMap {
-                        addr: map.addr,
-                        len: lo - map.addr,
-                        state: map.state.clone(),
-                        file_offset: map.file_offset,
-                    });
-                }
-                if hi < mend {
-                    kept.push(SharedMap {
-                        addr: hi,
-                        len: mend - hi,
-                        state: map.state.clone(),
-                        file_offset: map.file_offset + (hi - map.addr),
-                    });
-                }
-            } else {
-                kept.push(map);
-            }
-        }
-        if let Some(m) = self.proc_mm.get_mut(&pid) {
-            m.shared_maps = kept;
-        }
-    }
-
     fn munmap(
         &mut self,
         pid: u64,
@@ -11330,8 +11875,8 @@ impl MinimalKernel {
         let len = (len + PAGE_MASK) & !PAGE_MASK;
         let first = addr & !PAGE_MASK;
         let end = first.saturating_add(len);
-        self.sync_shared_region(pid, first, end, true, memory);
         self.clear_prop_maps_range(pid, first, end);
+        self.clear_map_names_range(pid, first, end);
         if memory.unmap(first, len).is_err() {
             return err(EINVAL);
         }
@@ -11448,23 +11993,21 @@ impl MinimalKernel {
         if dest == old_addr && new_len <= old_len {
             return ok(dest);
         }
-        self.sync_shared_region(
-            pid,
-            old_addr,
-            old_addr.saturating_add(old_len),
-            false,
-            memory,
-        );
-        // Lê páginas materiais antigas (conteúdo + proteção).
-        let mut pages: Vec<(u64, PageProtection, Vec<u8>)> = Vec::new();
+        // Lê páginas materiais antigas (conteúdo + proteção, preservando a
+        // identidade das páginas MAP_SHARED).
+        let mut pages: Vec<(u64, PageProtection, Option<SharedPage>, Vec<u8>)> = Vec::new();
         let mut last_prot = PageProtection::READ_WRITE;
         let mut cursor = old_addr;
         let old_end = old_addr.saturating_add(old_len);
         while cursor < old_end {
             if let Some(prot) = memory.protection(cursor) {
-                let mut buf = vec![0u8; PAGE_SIZE as usize];
-                let _ = read_guest(memory, cursor, &mut buf);
-                pages.push((cursor - old_addr, prot, buf));
+                if let Some(shared) = memory.shared_page_handle(cursor) {
+                    pages.push((cursor - old_addr, prot, Some(shared), Vec::new()));
+                } else {
+                    let mut buf = vec![0u8; PAGE_SIZE as usize];
+                    let _ = read_guest(memory, cursor, &mut buf);
+                    pages.push((cursor - old_addr, prot, None, buf));
+                }
                 last_prot = prot;
             }
             cursor += PAGE_SIZE;
@@ -11478,11 +12021,20 @@ impl MinimalKernel {
             }
             p += PAGE_SIZE;
         }
-        for (off, prot, buf) in &pages {
+        for (off, prot, shared, buf) in &pages {
             if *off >= new_len {
                 continue;
             }
             let target = dest + off;
+            if let Some(shared) = shared {
+                if memory
+                    .map_shared_pages(target, PAGE_SIZE, *prot, std::slice::from_ref(shared))
+                    .is_err()
+                {
+                    return err(ENOMEM);
+                }
+                continue;
+            }
             // Mapeia com ALL para copiar o conteúdo (o write_guest exige
             // WRITE) e só então aplica a proteção original da página.
             if memory
@@ -11505,34 +12057,6 @@ impl MinimalKernel {
         }
         if dest != old_addr {
             let _ = memory.unmap(old_addr, old_len);
-        }
-        // Atualiza as regiões MAP_SHARED para o novo endereço/tamanho.
-        {
-            let old_end = old_addr.saturating_add(old_len);
-            let dest_end = dest.saturating_add(new_len);
-            let m = self.proc_mm.entry(pid).or_default();
-            let maps = std::mem::take(&mut m.shared_maps);
-            let mut kept = Vec::new();
-            for map in maps {
-                let mend = map.addr.saturating_add(map.len);
-                if mend <= old_addr || map.addr >= old_end || dest == old_addr {
-                    kept.push(map);
-                    continue;
-                }
-                let lo = map.addr.max(old_addr);
-                let hi = mend.min(old_end);
-                let new_lo = dest + (lo - old_addr);
-                let new_hi = (new_lo + (hi - lo)).min(dest_end);
-                if new_hi > new_lo {
-                    kept.push(SharedMap {
-                        addr: new_lo,
-                        len: new_hi - new_lo,
-                        state: map.state,
-                        file_offset: map.file_offset + (lo - map.addr),
-                    });
-                }
-            }
-            m.shared_maps = kept;
         }
         // Atualiza os mapeamentos da área de propriedades para o novo endereço.
         let old_end = old_addr.saturating_add(old_len);
@@ -11558,6 +12082,29 @@ impl MinimalKernel {
             }
         }
         m.prop_maps = kept;
+        // Atualiza os nomes de mapeamentos de arquivo para o novo endereço.
+        let maps = std::mem::take(&mut m.map_names);
+        let mut kept = Vec::new();
+        for map in maps {
+            let mend = map.addr.saturating_add(map.len);
+            if mend <= old_addr || map.addr >= old_end || dest == old_addr {
+                kept.push(map);
+                continue;
+            }
+            let lo = map.addr.max(old_addr);
+            let hi = mend.min(old_end);
+            let new_lo = dest + (lo - old_addr);
+            let new_hi = (new_lo + (hi - lo)).min(dest_end);
+            if new_hi > new_lo {
+                kept.push(MapName {
+                    addr: new_lo,
+                    len: new_hi - new_lo,
+                    offset: map.offset + (lo - map.addr),
+                    path: map.path,
+                });
+            }
+        }
+        m.map_names = kept;
         ok(dest)
     }
 
@@ -11630,7 +12177,7 @@ impl MinimalKernel {
             NR_PWRITE64 => self.pwrite64(a, memory),
             NR_SENDFILE => self.sendfile(thread_id, a, context, memory),
             NR_SPLICE => self.splice(thread_id, a, context, memory),
-            NR_VMSPLICE => self.vmsplice(a[0], a, memory),
+            NR_VMSPLICE => self.vmsplice(thread_id, a[0], a, memory),
             NR_TEE => self.tee(thread_id, a, memory),
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),
@@ -11775,7 +12322,6 @@ impl MinimalKernel {
                 // Saída de líder de processo filho (acorda wait4 do pai).
                 if request.number == NR_EXIT_GROUP || self.is_process_leader(logical) {
                     let cpid = self.pid_of(logical);
-                    self.sync_shared_region(cpid, 0, u64::MAX, true, memory);
                     self.close_all_process_fds(cpid, memory);
                 }
                 self.record_process_exit(logical, a[0] as i32, memory);
@@ -14300,14 +14846,27 @@ mod tests {
         let mut got = [0u8; 4];
         mem.read_bytes(addr, &mut got).unwrap();
         assert_eq!(&got, b"AAAA");
-        // Escrita no mapeamento + msync -> visível no memfd.
+        // Escrita no mapeamento é visível ao vivo no memfd, sem msync.
         mem.write_bytes(addr, b"ZZZZ").unwrap();
-        let req = SyscallRequest::new(NR_MSYNC, [addr, 4096, 4, 0, 0, 0]);
-        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_PREAD64, [fd, 0x1210, 4, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
         mem.read_bytes(0x1210, &mut got).unwrap();
         assert_eq!(&got, b"ZZZZ");
+        // /proc/self/maps nomeia o mapeamento do memfd.
+        mem.write_bytes(0x1400, b"/proc/self/maps\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1400, 0, 0, 0, 0]);
+        let mfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(mfd >= 3);
+        let req = SyscallRequest::new(NR_READ, [mfd, 0x1500, 0x900, 0, 0, 0]);
+        let mn = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut maps = vec![0u8; mn];
+        mem.read_bytes(0x1500, &mut maps).unwrap();
+        let maps = String::from_utf8_lossy(&maps);
+        assert!(maps.contains("/memfd:mf (deleted)"), "{maps}");
+        let req = SyscallRequest::new(NR_CLOSE, [mfd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MSYNC, [addr, 4096, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         // Escrita pendente + munmap -> sincroniza.
         mem.write_bytes(addr, b"YYYY").unwrap();
         let req = SyscallRequest::new(NR_MUNMAP, [addr, 4096, 0, 0, 0, 0]);
@@ -15270,6 +15829,200 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ESPIPE as i64)
         );
+    }
+
+    #[test]
+    fn scm_rights_holds_refs_after_sender_close_and_drops_with_receiver() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x2000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        // socketpair stream [3,4] e pipe [5,6].
+        let req = SyscallRequest::new(NR_SOCKETPAIR, [1, 1, 0, 0x2000, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (sv0, sv1) = (
+            mem.read_u32(0x2000).unwrap() as u64,
+            mem.read_u32(0x2004).unwrap() as u64,
+        );
+        let req = SyscallRequest::new(NR_PIPE2, [0x2010, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let pr = mem.read_u32(0x2010).unwrap() as u64;
+        let pw = mem.read_u32(0x2014).unwrap() as u64;
+        // Envia "x" + SCM_RIGHTS(pw) por sv0.
+        mem.write_bytes(0x2100, b"x").unwrap();
+        mem.write_bytes(0x2110, &0x2100u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x2118, &1u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x2120, &20u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x2128, &1i32.to_le_bytes()).unwrap();
+        mem.write_bytes(0x212c, &1i32.to_le_bytes()).unwrap();
+        mem.write_bytes(0x2130, &(pw as u32).to_le_bytes()).unwrap();
+        let mut mh = [0u8; 56];
+        mh[16..24].copy_from_slice(&0x2110u64.to_le_bytes());
+        mh[24..32].copy_from_slice(&1u64.to_le_bytes());
+        mh[32..40].copy_from_slice(&0x2120u64.to_le_bytes());
+        mh[40..48].copy_from_slice(&24u64.to_le_bytes());
+        mem.write_bytes(0x2200, &mh).unwrap();
+        let req = SyscallRequest::new(NR_SENDMSG, [sv0, 0x2200, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        // Fecha o fd original do pipe e o socket remetente.
+        let req = SyscallRequest::new(NR_CLOSE, [pw, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_CLOSE, [sv0, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Receptor ainda recebe o fd (ref mantida na fila de controle).
+        let mut rmh = [0u8; 56];
+        mem.write_bytes(0x2360, &0x2300u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x2368, &1u64.to_le_bytes()).unwrap();
+        rmh[16..24].copy_from_slice(&0x2360u64.to_le_bytes());
+        rmh[24..32].copy_from_slice(&1u64.to_le_bytes());
+        rmh[32..40].copy_from_slice(&0x2320u64.to_le_bytes());
+        rmh[40..48].copy_from_slice(&24u64.to_le_bytes());
+        mem.write_bytes(0x2280, &rmh).unwrap();
+        let req = SyscallRequest::new(NR_RECVMSG, [sv1, 0x2280, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let nfd = mem.read_u32(0x2330).unwrap() as u64;
+        assert!(nfd >= 3 && nfd != pw);
+        mem.write_bytes(0x2400, b"OK").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [nfd, 0x2400, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_READ, [pr, 0x2410, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut got = [0u8; 2];
+        mem.read_bytes(0x2410, &mut got).unwrap();
+        assert_eq!(&got, b"OK");
+    }
+
+    #[test]
+    fn tee_and_vmsplice_block_until_pipe_data_or_space() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x2000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.map_zeroed(0x100000, 0x10000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        // tee bloqueia com origem vazia; write acorda e não consome.
+        let req = SyscallRequest::new(NR_PIPE2, [0x2500, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let t1r = mem.read_u32(0x2500).unwrap() as u64;
+        let t1w = mem.read_u32(0x2504).unwrap() as u64;
+        let req = SyscallRequest::new(NR_PIPE2, [0x2510, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let t2r = mem.read_u32(0x2510).unwrap() as u64;
+        let t2w = mem.read_u32(0x2514).unwrap() as u64;
+        let req = SyscallRequest::new(NR_TEE, [t1r, t2w, 4, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        mem.write_bytes(0x2100, b"WXYZ").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [t1w, 0x2100, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 4);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(4));
+        let req = SyscallRequest::new(NR_READ, [t1r, 0x2110, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let req = SyscallRequest::new(NR_READ, [t2r, 0x2120, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        mem.read_bytes(0x2120, &mut [0u8; 4]).unwrap();
+        let mut got = [0u8; 4];
+        mem.read_bytes(0x2120, &mut got).unwrap();
+        assert_eq!(&got, b"WXYZ");
+
+        // vmsplice pipe->iovecs bloqueia em pipe vazio.
+        let req = SyscallRequest::new(NR_PIPE2, [0x2520, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let vpr = mem.read_u32(0x2520).unwrap() as u64;
+        let vpw = mem.read_u32(0x2524).unwrap() as u64;
+        mem.write_bytes(0x3000, &0x3100u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x3008, &4u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_VMSPLICE, [vpr, 0x3000, 1, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        mem.write_bytes(0x2130, b"VMS!").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [vpw, 0x2130, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 4);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(4));
+        mem.read_bytes(0x3100, &mut got).unwrap();
+        assert_eq!(&got, b"VMS!");
+
+        // vmsplice iovecs->pipe bloqueia com pipe cheio; read libera espaço.
+        let req = SyscallRequest::new(NR_PIPE2, [0x2530, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let qr = mem.read_u32(0x2530).unwrap() as u64;
+        let qw = mem.read_u32(0x2534).unwrap() as u64;
+        let req = SyscallRequest::new(NR_WRITE, [qw, 0x100000, PIPE_CAP as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()),
+            PIPE_CAP as i64
+        );
+        mem.write_bytes(0x3010, &0x3020u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x3018, &3u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x3020, b"ABC").unwrap();
+        let req = SyscallRequest::new(NR_VMSPLICE, [qw, 0x3010, 1, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        let req = SyscallRequest::new(NR_READ, [qr, 0x1400, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 3);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(3));
+    }
+
+    #[test]
+    fn netlink_routes_and_neigh_dumps() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x4000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        let req = SyscallRequest::new(NR_SOCKET, [16, 3, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        // sockaddr_nl family=16.
+        mem.write_bytes(0x2100, &16u16.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_BIND, [fd, 0x2100, 12, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // RTM_GETROUTE dump AF_INET.
+        let mut reqb = vec![0u8; 28];
+        reqb[0..4].copy_from_slice(&28u32.to_le_bytes());
+        reqb[4..6].copy_from_slice(&26u16.to_le_bytes());
+        reqb[6..8].copy_from_slice(&0x301u16.to_le_bytes());
+        reqb[8..12].copy_from_slice(&1u32.to_le_bytes());
+        reqb[16] = 2;
+        mem.write_bytes(0x2200, &reqb).unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [fd, 0x2200, 28, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 28);
+        let req = SyscallRequest::new(NR_RECVFROM, [fd, 0x2300, 0x1000, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut rb = vec![0u8; n];
+        mem.read_bytes(0x2300, &mut rb).unwrap();
+        // Primeiro RTM_NEWROUTE (24) e NLMSG_DONE (3) no fim.
+        assert_eq!(u16::from_le_bytes([rb[4], rb[5]]), 24);
+        assert_eq!(rb[16], 2); // AF_INET
+        assert_eq!(rb[17], 8); // 127.0.0.0/8
+        let mut saw_done = false;
+        let mut off = 0usize;
+        while off + 16 <= rb.len() {
+            let mlen = u32::from_le_bytes(rb[off..off + 4].try_into().unwrap()) as usize;
+            if u16::from_le_bytes([rb[off + 4], rb[off + 5]]) == 3 {
+                saw_done = true;
+            }
+            assert!(mlen >= 16);
+            off += (mlen + 3) & !3;
+        }
+        assert!(saw_done);
+        // RTM_GETNEIGH dump AF_INET.
+        reqb[4..6].copy_from_slice(&30u16.to_le_bytes());
+        reqb[8..12].copy_from_slice(&2u32.to_le_bytes());
+        mem.write_bytes(0x2200, &reqb).unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [fd, 0x2200, 28, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 28);
+        let req = SyscallRequest::new(NR_RECVFROM, [fd, 0x2300, 0x1000, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        mem.read_bytes(0x2300, &mut rb[..n]).unwrap();
+        assert_eq!(u16::from_le_bytes([rb[4], rb[5]]), 28); // RTM_NEWNEIGH
+        assert_eq!(rb[16], 2);
+        assert_eq!(u16::from_le_bytes([rb[16 + 8], rb[16 + 9]]), 0x80);
     }
 
     #[test]

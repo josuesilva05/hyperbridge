@@ -114,7 +114,7 @@ void _start(void) {
     iov.len = 8;
     if (sc(SYS_vmsplice, p4[0], (long)&iov, 1, 0) != 3) exit(607);
     if (!eq(rbuf, "VM!", 3)) exit(607);
-    if (sc(SYS_vmsplice, p4[0], (long)&iov, 1, 0) != -11) exit(607);
+    if (sc(SYS_vmsplice, p4[0], (long)&iov, 1, SPLICE_F_NONBLOCK) != -11) exit(607);
     if (sc(SYS_vmsplice, src, (long)&iov, 1, 0) != -9) exit(607);
     // destino pipe cheio? pipe de leitura como origem invalida em tee -> EINVAL.
     if (sc(SYS_tee, p4[0], p4[0], 1, 0) != -22) exit(608);

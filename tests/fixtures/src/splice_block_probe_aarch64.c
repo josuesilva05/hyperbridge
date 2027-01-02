@@ -25,7 +25,9 @@ extern void exit(int code) __attribute__((noreturn));
 
 #define SYS_pread64 67
 #define SYS_pwrite64 68
+#define SYS_vmsplice 75
 #define SYS_splice 76
+#define SYS_tee 77
 #define SYS_memfd_create 279
 
 #define PIPE_CAP 65536
@@ -73,6 +75,62 @@ static void* splice_worker(void* arg) {
     g_rv = sc6(SYS_splice, g_fd_in, (long)g_off_in, g_fd_out, (long)g_off_out, g_len, g_flags);
     g_stage = 2;
     return 0;
+}
+
+struct iovec_t {
+    void* base;
+    unsigned long len;
+};
+
+static struct iovec_t g_iov;
+static long g_aux_fd = -1;
+static long g_aux_len = 0;
+static long g_aux_cnt = 0;
+static long g_aux_flags = 0;
+
+static void* tee_worker(void* arg) {
+    (void)arg;
+    g_stage = 1;
+    g_rv = sc6(SYS_tee, g_fd_in, g_fd_out, g_aux_len, g_aux_flags, 0, 0);
+    g_stage = 2;
+    return 0;
+}
+
+static void* vmsplice_worker(void* arg) {
+    (void)arg;
+    g_stage = 1;
+    g_rv = sc6(SYS_vmsplice, g_fd_in, (long)&g_iov, g_aux_cnt, g_aux_flags, 0, 0);
+    g_stage = 2;
+    return 0;
+}
+
+static unsigned long start_tee(long fd_in, long fd_out, long len, long flags, int fail) {
+    g_fd_in = fd_in;
+    g_fd_out = fd_out;
+    g_aux_len = len;
+    g_aux_flags = flags;
+    g_rv = -999;
+    g_stage = 0;
+    unsigned long th = 0;
+    if (pthread_create(&th, 0, tee_worker, 0) != 0) exit(fail);
+    while (g_stage < 1) sched_yield();
+    for (int i = 0; i < 8; i++) sched_yield();
+    return th;
+}
+
+static unsigned long start_vmsplice(long fd, struct iovec_t* iov, long cnt, long flags,
+                                    int fail) {
+    (void)iov;
+    g_fd_in = fd;
+    g_aux_cnt = cnt;
+    g_aux_flags = flags;
+    g_rv = -999;
+    g_stage = 0;
+    unsigned long th = 0;
+    if (pthread_create(&th, 0, vmsplice_worker, 0) != 0) exit(fail);
+    while (g_stage < 1) sched_yield();
+    for (int i = 0; i < 8; i++) sched_yield();
+    return th;
 }
 
 static unsigned long start_splice(long fd_in, unsigned long* off_in, long fd_out,
@@ -156,6 +214,50 @@ void _start(void) {
     if (read(d[0], buf, 3) != 3 || !eq(buf, "PQR", 3)) exit(692);
     close(d[0]);
     close(d[1]);
+
+    // 6) tee bloqueante: origem vazia acorda com o write sem consumir.
+    int t1[2], t2[2];
+    if (pipe2(t1, 0) != 0 || pipe2(t2, 0) != 0) exit(693);
+    th = start_tee(t1[0], t2[1], 4, 0, 693);
+    if (write(t1[1], "WXYZ", 4) != 4) exit(693);
+    join_splice(th, 693);
+    if (g_rv != 4) exit(693);
+    if (read(t1[0], buf, 4) != 4 || !eq(buf, "WXYZ", 4)) exit(694);
+    if (read(t2[0], buf, 4) != 4 || !eq(buf, "WXYZ", 4)) exit(694);
+    close(t1[0]);
+    close(t1[1]);
+    close(t2[0]);
+    close(t2[1]);
+
+    // 7) vmsplice pipe->iovecs bloqueante numa origem vazia.
+    int vp[2];
+    if (pipe2(vp, 0) != 0) exit(695);
+    char vbuf[8];
+    for (int i = 0; i < 8; i++) vbuf[i] = 0;
+    g_iov.base = vbuf;
+    g_iov.len = 4;
+    th = start_vmsplice(vp[0], &g_iov, 1, 0, 695);
+    if (write(vp[1], "VMS!", 4) != 4) exit(695);
+    join_splice(th, 695);
+    if (g_rv != 4) exit(695);
+    if (!eq(vbuf, "VMS!", 4)) exit(696);
+    close(vp[0]);
+    close(vp[1]);
+
+    // 8) vmsplice iovecs->pipe bloqueante com pipe cheio.
+    int q[2];
+    if (pipe2(q, 0) != 0) exit(697);
+    if (write(q[1], g_fill, PIPE_CAP) != PIPE_CAP) exit(697);
+    g_iov.base = (void*)"ABC";
+    g_iov.len = 3;
+    th = start_vmsplice(q[1], &g_iov, 1, 0, 697);
+    if (read(q[0], g_drain, 3) != 3) exit(697);
+    join_splice(th, 697);
+    if (g_rv != 3) exit(698);
+    if (read(q[0], g_drain, PIPE_CAP - 3) != PIPE_CAP - 3) exit(698);
+    if (read(q[0], buf, 3) != 3 || !eq(buf, "ABC", 3)) exit(698);
+    close(q[0]);
+    close(q[1]);
     close(mfd);
 
     out("splice-block ok\n");

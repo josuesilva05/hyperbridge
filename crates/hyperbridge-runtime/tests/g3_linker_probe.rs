@@ -2702,3 +2702,190 @@ fn splice_block_probe_blocks_on_empty_source_and_full_dest() {
         out.unsupported
     );
 }
+
+#[test]
+fn ndk_probe_real_ndk_binary_runs_with_tls_threads_and_dlopen() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Binario compilado com o Android NDK oficial r21e (API 30, CRT/headers
+    // reais): malloc/stdio, TLS __thread, pthread, dlopen libz, /proc/self e
+    // build.prop.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/ndk_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 66
+        }),
+        "ndk probe deveria sair com 66 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"ndk ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+fn decode_hex(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let val = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        }
+    };
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        out.push((val(bytes[i]) << 4) | val(bytes[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+/// Diferencial formal contra execução de referência AOSP API 30: o mesmo
+/// probe dinâmico roda no nosso runtime (Dynarmic + MinimalKernel) e no
+/// userland AOSP API 30 real (linker64/libc do sysroot) sobre o kernel-ranchu
+/// da imagem, via qemu-system-aarch64 (`tools/aosp-ref-runner`). Compara
+/// exit/stdout/stderr. Pulado se Python/qemu/kernel da imagem não existirem.
+#[test]
+fn g3_reference_differential_matches_aosp_api30_execution() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/aosp-ref-runner/ref_runner.py");
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let kernel = std::env::var_os("HB_AOSP_KERNEL")
+        .map(PathBuf::from)
+        .or_else(|| {
+            local
+                .as_ref()
+                .map(|p| p.join("hyperbridge/aosp-30/zip/arm64-v8a/kernel-ranchu"))
+        });
+    let qemu = std::env::var_os("HB_QEMU_AARCH64")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\qemu\qemu-system-aarch64.exe"));
+    let Some(kernel) = kernel.filter(|p| p.is_file()) else {
+        eprintln!("skip: kernel-ranchu da imagem AOSP ausente");
+        return;
+    };
+    if !qemu.is_file() || !script.is_file() {
+        eprintln!("skip: qemu-system-aarch64 ou ref_runner.py ausente");
+        return;
+    }
+    let probes: [(&str, &[u8]); 9] = [
+        (
+            "dyn_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/dyn_probe_aarch64.elf"),
+        ),
+        (
+            "dyn_libc_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/dyn_libc_probe_aarch64.elf"),
+        ),
+        (
+            "dyn_multi_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/dyn_multi_probe_aarch64.elf"),
+        ),
+        (
+            "dyn_pthread_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/dyn_pthread_probe_aarch64.elf"),
+        ),
+        (
+            "signal_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/signal_probe_aarch64.elf"),
+        ),
+        (
+            "mutex_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/mutex_probe_aarch64.elf"),
+        ),
+        (
+            "cond_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/cond_probe_aarch64.elf"),
+        ),
+        (
+            "elf_test_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/elf_test_aarch64.elf"),
+        ),
+        (
+            "ndk_probe_aarch64.elf",
+            include_bytes!("../../../tests/fixtures/ndk_probe_aarch64.elf"),
+        ),
+    ];
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for (name, bytes) in probes {
+        let probe_path = fixture_dir.join(name);
+        let out = run_dynamic_probe(&root, bytes);
+        let runtime_exit = out.exit_code.unwrap_or(-1);
+        let runtime_stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let runtime_stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let ref_out = std::process::Command::new("python")
+            .arg(&script)
+            .arg("--probe")
+            .arg(&probe_path)
+            .arg("--sysroot")
+            .arg(&root)
+            .arg("--kernel")
+            .arg(&kernel)
+            .arg("--qemu")
+            .arg(&qemu)
+            .arg("--plain")
+            .arg("--timeout")
+            .arg("120")
+            .output()
+            .expect("executar ref_runner.py");
+        assert!(
+            ref_out.status.success(),
+            "ref_runner falhou para {name}: {}",
+            String::from_utf8_lossy(&ref_out.stderr)
+        );
+        let text = String::from_utf8_lossy(&ref_out.stdout);
+        let mut ref_exit = -1i32;
+        let mut ref_stdout = Vec::new();
+        let mut ref_stderr = Vec::new();
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("exit=") {
+                ref_exit = v.trim().parse().unwrap_or(-1);
+            } else if let Some(v) = line.strip_prefix("stdout_hex=") {
+                ref_stdout = decode_hex(v.trim());
+            } else if let Some(v) = line.strip_prefix("stderr_hex=") {
+                ref_stderr = decode_hex(v.trim());
+            }
+        }
+        eprintln!(
+            "ref-diff {name}: runtime(exit={runtime_exit}, out={runtime_stdout:?}) vs aosp(exit={ref_exit}, out={:?})",
+            String::from_utf8_lossy(&ref_stdout)
+        );
+        assert_eq!(runtime_exit, ref_exit, "{name}: exit divergente");
+        assert_eq!(
+            out.stdout, ref_stdout,
+            "{name}: stdout divergente do AOSP API 30"
+        );
+        assert_eq!(
+            runtime_stderr.as_bytes(),
+            ref_stderr.as_slice(),
+            "{name}: stderr divergente do AOSP API 30"
+        );
+        assert!(
+            out.unsupported.is_empty(),
+            "{name}: syscalls não implementadas: {:?}",
+            out.unsupported
+        );
+    }
+}

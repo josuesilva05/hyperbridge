@@ -536,11 +536,10 @@ sai 7), `wait4` bloqueante colhendo `WEXITSTATUS == 7`, segundo `wait4` →
 `ECHILD`, `wait4(WNOHANG)` sem filhos → `ECHILD`, e `execve` na thread
 principal para o binário estático (escreve `exec ok`, sai 39) →
 `"kid\nexec ok\n"`, exit 39 (~357 fatias, `unsupported: []`). +1 teste
-unitário no kernel (fork/wait4). Limitações documentadas: memória e fds
-compartilhados entre pai e filho (sem COW), `execve` de `ET_DYN` ainda não
-suportado no kernel (o driver executa dinâmicos via `linker64`), e `execve`
-a partir de um filho também troca a imagem do pai neste modelo — uso
-suportado é na thread principal ou no fim da vida do filho.
+unitário no kernel (fork/wait4). Limitações da época (superadas depois):
+memória e fds compartilhados entre pai e filho (COW por página no 42º, fds
+por processo no 41º), `execve` de `ET_DYN` no kernel (34º/43º) e troca de
+imagem do pai (superada pelo snapshot por processo no 33º).
 
 Trigésimo primeiro teste (`sig4_probe_aarch64.elf`): **SIGPIPE real e
 disposições `SIG_DFL` terminais**. `sig_deliver` agora devolve um enum
@@ -803,9 +802,10 @@ escritor e EOF após o exit do filho, e execve de helper estático que
 verifica que fd 20 (sem CLOEXEC) permanece aberto enquanto 21 (`dup3
 O_CLOEXEC`) e 22 (`F_SETFD`) são fechados → `"fd ok\n"`, exit 50 (~411
 fatias, `unsupported: []`; +1 teste unitário no kernel, 36 no total).
-Limitação restante: `SCM_RIGHTS` ainda não protela refs de mensagens não
-recebidas em socket fechado; malloc/outros estados continuam globais (só
-mm e fds são por processo).
+Limitações da época: `SCM_RIGHTS` não protela refs de mensagens não
+recebidas em socket fechado (corrigido no fechamento do G3: os fds são
+clonados/ref-contados no `sendmsg` e liberados ao fechar o canal/receptor),
+malloc/outros estados continuam globais (só mm e fds são por processo).
 
 Quadragésimo segundo teste (`cow_probe_aarch64.elf`): **COW fino por
 página no fork**. `GuestMemory` agora guarda cada página num
@@ -973,9 +973,12 @@ sobrescreve e a saída do processo copiam as páginas guest de volta ao
 escrita via ponteiro + `msync`, `munmap` do pai, fork onde o filho modifica e
 `munmap` sincroniza no memfd compartilhado, e `MAP_PRIVATE` que não volta →
 `"shared ok\n"`, exit 59 (~411 fatias, `unsupported: []`; +1 teste unitário
-no kernel, 48 no total). Limitação restante: escritas num mapeamento não são
-vistas ao vivo por outro mapeamento antes da sincronização (não há cache
-compartilhado entre `GuestMemory`s).
+no kernel, 48 no total). **Atualização (fechamento do G3)**: `MemfdState`
+passou a usar `SharedPage`s (`Arc<[AtomicU8; 4096]>`) e `mmap(MAP_SHARED)`
+mapeia as mesmas páginas físicas (`GuestMemory::map_shared_pages`), então
+escritas são visíveis ao vivo entre mapeamentos/fork e `read`/`write`/
+`pread`/`pwrite`; `shared_probe_aarch64.elf` foi estendido para cobrir dois
+mapeamentos, `pwrite`, leitura e fork ao vivo.
 
 Quinquagésimo sétimo teste (`splice_probe_aarch64.elf`): **`splice` e `tee`**
 (arm64 76/77). `splice(fd_in, off_in, fd_out, off_out, len, flags)` move
@@ -1036,10 +1039,10 @@ via `execve` (libc remapeia as áreas) enxerga o valor. O probe: filho chama
 confere `__system_property_find("ro.build.version.sdk")`, e um segundo
 filho `execve` no helper confere `persist.hb.test=hello-prop` e
 `ro.build.version.sdk=30` → `"props2 ok\n"`, exit 63 (~800 fatias,
-`unsupported: []`; +1 teste unitário no kernel, 49 no total). Limitação: o
-mapeamento do processo que já tinha inicializado a área não é atualizado ao
-vivo (o valor novo vale para novos mapeamentos/exec); `__system_property_set`
-usa o protocolo antigo (sem `ro.property_service.version` novo).
+no total). A limitação do mapeamento já inicializado foi corrigida no 61º
+teste (atualização ao vivo via `pending_force_writes`);
+`__system_property_set` continua usando o protocolo antigo do bionic (sem
+`ro.property_service.version` novo).
 
 Sexagésimo primeiro teste (`props_live_probe_aarch64.elf`): **atualização ao
 vivo da área `/dev/__properties__` já mapeada**. O arquivo do contexto passou
@@ -1075,8 +1078,64 @@ acorda com 0, e destino pipe cheio bloqueia até um `read` liberar espaço
 (escreve 3 bytes ao liberar 3). O `Block` do dispatcher usa o tid lógico como
 token como nos demais bloqueios de pipe; o worker em thread é retomado e o
 `pthread_join` conclui → `"splice-block ok\n"`, exit 65 (~616 fatias,
-`unsupported: []`; +1 teste unitário no kernel, 51 no total). `tee` e
-`vmsplice` continuam não-bloqueantes nesta versão.
+`unsupported: []`; +1 teste unitário no kernel, 51 no total). `tee`/`vmsplice`
+bloqueantes foram acrescentados no fechamento do G3 abaixo.
+
+Complemento do fechamento do G3 (lacunas e 63º/64º testes):
+
+- **`mmap(MAP_SHARED)` de memfd com coerência viva**: `MemfdState` guarda
+  `SharedPage`s (`Arc<[AtomicU8; 4096]>`) e `GuestMemory::map_shared_pages`
+  mapeia as mesmas páginas físicas; escritas via ponteiro/JIT, por
+  `read`/`write`/`pread`/`pwrite`, por outro mapeamento ou após fork são
+  visíveis imediatamente. `MAP_PRIVATE` segue isolado; `mremap` preserva a
+  identidade das páginas compartilhadas.
+- **`tee`/`vmsplice` bloqueantes**: `pending_tees`/`pending_vmsplices`
+  reavaliados em `notify_pollers` (origem vazia/destino cheio), cobertos pelo
+  `splice_block_probe_aarch64.elf` (tee vazio→write, vmsplice pipe→iovecs
+  vazio e iovecs→pipe cheio). `vmsplice` sem `SPLICE_F_NONBLOCK` em pipe
+  vazio bloqueia como no Linux (o probe antigo passou a usar NONBLOCK no caso
+  EAGAIN).
+- **AF_NETLINK NETLINK_ROUTE**: `RTM_GETROUTE`/`RTM_GETNEIGH` além de
+  `RTM_GETLINK`/`RTM_GETADDR` respondem dumps com `RTM_NEWROUTE` (127.0.0.0/8
+  main+local, 127.0.0.1/32, ::1/128), `RTM_NEWNEIGH` (127.0.0.1/::1
+  permanentes em lo) + `NLMSG_DONE`; `netlink_probe_aarch64.elf` valida os
+  dumps crus via socket(AF_NETLINK).
+- **`/proc/self/maps` coerente**: `ProcMm.map_names` registra path/offset por
+  mapeamento de arquivo (libs do sysroot, memfd etc.) e `build_proc_maps`
+  emite nome/offset do arquivo por agrupamento; `/proc/self/fd/N` usa
+  `OpenFile.guest_path`.
+- **`SCM_RIGHTS` com refs próprias**: `sendmsg` clona/ref-conta os fds no
+  envio (`ancillary: VecDeque<Vec<OpenFile>>`), a mensagem sobrevive ao
+  fechamento do remetente e as refs são liberadas ao fechar o receptor/canal
+  (`drop_ancillary_channel`); teste unitário cobre fechar o remetente antes
+  do `recvmsg`.
+
+Sexagésimo terceiro teste (`ndk_probe_aarch64.elf`): **binário dinâmico real
+compilado com o Android NDK oficial r21e** (`aarch64-linux-android30-clang`,
+headers/CRT/sysroot oficiais; binário versionado, NDK fora do repo como a
+imagem). Roda `malloc`/`snprintf`, `__thread` na main e em 2 threads com
+`pthread_create`/`pthread_join` + mutex (contador 200), `dlopen("libz.so")` +
+`dlsym("zlibVersion")` → `1.2.11`, `/proc/self/maps` (contém `libc.so` e
+`r-xp`), `/proc/self/status`, `readlink("/proc/self/exe")` e leitura de
+`/system/build.prop` (`ro.build.version.sdk=30`) → `"ndk ok\n"`, exit 66
+(~517 fatias, `unsupported: []`). NDK r21e: ZIP
+`android-ndk-r21e-windows-x86_64.zip`, 1.109.665.123 B, SHA-1
+`FC44FEA8BB3F5A6789821F40F41DCE2D2CD5DC30`, SHA-256
+`F71307C5C572E2C163D602B3704B8BC024BEC0C43BA2800DE36BD10F3A21492B`.
+
+Sexagésimo quarto teste
+(`g3_reference_differential_matches_aosp_api30_execution`): **diferencial
+formal contra execução de referência AOSP API 30**. O
+`tools/aosp-ref-runner/ref_runner.py` monta um initramfs com o sysroot AOSP
+real + probe + `qemu_ref_init_aarch64.elf` (init estático que monta `/proc`,
+faz fork/execve de `/probe`, captura stdout/stderr em arquivos e imprime em
+hex com marcadores) e boota o `kernel-ranchu` da mesma imagem no
+`qemu-system-aarch64` (`-M virt -cpu cortex-a57`). O teste compara
+exit/stdout/stderr do runtime com o AOSP real para 9 probes dinâmicos
+(`dyn_probe`, `dyn_libc`, `dyn_multi`, `dyn_pthread`, `signal_probe`,
+`mutex_probe`, `cond_probe`, `elf_test`, `ndk_probe`) → 9/9 iguais (pulado se
+kernel/qemu/python/sysroot não estiverem presentes), além de exigir
+`unsupported: []` em cada probe.
 
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
@@ -1143,8 +1202,8 @@ O caminho percorrido (e as lições que cada falha deixou):
   `waitid(P_PGID)`. Simplificação: o processo raiz do driver pode chamar
   `setsid()` uma vez; um segundo `setsid()` do mesmo líder retorna EPERM.
 - Utilitárias: `memfd_create` + `F_ADD_SEALS`/`F_GET_SEALS` (GROW/SHRINK/
-  WRITE/SEAL; `mmap(MAP_SHARED)` lê o snapshot mas não reflete escritas de
-  volta), `fallocate` (modos 0/1/3/4), `sync_file_range`, `ioctl` básico
+  WRITE/SEAL; `mmap(MAP_SHARED)` usa páginas físicas compartilhadas com
+  coerência viva), `fallocate` (modos 0/1/3/4), `sync_file_range`, `ioctl` básico
   (`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`FIONREAD`/`TIOCGPGRP`), `getcpu`,
   `rseq` no-op e `membarrier` (QUERY + barreiras privadas), `pwrite64` e
   `sendfile` (memfd/host/memória → memfd/host/pipe/socket/console),
@@ -1178,10 +1237,31 @@ em memória (sem copiar nada da imagem AOSP):
   com `_start` próprio chamam `__system_properties_init()` explicitamente;
   binários com CRT normal (ex.: toybox/sh) já passam por `__libc_init_common`.
 
-## 6. Próximos passos do G3
-1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP
-   API 30; binário NDK real com `malloc`, TLS, `pthread` (`futex` real ainda
-   é `-ENOSYS`), sinais.
-2. `/proc/self/maps` dinâmico e `DT_NEEDED` recursivo de mais libs
-   (`libm.so`, `libdl.so`, `liblog.so`, ...).
-3. `futex` real para `pthread`; `clone`/threads; `socket`/logd (hoje EACCES).
+## 6. Fechamento do G3 e reprodução
+
+O G3 está concluído: 64/64 testes em `g3_linker_probe` verdes
+(`HB_AOSP_SYSROOT`), incluindo `elf_test_aarch64.elf`, o binário NDK r21e
+(`ndk_probe_aarch64.elf`), binários AOSP reais (toybox/logcat/sh) e o
+diferencial de referência AOSP API 30 no `qemu-system-aarch64`.
+
+```powershell
+$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
+$env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
+$env:HB_AOSP_SYSROOT="$env:LOCALAPPDATA\hyperbridge\aosp-30\sysroot"
+cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture
+
+# oráculo de referência AOSP API 30 num probe isolado:
+python tools/aosp-ref-runner/ref_runner.py --probe tests/fixtures/ndk_probe_aarch64.elf --plain
+```
+
+O runner de referência usa o `kernel-ranchu` da imagem AOSP (em
+`%LOCALAPPDATA%\hyperbridge\aosp-30\zip\arm64-v8a\kernel-ranchu` ou
+`HB_AOSP_KERNEL`) e `qemu-system-aarch64` (`HB_QEMU_AARCH64`). O NDK r21e é
+usado apenas para recompilar o probe (fora do repo): os headers/CRT estão em
+`toolchains/llvm/prebuilt/windows-x86_64` e o comando é
+`aarch64-linux-android30-clang -O2 tests/fixtures/src/ndk_probe_aarch64.c -o tests/fixtures/ndk_probe_aarch64.elf -ldl`.
+
+Simplificações não bloqueantes remanescentes: property service no protocolo
+antigo do bionic (sem `ro.property_service.version` novo); `AF_NETLINK`
+implementa dumps `NETLINK_ROUTE` do loopback (sem filtros/rtnetlink
+completo); runtime/scheduler cooperativos em um host thread.

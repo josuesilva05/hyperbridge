@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use hyperbridge_core::AccessType;
@@ -83,21 +84,115 @@ impl fmt::Display for MemoryError {
 
 impl std::error::Error for MemoryError {}
 
-#[derive(Debug, Clone)]
+type PageBuf = [AtomicU8; PAGE_SIZE as usize];
+
+fn zero_page_buf() -> Arc<PageBuf> {
+    Arc::new(std::array::from_fn(|_| AtomicU8::new(0)))
+}
+
+fn copy_page_buf(src: &PageBuf) -> Arc<PageBuf> {
+    Arc::new(std::array::from_fn(|i| {
+        AtomicU8::new(src[i].load(Ordering::Relaxed))
+    }))
+}
+
+fn read_page_buf(buf: &PageBuf, offset: usize, out: &mut [u8]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = buf[offset + i].load(Ordering::Relaxed);
+    }
+}
+
+fn write_page_buf(buf: &PageBuf, offset: usize, data: &[u8]) {
+    for (i, byte) in data.iter().enumerate() {
+        buf[offset + i].store(*byte, Ordering::Relaxed);
+    }
+}
+
+/// Página física compartilhável entre mapeamentos `MAP_SHARED` (inclusive
+/// entre processos snapshotados no fork) e o estado do memfd. Os bytes usam
+/// `AtomicU8` para permitir leitura/escrita segura por aliases; o fastmem do
+/// JIT continua usando o ponteiro host direto (mesmo layout de `u8`).
+#[derive(Clone)]
+pub struct SharedPage {
+    data: Arc<PageBuf>,
+}
+
+impl fmt::Debug for SharedPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedPage").finish_non_exhaustive()
+    }
+}
+
+impl Default for SharedPage {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl SharedPage {
+    pub fn zeroed() -> Self {
+        Self {
+            data: zero_page_buf(),
+        }
+    }
+
+    pub fn read_bytes(&self, offset: usize, out: &mut [u8]) {
+        for (i, slot) in out.iter_mut().enumerate() {
+            let pos = offset + i;
+            *slot = if pos < PAGE_SIZE as usize {
+                self.data[pos].load(Ordering::Relaxed)
+            } else {
+                0
+            };
+        }
+    }
+
+    pub fn write_bytes(&self, offset: usize, data: &[u8]) {
+        let limit = (PAGE_SIZE as usize).saturating_sub(offset);
+        let n = limit.min(data.len());
+        write_page_buf(&self.data, offset, &data[..n]);
+    }
+
+    pub fn fill(&self, value: u8) {
+        for slot in self.data.iter() {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
+    pub fn fill_range(&self, start: usize, end: usize, value: u8) {
+        let end = end.min(PAGE_SIZE as usize);
+        for slot in self.data.iter().take(end).skip(start.min(end)) {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Page {
-    /// Buffer da página compartilhado por fork (COW): `Arc::make_mut` copia
-    /// só quando há mais de um dono; o JIT escreve direto no ponteiro host
-    /// das páginas privadas e as compartilhadas ficam sem entrada na write
-    /// table (o fault de escrita resolve a cópia no kernel).
-    data: Arc<[u8; PAGE_SIZE as usize]>,
+    /// Buffer da página: compartilhado por fork (COW) ou por arquivo
+    /// (`shared == true`, `MAP_SHARED`). Em COW, `Arc::strong_count > 1`
+    /// dispara cópia no primeiro store; páginas `shared` escrevem direto no
+    /// buffer comum e nunca fazem COW.
+    data: Arc<PageBuf>,
     protection: PageProtection,
+    shared: bool,
+}
+
+impl fmt::Debug for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Page")
+            .field("protection", &self.protection)
+            .field("shared", &self.shared)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Page {
     fn zeroed(protection: PageProtection) -> Self {
         Self {
-            data: Arc::new([0u8; PAGE_SIZE as usize]),
+            data: zero_page_buf(),
             protection,
+            shared: false,
         }
     }
 }
@@ -138,12 +233,22 @@ impl GuestMemory {
         copy
     }
 
+    /// Se a página em `addr` é um mapeamento compartilhado (`MAP_SHARED`),
+    /// devolve o handle para a mesma página física (para preservar a
+    /// identidade em `mremap`).
+    pub fn shared_page_handle(&self, addr: u64) -> Option<SharedPage> {
+        let page = self.pages.get(&(addr & !PAGE_MASK))?;
+        page.shared.then(|| SharedPage {
+            data: Arc::clone(&page.data),
+        })
+    }
+
     /// `true` se a página que contém `addr` é um buffer COW compartilhado
     /// (pai e filho após fork).
     pub fn is_cow_shared(&self, addr: u64) -> bool {
         self.pages
             .get(&(addr & !PAGE_MASK))
-            .is_some_and(|page| Arc::strong_count(&page.data) > 1)
+            .is_some_and(|page| !page.shared && Arc::strong_count(&page.data) > 1)
     }
 
     /// Resolve o COW de escrita da página que contém `addr`: copia o buffer
@@ -156,11 +261,12 @@ impl GuestMemory {
         let Some(page) = self.pages.get(&key) else {
             return false;
         };
-        if !page.protection.write || Arc::strong_count(&page.data) <= 1 {
+        if !page.protection.write || page.shared || Arc::strong_count(&page.data) <= 1 {
             return false;
         }
         let page = self.pages.get_mut(&key).expect("página existe");
-        let _ = Arc::make_mut(&mut page.data);
+        let copied = copy_page_buf(&page.data);
+        page.data = copied;
         self.mark_dirty(key, key + PAGE_SIZE);
         self.generation = self.generation.wrapping_add(1);
         true
@@ -246,6 +352,40 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Mapeia `[addr, addr + size)` usando páginas físicas compartilhadas
+    /// (`MAP_SHARED`): todos os mapeamentos e o arquivo apontam para os
+    /// mesmos buffers, então escritas são visíveis ao vivo. `pages` precisa
+    /// cobrir `size / PAGE_SIZE`.
+    pub fn map_shared_pages(
+        &mut self,
+        addr: u64,
+        size: u64,
+        protection: PageProtection,
+        pages: &[SharedPage],
+    ) -> Result<(), MemoryError> {
+        let end = Self::validate_region(addr, size)?;
+        if pages.len() < (size / PAGE_SIZE) as usize {
+            return Err(MemoryError::InvalidSize);
+        }
+        if let Some((&existing, _)) = self.pages.range(addr..end).next() {
+            return Err(MemoryError::AlreadyMapped { addr: existing });
+        }
+        for (i, page) in pages.iter().take((size / PAGE_SIZE) as usize).enumerate() {
+            let cursor = addr + i as u64 * PAGE_SIZE;
+            self.pages.insert(
+                cursor,
+                Page {
+                    data: Arc::clone(&page.data),
+                    protection,
+                    shared: true,
+                },
+            );
+        }
+        self.mark_dirty(addr, end);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
     /// Remove o mapeamento de `[addr, addr + size)`. Páginas já ausentes são ignoradas.
     pub fn unmap(&mut self, addr: u64, size: u64) -> Result<(), MemoryError> {
         let end = Self::validate_region(addr, size)?;
@@ -310,7 +450,7 @@ impl GuestMemory {
     pub fn page_host_ptr(&self, addr: u64) -> Option<*const u8> {
         self.pages
             .get(&(addr & !PAGE_MASK))
-            .map(|page| page.data.as_ptr())
+            .map(|page| page.data.as_ptr() as *const u8)
     }
 
     /// Itera páginas mapeadas: `(endereço da página, ponteiro host, proteção)`.
@@ -318,7 +458,7 @@ impl GuestMemory {
     pub fn iter_pages(&self) -> impl Iterator<Item = (u64, *const u8, PageProtection)> + '_ {
         self.pages
             .iter()
-            .map(|(&addr, page)| (addr, page.data.as_ptr(), page.protection))
+            .map(|(&addr, page)| (addr, page.data.as_ptr() as *const u8, page.protection))
     }
 
     pub fn mapped_pages(&self) -> usize {
@@ -380,8 +520,8 @@ impl GuestMemory {
                     access: AccessType::Read,
                 });
             }
-            let take = (page.data.len() - page_offset).min(out.len() - offset);
-            out[offset..offset + take].copy_from_slice(&page.data[page_offset..page_offset + take]);
+            let take = (PAGE_SIZE as usize - page_offset).min(out.len() - offset);
+            read_page_buf(&page.data, page_offset, &mut out[offset..offset + take]);
             offset += take;
             if offset < out.len() {
                 cursor = cursor
@@ -436,9 +576,12 @@ impl GuestMemory {
                         access: AccessType::Write,
                     });
                 }
-                let copied = Arc::strong_count(&page.data) > 1;
-                let buf = Arc::make_mut(&mut page.data);
-                buf[page_offset..page_offset + take].copy_from_slice(&data[offset..offset + take]);
+                let copied = !page.shared && Arc::strong_count(&page.data) > 1;
+                if copied {
+                    let new_buf = copy_page_buf(&page.data);
+                    page.data = new_buf;
+                }
+                write_page_buf(&page.data, page_offset, &data[offset..offset + take]);
                 (copied, page.protection.exec)
             };
             offset += take;
@@ -636,5 +779,52 @@ mod tests {
         assert!(!ro.cow_resolve(0x20000));
         ro2 = ro2.snapshot();
         assert!(ro2.is_cow_shared(0x20000));
+    }
+
+    #[test]
+    fn shared_pages_are_live_across_mappings_and_snapshot() {
+        let page = SharedPage::zeroed();
+        page.write_bytes(0, b"Hi");
+        let mut a = GuestMemory::new();
+        a.map_shared_pages(
+            0x1000,
+            PAGE_SIZE,
+            PageProtection::READ_WRITE,
+            std::slice::from_ref(&page),
+        )
+        .unwrap();
+        let mut b = GuestMemory::new();
+        b.map_shared_pages(
+            0x2000,
+            PAGE_SIZE,
+            PageProtection::READ_WRITE,
+            std::slice::from_ref(&page),
+        )
+        .unwrap();
+        assert_eq!(a.page_host_ptr(0x1000), b.page_host_ptr(0x2000));
+        // Escrita via um mapeamento é imediatamente visível no outro.
+        a.write_bytes(0x1000, b"live").unwrap();
+        let mut out = [0u8; 4];
+        b.read_bytes(0x2000, &mut out).unwrap();
+        assert_eq!(&out, b"live");
+        // Snapshot (fork) mantém a página compartilhada sem COW.
+        let mut c = a.snapshot();
+        assert!(!c.is_cow_shared(0x1000));
+        assert_eq!(c.page_host_ptr(0x1000), a.page_host_ptr(0x1000));
+        c.write_bytes(0x1000, b"snap").unwrap();
+        assert_eq!(c.page_host_ptr(0x1000), a.page_host_ptr(0x1000));
+        b.read_bytes(0x2000, &mut out).unwrap();
+        assert_eq!(&out, b"snap");
+        a.read_bytes(0x1000, &mut out).unwrap();
+        assert_eq!(&out, b"snap");
+        // Mesmo compartilhada, a proteção continua sendo aplicada ao guest.
+        b.protect(0x2000, PAGE_SIZE, PageProtection::READ).unwrap();
+        assert!(matches!(
+            b.write_bytes(0x2000, &[0]),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        b.write_bytes_force(0x2000, b"FORC").unwrap();
+        a.read_bytes(0x1000, &mut out).unwrap();
+        assert_eq!(&out, b"FORC");
     }
 }

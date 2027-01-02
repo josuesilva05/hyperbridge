@@ -1,0 +1,22 @@
+# Android NDK oficial usado para compilar o fixture NDK do G3 (fora do repo).
+# Fonte: https://developer.android.com/ndk/downloads (arquivo oficial Google).
+# O binário compilado (tests/fixtures/ndk_probe_aarch64.elf) é versionado;
+# o NDK em si não é redistribuído por este repositório.
+
+[ndk-r21e]
+file = "android-ndk-r21e-windows-x86_64.zip"
+url = "https://dl.google.com/android/repository/android-ndk-r21e-windows-x86_64.zip"
+size = 1109665123
+sha1 = "FC44FEA8BB3F5A6789821F40F41DCE2D2CD5DC30"
+sha256 = "F71307C5C572E2C163D602B3704B8BC024BEC0C43BA2800DE36BD10F3A21492B"
+target = "aarch64-linux-android30"
+toolchain = "toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android30-clang.cmd"
+notes = """
+Extrair apenas toolchains/llvm/prebuilt/windows-x86_64 do ZIP num diretório
+fora do repo (ex.: %LOCALAPPDATA%/hyperbridge/android-ndk-r21e) e compilar o
+probe com:
+  aarch64-linux-android30-clang -O2 tests/fixtures/src/ndk_probe_aarch64.c \
+      -o tests/fixtures/ndk_probe_aarch64.elf -ldl
+O sistema de arquivos de execução é o sysroot AOSP API 30 real (linker64/libc
+da imagem baixada em assets/aosp-image/manifest.toml).
+"""

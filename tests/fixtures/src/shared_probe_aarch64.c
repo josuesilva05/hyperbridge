@@ -116,6 +116,38 @@ void _start(void) {
     if (sc(SYS_munmap, pp, 8192, 0, 0) != 0) exit(597);
     if (!pread4(fd, 0, buf) || buf[0] != 'C') exit(598);
 
+    // Coerência viva: dois mapeamentos MAP_SHARED e o fd veem as escritas
+    // uns dos outros imediatamente, sem msync/munmap/remapeamento.
+    long pl = sc6(SYS_mmap, 0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (pl < 0 || pl == -1) exit(589);
+    char* live = (char*)pl;
+    if (live[0] != 'C' || live[1] != 'Z' || live[2] != 'Q') exit(589);
+    live[3] = 'W';
+    if (!pread4(fd, 0, buf) || !eq4(buf, "CZQW")) exit(589);
+    // Escrita pelo fd visível na hora no mapeamento.
+    if (sc(SYS_pwrite64, fd, (long)"FD!!", 4, 0) != 4) exit(590);
+    if (!eq4(live, "FD!!")) exit(590);
+    // Escrita na segunda página também fica viva.
+    if (sc(SYS_pwrite64, fd, (long)"MEM!", 4, 4096) != 4) exit(590);
+    if (!eq4(live + 4096, "MEM!")) exit(590);
+    if (sc(SYS_pwrite64, fd, (long)"LIVE", 4, 0) != 4) exit(589);
+    // Filho forkado escreve na página compartilhada; pai vê sem sync.
+    live[4] = 'I';
+    long pid2 = fork();
+    if (pid2 == 0) {
+        live[4] = 'K';
+        sc(SYS_exit_group, 7, 0, 0, 0);
+        for (;;) {
+        }
+    }
+    if (pid2 < 0) exit(589);
+    int st2 = 0;
+    if (sc(SYS_wait4, pid2, (long)&st2, 0, 0) != pid2 ||
+        (st2 & 0x7f) != 0 || ((st2 >> 8) & 0xff) != 7)
+        exit(589);
+    if (live[4] != 'K') exit(590);
+    if (sc(SYS_munmap, pl, 8192, 0, 0) != 0) exit(590);
+
     out("shared ok\n");
     exit(59);
 }
