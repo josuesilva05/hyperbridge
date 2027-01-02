@@ -104,10 +104,132 @@ const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 
 #[derive(Debug)]
+enum FileData {
+    Host(File),
+    /// Arquivo sintético (ex.: `/proc/self/maps`): conteúdo em memória.
+    Mem {
+        data: Vec<u8>,
+        pos: u64,
+    },
+}
+
+#[derive(Debug)]
 struct OpenFile {
-    file: File,
+    data: FileData,
     #[allow(dead_code)]
     path: PathBuf,
+}
+
+impl OpenFile {
+    fn host(file: File, path: PathBuf) -> Self {
+        Self {
+            data: FileData::Host(file),
+            path,
+        }
+    }
+
+    fn mem(data: Vec<u8>, path: PathBuf) -> Self {
+        Self {
+            data: FileData::Mem { data, pos: 0 },
+            path,
+        }
+    }
+
+    /// Lê até `out.len()` bytes (de `offset` se dado; senão da posição atual).
+    fn read_into(&mut self, offset: Option<u64>, out: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.data {
+            FileData::Host(f) => {
+                if let Some(off) = offset {
+                    f.seek(SeekFrom::Start(off))?;
+                }
+                f.read(out)
+            }
+            FileData::Mem { data, pos } => {
+                let start = offset.unwrap_or(*pos) as usize;
+                if start >= data.len() {
+                    if offset.is_none() {
+                        *pos = data.len() as u64;
+                    }
+                    return Ok(0);
+                }
+                let n = out.len().min(data.len() - start);
+                out[..n].copy_from_slice(&data[start..start + n]);
+                if offset.is_none() {
+                    *pos = (start + n) as u64;
+                }
+                Ok(n)
+            }
+        }
+    }
+
+    fn write_data(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut self.data {
+            FileData::Host(f) => Write::write(f, buf),
+            FileData::Mem { data, pos } => {
+                let start = *pos as usize;
+                if start + buf.len() > data.len() {
+                    data.resize(start + buf.len(), 0);
+                }
+                data[start..start + buf.len()].copy_from_slice(buf);
+                *pos = (start + buf.len()) as u64;
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn position(&mut self) -> std::io::Result<u64> {
+        match &mut self.data {
+            FileData::Host(f) => f.stream_position(),
+            FileData::Mem { pos, .. } => Ok(*pos),
+        }
+    }
+
+    fn length(&mut self) -> std::io::Result<u64> {
+        match &mut self.data {
+            FileData::Host(f) => f.seek(SeekFrom::End(0)),
+            FileData::Mem { data, .. } => Ok(data.len() as u64),
+        }
+    }
+
+    fn seek_to(&mut self, pos: u64) -> std::io::Result<u64> {
+        match &mut self.data {
+            FileData::Host(f) => f.seek(SeekFrom::Start(pos)),
+            FileData::Mem { pos: p, .. } => {
+                *p = pos;
+                Ok(pos)
+            }
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<OpenFile> {
+        let data = match &self.data {
+            FileData::Host(f) => FileData::Host(f.try_clone()?),
+            FileData::Mem { data, pos } => FileData::Mem {
+                data: data.clone(),
+                pos: *pos,
+            },
+        };
+        Ok(OpenFile {
+            data,
+            path: self.path.clone(),
+        })
+    }
+
+    fn fstat_bytes(&self, out: &mut [u8; STAT_SIZE]) -> bool {
+        match &self.data {
+            FileData::Host(f) => match f.metadata() {
+                Ok(meta) => {
+                    fill_stat(&meta, out);
+                    true
+                }
+                Err(_) => false,
+            },
+            FileData::Mem { data, .. } => {
+                fill_stat_raw(data.len() as u64, false, out);
+                true
+            }
+        }
+    }
 }
 
 /// Pedido de thread criado por `clone(CLONE_THREAD...)`: o driver do
@@ -221,11 +343,46 @@ fn read_guest_u64(memory: &GuestMemory, addr: u64) -> Result<u64, hyperbridge_me
     memory.read_u64(untag(addr))
 }
 
+/// Gera o texto de `/proc/self/maps` a partir das páginas materiais do
+/// `GuestMemory` (agrupa páginas contíguas com a mesma proteção).
+fn build_proc_maps(memory: &GuestMemory) -> String {
+    let mut out = String::new();
+    let mut cur: Option<(u64, u64, PageProtection)> = None;
+    for (addr, _ptr, prot) in memory.iter_pages() {
+        match cur {
+            Some((start, end, p)) if p == prot && end == addr => {
+                cur = Some((start, addr + PAGE_SIZE, p));
+            }
+            Some((start, end, p)) => {
+                push_maps_line(&mut out, start, end, p);
+                cur = Some((addr, addr + PAGE_SIZE, prot));
+            }
+            None => cur = Some((addr, addr + PAGE_SIZE, prot)),
+        }
+    }
+    if let Some((start, end, p)) = cur {
+        push_maps_line(&mut out, start, end, p);
+    }
+    out
+}
+
+fn push_maps_line(out: &mut String, start: u64, end: u64, p: PageProtection) {
+    let r = if p.read { 'r' } else { '-' };
+    let w = if p.write { 'w' } else { '-' };
+    let x = if p.exec { 'x' } else { '-' };
+    out.push_str(&format!(
+        "{start:08x}-{end:08x} {r}{w}{x}p 00000000 00:00 0 \n"
+    ));
+}
+
 fn fill_stat(meta: &std::fs::Metadata, out: &mut [u8; STAT_SIZE]) {
+    fill_stat_raw(meta.len(), meta.is_dir(), out);
+}
+
+fn fill_stat_raw(size: u64, is_dir: bool, out: &mut [u8; STAT_SIZE]) {
     out.fill(0);
-    let is_dir = meta.is_dir();
     let mode: u32 = if is_dir { 0o040755 } else { 0o100755 };
-    let size = meta.len() as i64;
+    let size = size as i64;
     let blocks = (size + 511) / 512;
     const MTIME: i64 = 1_700_000_000;
     out[8..16].copy_from_slice(&1u64.to_le_bytes()); // st_ino
@@ -329,7 +486,7 @@ impl MinimalKernel {
                 let Some(of) = self.files.get_mut(&other) else {
                     return err(EBADF);
                 };
-                match Write::write(&mut of.file, data) {
+                match of.write_data(data) {
                     Ok(n) => ok(n as u64),
                     Err(_) => err(EIO),
                 }
@@ -433,6 +590,15 @@ impl MinimalKernel {
         let accmode = flags & 3; // 0=RDONLY, 1=WRONLY, 2=RDWR
         let is_path = flags & 0o10000000 != 0; // O_PATH
         let create = flags & 0o100 != 0;
+        // /proc/self/maps sintético: VMAs derivadas do GuestMemory atual.
+        if path == "/proc/self/maps" {
+            let data = build_proc_maps(memory);
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files
+                .insert(fd, OpenFile::mem(data.into_bytes(), PathBuf::from(&path)));
+            return ok(fd);
+        }
         // Dispositivo nulo: o linker abre /dev/null (ou o alias selinux) O_RDWR.
         if path == "/dev/null" || path == "/sys/fs/selinux/null" {
             let dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -441,13 +607,8 @@ impl MinimalKernel {
             };
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files.insert(
-                fd,
-                OpenFile {
-                    file,
-                    path: PathBuf::from(&path),
-                },
-            );
+            self.files
+                .insert(fd, OpenFile::host(file, PathBuf::from(&path)));
             return ok(fd);
         }
         let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
@@ -473,13 +634,7 @@ impl MinimalKernel {
         };
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.files.insert(
-            fd,
-            OpenFile {
-                file,
-                path: host_path,
-            },
-        );
+        self.files.insert(fd, OpenFile::host(file, host_path));
         ok(fd)
     }
 
@@ -493,10 +648,10 @@ impl MinimalKernel {
                 // F_DUPFD / F_DUPFD_CLOEXEC
                 let new_fd = self.next_fd.max(arg);
                 if let Some(of) = self.files.get(&fd) {
-                    let (Ok(clone), path) = (of.file.try_clone(), of.path.clone()) else {
+                    let Ok(clone) = of.try_clone() else {
                         return err(EIO);
                     };
-                    self.files.insert(new_fd, OpenFile { file: clone, path });
+                    self.files.insert(new_fd, clone);
                 }
                 self.next_fd = new_fd + 1;
                 ok(new_fd)
@@ -521,10 +676,10 @@ impl MinimalKernel {
             return err(EINVAL);
         }
         if let Some(of) = self.files.get(&oldfd) {
-            let (Ok(clone), path) = (of.file.try_clone(), of.path.clone()) else {
+            let Ok(clone) = of.try_clone() else {
                 return err(EIO);
             };
-            self.files.insert(newfd, OpenFile { file: clone, path });
+            self.files.insert(newfd, clone);
             return ok(newfd);
         }
         if oldfd <= 2 {
@@ -559,13 +714,8 @@ impl MinimalKernel {
         let Some(of) = self.files.get_mut(&fd) else {
             return err(EBADF);
         };
-        if let Some(off) = offset {
-            if of.file.seek(SeekFrom::Start(off)).is_err() {
-                return err(EINVAL);
-            }
-        }
         let mut data = vec![0u8; len];
-        let n = match of.file.read(&mut data) {
+        let n = match of.read_into(offset, &mut data) {
             Ok(n) => n,
             Err(_) => return err(EINVAL),
         };
@@ -581,23 +731,17 @@ impl MinimalKernel {
         };
         let pos = match whence {
             0 => offset as i64, // SEEK_SET
-            1 => {
-                let cur = match of.file.stream_position() {
-                    Ok(p) => p as i64,
-                    Err(_) => return err(EINVAL),
-                };
-                cur + offset as i64
-            }
-            2 => {
-                let end = match of.file.seek(SeekFrom::End(0)) {
-                    Ok(p) => p as i64,
-                    Err(_) => return err(EINVAL),
-                };
-                end + offset as i64
-            }
+            1 => match of.position() {
+                Ok(cur) => cur as i64 + offset as i64,
+                Err(_) => return err(EINVAL),
+            },
+            2 => match of.length() {
+                Ok(end) => end as i64 + offset as i64,
+                Err(_) => return err(EINVAL),
+            },
             _ => return err(EINVAL),
         };
-        if pos < 0 || of.file.seek(SeekFrom::Start(pos as u64)).is_err() {
+        if pos < 0 || of.seek_to(pos as u64).is_err() {
             return err(EINVAL);
         }
         ok(pos as u64)
@@ -607,11 +751,10 @@ impl MinimalKernel {
         let Some(of) = self.files.get(&fd) else {
             return err(EBADF);
         };
-        let Ok(meta) = of.file.metadata() else {
-            return err(EBADF);
-        };
         let mut out = [0u8; STAT_SIZE];
-        fill_stat(&meta, &mut out);
+        if !of.fstat_bytes(&mut out) {
+            return err(EBADF);
+        }
         if write_guest(memory, statbuf, &out).is_err() {
             return err(EFAULT);
         }
@@ -629,33 +772,41 @@ impl MinimalKernel {
         let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
             return err(EFAULT);
         };
+        let mut out = [0u8; STAT_SIZE];
         // /proc sintético: /proc/self/exe -> linker64 do sysroot; /proc/self/fd/N -> arquivo do fd.
-        let meta = if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
+        if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
             let Some(root) = &self.sysroot else {
                 return err(ENOENT);
             };
-            std::fs::metadata(root.join("system").join("bin").join("linker64"))
+            let Ok(meta) = std::fs::metadata(root.join("system").join("bin").join("linker64"))
+            else {
+                return err(ENOENT);
+            };
+            fill_stat(&meta, &mut out);
         } else if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
             match rest.parse::<u64>().ok().and_then(|fd| self.files.get(&fd)) {
-                Some(of) => of.file.metadata(),
+                Some(of) => {
+                    if !of.fstat_bytes(&mut out) {
+                        return err(ENOENT);
+                    }
+                }
                 None => return err(ENOENT),
             }
         } else {
             let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
                 return err(ENOENT);
             };
-            if flags & 0x100 != 0 {
+            let meta = if flags & 0x100 != 0 {
                 // AT_SYMLINK_NOFOLLOW: sysroot host não tem symlinks.
                 std::fs::symlink_metadata(&host_path)
             } else {
                 std::fs::metadata(&host_path)
-            }
-        };
-        let Ok(meta) = meta else {
-            return err(ENOENT);
-        };
-        let mut out = [0u8; STAT_SIZE];
-        fill_stat(&meta, &mut out);
+            };
+            let Ok(meta) = meta else {
+                return err(ENOENT);
+            };
+            fill_stat(&meta, &mut out);
+        }
         if write_guest(memory, statbuf, &out).is_err() {
             return err(EFAULT);
         }
@@ -913,9 +1064,6 @@ impl MinimalKernel {
             let Some(of) = self.files.get_mut(&fd) else {
                 return err(EBADF);
             };
-            if of.file.seek(SeekFrom::Start(offset)).is_err() {
-                return err(EINVAL);
-            }
             if let Err(e) = memory.map_zeroed(target, len, protection) {
                 return match e {
                     hyperbridge_memory::MemoryError::AlreadyMapped { .. } => err(ENOMEM),
@@ -928,15 +1076,17 @@ impl MinimalKernel {
             let mut buf = vec![0u8; 64 * 1024];
             let mut done = 0usize;
             let total = len as usize;
+            let mut pos = offset;
             while done < total {
                 let want = (total - done).min(buf.len());
-                match of.file.read(&mut buf[..want]) {
+                match of.read_into(Some(pos), &mut buf[..want]) {
                     Ok(0) => break,
                     Ok(n) => {
                         if write_guest(memory, target + done as u64, &buf[..n]).is_err() {
                             break;
                         }
                         done += n;
+                        pos += n as u64;
                     }
                     Err(_) => break,
                 }
@@ -1699,6 +1849,38 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ENOMEM as i64)
         );
+    }
+
+    #[test]
+    fn proc_self_maps_reflects_guest_memory_mappings() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.map_zeroed(0x5000, 0x1000, PageProtection::READ_EXEC)
+            .unwrap();
+        mem.write_bytes(0x1000, b"/proc/self/maps\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x1100, 0x800, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut buf = vec![0u8; n];
+        mem.read_bytes(0x1100, &mut buf).unwrap();
+        let maps = String::from_utf8(buf).unwrap();
+        assert!(maps.contains("rw-p"), "{maps}");
+        assert!(maps.contains("r-xp"), "{maps}");
+        assert!(maps.contains("00001000-00002000"), "{maps}");
+
+        // lseek(0) e relê o mesmo conteúdo (arquivo em memória).
+        let req = SyscallRequest::new(NR_LSEEK, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x1100, 0x800, 0, 0, 0]);
+        let n2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        assert_eq!(n2, n);
+
+        // fstat do arquivo sintético: tamanho = tamanho do mapa.
+        let req = SyscallRequest::new(NR_FSTAT, [fd, 0x1F00, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert!(mem.read_u64(0x1F00 + 48).unwrap() >= n as u64);
     }
 
     #[test]

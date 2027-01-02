@@ -373,6 +373,10 @@ fn elf_test_fixture_exercises_tls_phdr_and_dlopen() {
     );
     assert!(stdout.starts_with("OK\n"), "saída inesperada: {stdout:?}");
     assert!(
+        stdout.contains("maps ok\n"),
+        "faltou a linha 'maps ok' (/proc/self/maps dinâmico): {stdout:?}"
+    );
+    assert!(
         stdout.contains("elf-test ok\n"),
         "faltou a linha final 'elf-test ok': {stdout:?}"
     );

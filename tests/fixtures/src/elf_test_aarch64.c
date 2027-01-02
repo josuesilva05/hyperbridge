@@ -32,6 +32,9 @@ struct dl_phdr_info {
 };
 
 extern long write(int fd, const void* buf, unsigned long count);
+extern long read(int fd, void* buf, unsigned long count);
+extern int open(const char* path, int flags, ...);
+extern int close(int fd);
 extern void* malloc(unsigned long size);
 extern void free(void* ptr);
 extern void exit(int code) __attribute__((noreturn));
@@ -59,6 +62,7 @@ static void out(const char* s) {
 
 static int g_mods = 0;
 static int g_saw_libc = 0;
+static char g_maps[2048];
 
 static int phdr_cb(struct dl_phdr_info* info, unsigned long size, void* data) {
     (void)size;
@@ -112,6 +116,23 @@ void _start(void) {
     if (dl_iterate_phdr(phdr_cb, 0) != 0) exit(49);
     if (g_mods < 2) exit(50);
     if (!g_saw_libc) exit(51);
+
+    // 6) /proc/self/maps dinâmico: abre, lê e procura permissões r-xp e rw-p
+    int mfd = open("/proc/self/maps", 0);
+    if (mfd < 0) exit(52);
+    long mn = read(mfd, g_maps, sizeof(g_maps) - 1);
+    close(mfd);
+    if (mn <= 0) exit(53);
+    g_maps[mn] = 0;
+    int has_rx = 0, has_rw = 0;
+    for (long i = 0; i + 4 <= mn; i++) {
+        if (g_maps[i] == ' ' && g_maps[i + 1] == 'r') {
+            if (g_maps[i + 2] == '-' && g_maps[i + 3] == 'x') has_rx = 1;
+            if (g_maps[i + 2] == 'w' && g_maps[i + 3] == '-') has_rw = 1;
+        }
+    }
+    if (!has_rx || !has_rw) exit(54);
+    out("maps ok\n");
 
     out(msg_ok);
     exit(0);
