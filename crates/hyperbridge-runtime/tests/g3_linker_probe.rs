@@ -2561,3 +2561,37 @@ fn netlink_probe_getifaddrs_over_virtual_route_netlink() {
         out.unsupported
     );
 }
+
+#[test]
+fn syslibs2_probe_loads_heavy_system_libraries_and_opensl() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/syslibs2_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 62
+        }),
+        "syslibs2 probe deveria sair com 62 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert!(stdout.ends_with("syslibs2 ok\n"));
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}

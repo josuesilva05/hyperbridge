@@ -1006,6 +1006,20 @@ netmask das duas famílias → `"netlink ok\n"`, exit 61 (~390 fatias,
 `unsupported: []`). É um NETLINK_ROUTE mínimo (sem rotas/neigh/rtnetlink
 completo).
 
+Quinquagésimo nono teste (`syslibs2_probe_aarch64.elf`): **bibliotecas de
+sistema mais pesadas** via `dlopen` — `libsync.so`, `libui.so` (cadeia
+gralloc/HIDL/NDK graphics), `libgui.so` (≈1 MB: SurfaceFlinger/binder/HIDL
+token/bufferhub/EGL/GLESv2/input) e `libinput.so` (binder/ui) carregam e
+resolvem símbolos (`sync_file_info`, `decodeRange`, `DebugEGLImageTracker::
+getInstance`, `InputEvent::nextId`) com `unsupported: []`; `libOpenSLES.so`
+(-> `libwilhelm` -> `libmedia` -> `libandroidicu.so`) falha de forma limpa
+com `dlerror` porque `libandroidicu.so` não existe na partição `system`
+sem o APEX `com.android.i18n` (verificado também em `system_ext`/`product`/
+`vendor`); se a lib existir, o probe exercita `slCreateEngine`/`Destroy`.
+Saída `libsync.so:ok ... syslibs2 ok\n`, exit 62 (~3829 fatias — o linker
+real relocaliza ~40 DSOs reais incluindo libc++/binder/HIDL; `unsupported:
+[]`).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
