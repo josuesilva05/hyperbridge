@@ -891,6 +891,42 @@ fn epoll_probe_adds_mods_dels_and_waits_on_pipe_and_eventfd() {
 }
 
 #[test]
+fn png_probe_dlopens_cxx_library_and_resolves_dependencies() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // dlopen("libpng.so") carrega a cadeia libpng -> libc++.so + libz.so;
+    // dlsym no handle encontra png_access_version_number/png_sig_cmp e,
+    // pelas dependências, crc32/zlibVersion (CRC de "123456789").
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/png_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 28
+        }),
+        "png probe deveria sair com 28 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"png ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

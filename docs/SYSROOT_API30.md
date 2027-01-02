@@ -277,6 +277,14 @@ por worker que escreve no pipe, `EPOLLHUP` ao fechar a escrita e os erros →
 `"epoll ok\n"`, exit 27 (~466 fatias, `unsupported: []`). +1 teste unitário no
 kernel.
 
+Décimo nono teste (`png_probe_aarch64.elf`): **`dlopen` de biblioteca C++ com
+cadeia de dependências** — `dlopen("libpng.so")` faz o linker carregar
+`libc++.so` e `libz.so` (DT_NEEDED transitivos de uma `.so` C++ real do AOSP,
+com constructors); `dlsym` no handle de libpng encontra `png_access_version_number`
+(≥ 1.6) e `png_sig_cmp` (assinatura PNG vs lixo/JPEG) e, pelas dependências,
+`crc32` (CRC-32 de `"123456789"` = `0xCBF43926`) e `zlibVersion` →
+`"png ok\n"`, exit 28 (~418 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
