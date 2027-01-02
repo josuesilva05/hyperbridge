@@ -52,6 +52,16 @@ void _start(void) {
     for (long i = 0; i < cexp; i++) {
         if (buf[i] != cmd_expected[i]) sc5(SYS_exit_group, 79, 0, 0, 0, 0);
     }
+    long efd = sc5(SYS_openat, AT_FDCWD, (long)"/proc/self/environ", 0, 0, 0);
+    if (efd < 3) sc5(SYS_exit_group, 79, 0, 0, 0, 0);
+    long en = sc5(SYS_read, efd, (long)buf, sizeof(buf), 0, 0);
+    sc5(57, efd, 0, 0, 0, 0);
+    const char env_expected[] = "A=B\0C=D";
+    const long eexp = (long)sizeof(env_expected);
+    if (en != eexp) sc5(SYS_exit_group, 79, 0, 0, 0, 0);
+    for (long i = 0; i < eexp; i++) {
+        if (buf[i] != env_expected[i]) sc5(SYS_exit_group, 79, 0, 0, 0, 0);
+    }
     sc5(SYS_exit_group, 78, 0, 0, 0, 0);
     for (;;) {
     }

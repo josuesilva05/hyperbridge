@@ -948,6 +948,8 @@ pub struct MinimalKernel {
     /// `/proc/<pid>/exe` (caminho do executável) por processo; processos
     /// não-exec'd (driver) usam `/system/bin/linker64` como fallback.
     proc_exe: BTreeMap<u64, String>,
+    /// `/proc/<pid>/environ` (envp separado por NUL).
+    proc_environ: BTreeMap<u64, Vec<u8>>,
     /// Estado de mm (arenas/reservas) por pid de processo.
     proc_mm: BTreeMap<u64, ProcMm>,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
@@ -1378,6 +1380,7 @@ impl MinimalKernel {
             proc_fd_tables: BTreeMap::new(),
             proc_cmdline: BTreeMap::new(),
             proc_exe: BTreeMap::new(),
+            proc_environ: BTreeMap::new(),
             proc_mm: BTreeMap::new(),
             next_tid: 1001,
             pending_clones: Vec::new(),
@@ -1881,6 +1884,14 @@ impl MinimalKernel {
             let fd = self.next_fd;
             self.next_fd += 1;
             let mut of = OpenFile::host(file, PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
+            return ok(fd);
+        }
+        if let Some(entries) = self.synthetic_proc_dir(&path) {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            let mut of = OpenFile::dir(entries, PathBuf::from(&path));
             of.cloexec = cloexec;
             self.files.insert(fd, of);
             return ok(fd);
@@ -5544,6 +5555,7 @@ impl MinimalKernel {
             self.proc_stops.remove(&pid);
             self.proc_cmdline.remove(&pid);
             self.proc_exe.remove(&pid);
+            self.proc_environ.remove(&pid);
         }
         // O wait4 dorme no pai: o status vai para a memoria DELE, aplicada no
         // inicio da proxima fatia pelo driver.
@@ -5691,6 +5703,7 @@ impl MinimalKernel {
                 self.proc_stops.remove(&pid);
                 self.proc_cmdline.remove(&pid);
                 self.proc_exe.remove(&pid);
+                self.proc_environ.remove(&pid);
             }
             Self::write_wait_status(status_ptr, rusage_ptr, event, memory);
             return ok(pid);
@@ -5911,6 +5924,12 @@ impl MinimalKernel {
             cmdline.push(0);
         }
         self.proc_cmdline.insert(pid, cmdline);
+        let mut environ = Vec::new();
+        for var in &envp {
+            environ.extend_from_slice(var.as_bytes());
+            environ.push(0);
+        }
+        self.proc_environ.insert(pid, environ);
         // exec bem-sucedido: fecha fds FD_CLOEXEC do processo.
         let owner = self.active_pid;
         let cloexec_fds: Vec<u64> = self
@@ -6697,6 +6716,9 @@ impl MinimalKernel {
             }
             if let Some(exe) = self.proc_exe.get(&parent_pid).cloned() {
                 self.proc_exe.insert(logical, exe);
+            }
+            if let Some(env) = self.proc_environ.get(&parent_pid).cloned() {
+                self.proc_environ.insert(logical, env);
             }
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
             // Filho herda o layout de VA do pai, com arenas/reservas próprias.
@@ -7650,6 +7672,46 @@ impl MinimalKernel {
         }
     }
 
+    /// Diretórios sintéticos de `/proc` (`/proc`, `/proc/self`,
+    /// `/proc/self/fd`, `/proc/self/task`) p/ `opendir`/`getdents64`.
+    fn synthetic_proc_dir(&self, path: &str) -> Option<Vec<(String, u8)>> {
+        let mut entries: Vec<(String, u8)> =
+            vec![(".".to_string(), DT_DIR), ("..".to_string(), DT_DIR)];
+        match path {
+            "/proc" => {
+                entries.push(("self".to_string(), DT_LNK));
+                entries.push(("thread-self".to_string(), DT_LNK));
+            }
+            "/proc/self" | "/proc/thread-self" => {
+                for name in [
+                    "cmdline", "comm", "environ", "exe", "fd", "limits", "maps", "stat", "statm",
+                    "status", "task",
+                ] {
+                    entries.push((name.to_string(), DT_REG));
+                }
+            }
+            "/proc/self/fd" | "/proc/thread-self/fd" => {
+                let mut fds: Vec<u64> = vec![0, 1, 2];
+                fds.extend(self.files.keys().copied());
+                fds.sort_unstable();
+                fds.dedup();
+                for fd in fds {
+                    entries.push((fd.to_string(), DT_LNK));
+                }
+            }
+            "/proc/self/task" | "/proc/thread-self/task" => {
+                let mut tids = self.logical_threads_of_pid(self.active_pid);
+                tids.sort_unstable();
+                tids.dedup();
+                for tid in tids {
+                    entries.push((tid.to_string(), DT_DIR));
+                }
+            }
+            _ => return None,
+        }
+        Some(entries)
+    }
+
     /// Arquivos sintéticos de `/proc/self` (e `/proc/self/task/<tid>`).
     fn synthetic_proc_file(&self, path: &str, memory: &GuestMemory) -> Option<Vec<u8>> {
         let pid = self.active_pid;
@@ -7660,6 +7722,7 @@ impl MinimalKernel {
             "/proc/self/stat" => Some(self.build_proc_stat(pid, memory).into_bytes()),
             "/proc/self/statm" => Some(self.build_proc_statm(memory).into_bytes()),
             "/proc/self/limits" => Some(PROC_LIMITS.as_bytes().to_vec()),
+            "/proc/self/environ" => Some(self.proc_environ.get(&pid).cloned().unwrap_or_default()),
             "/proc/self/comm" | "/proc/thread-self/comm" => {
                 Some(format!("{}\n", self.thread_name(pid)).into_bytes())
             }
@@ -10552,6 +10615,13 @@ mod tests {
             k.synthetic_proc_file("/proc/self/cmdline", &mem),
             Some(b"/system/bin/probe\0".to_vec())
         );
+        // Diretórios sintéticos /proc/self/fd e /proc/self/task.
+        let fd_entries = k.synthetic_proc_dir("/proc/self/fd").unwrap();
+        assert!(fd_entries.iter().any(|(n, _)| n == "0"));
+        assert!(fd_entries.iter().any(|(n, _)| n == "2"));
+        let task_entries = k.synthetic_proc_dir("/proc/self/task").unwrap();
+        assert!(task_entries.iter().any(|(n, _)| n == "1000"));
+        assert!(k.synthetic_proc_dir("/proc/self/nope").is_none());
     }
 
     #[test]
