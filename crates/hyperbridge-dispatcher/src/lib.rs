@@ -82,6 +82,12 @@ pub trait ExitServices {
         Vec::new()
     }
 
+    /// Escritas adiadas que ignoram a proteção de escrita do guest (ex.:
+    /// atualização ao vivo de `/dev/__properties__` mapeado só-leitura).
+    fn take_forced_writes(&mut self, _thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
+
     /// Falta de memória síncrona (SIGSEGV): o serviço pode entregar o sinal
     /// no `context` (handler) ou terminar a thread no default.
     fn memory_fault(

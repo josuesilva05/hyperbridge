@@ -1041,6 +1041,27 @@ mapeamento do processo que já tinha inicializado a área não é atualizado ao
 vivo (o valor novo vale para novos mapeamentos/exec); `__system_property_set`
 usa o protocolo antigo (sem `ro.property_service.version` novo).
 
+Sexagésimo primeiro teste (`props_live_probe_aarch64.elf`): **atualização ao
+vivo da área `/dev/__properties__` já mapeada**. O arquivo do contexto passou
+a ter tamanho fixo de 64 KiB (`PROP_AREA_FILE_SIZE`; o header mantém o
+`bytes_used` real), o `ProcMm` registra os mapeamentos desse arquivo por
+processo (`prop_maps`) e, quando o property service altera o store, o kernel
+regenera a `prop_area` e compara página a página com a anterior, enfileirando
+só as páginas mudadas como **escritas forçadas** (`pending_force_writes` +
+`GuestMemory::write_bytes_force`, que ignora a proteção somente-leitura mas
+mantém COW/dirty tracking) para as threads de cada processo com a área
+mapeada; `ExitServices::take_forced_writes` faz o runtime aplicá-las no
+início da próxima fatia, inclusive em processos forkados (o `ProcMm` clonado
+herda `prop_maps`). `munmap`/`MAP_FIXED`/`mremap` recortam/ajustam os
+mapeamentos rastreados. O probe: no mesmo processo, `__system_property_set`
+de uma propriedade nova (`persist.hb.live=live-one`) e a mudança de
+tamanho de `persist.sys.timezone` são lidas na hora por
+`__system_property_get`/`__system_property_find`; um filho forkado cria
+`persist.hb.child=from-child` e vê o valor (e o do pai) na hora, e o pai vê
+o valor após o `wait4`; um segundo filho altera `persist.hb.live=kid-set` e
+o pai lê o novo valor ao retomar → `"props-live ok\n"`, exit 64 (~444
+fatias, `unsupported: []`; +1 teste unitário no kernel, 50 no total).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
@@ -1131,13 +1152,14 @@ em memória (sem copiar nada da imagem AOSP):
 - área do contexto: `prop_area` com header de 128 B + trie `prop_bt`
   (`left`/`right`/`children`/`prop`; a BST ordena por comprimento do nome e
   depois lexicograficamente) e registros `prop_info`
-  (`serial=len<<24`, valor em +4, nome em +0x60). Tabela fixa com 23
-  propriedades (`ro.build.version.sdk=30`, `ro.product.model=HyperBridge`,
+  (`serial=len<<24`, valor em +4, nome em +0x60), com as 23 propriedades
+  iniciais (`ro.build.version.sdk=30`, `ro.product.model=HyperBridge`,
   `persist.sys.timezone=UTC`, `sys.boot_completed=1`, ...).
-- Limitações: não há `__system_property_set`/`init`; o conjunto é estático.
-  Probes freestanding com `_start` próprio chamam `__system_properties_init()`
-  explicitamente; binários com CRT normal (ex.: toybox/sh) já passam por
-  `__libc_init_common`.
+- O store é dinâmico: `/dev/socket/property_service` aceita `prop_msg` (128 B)
+  e adiciona/altera propriedades; a área mapeada é atualizada ao vivo por
+  escritas forçadas nas páginas mudadas (60º/61º testes). Probes freestanding
+  com `_start` próprio chamam `__system_properties_init()` explicitamente;
+  binários com CRT normal (ex.: toybox/sh) já passam por `__libc_init_common`.
 
 ## 6. Próximos passos do G3
 1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP

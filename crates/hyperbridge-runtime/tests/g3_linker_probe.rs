@@ -2631,3 +2631,39 @@ fn props2_probe_system_property_set_updates_virtual_store_for_new_process() {
         out.unsupported
     );
 }
+
+#[test]
+fn props_live_probe_updates_already_mapped_property_area() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Area /dev/__properties__ ja mapeada (somente-leitura) e atualizada ao
+    // vivo pelo property service: nova prop e mudanca de valor no mesmo
+    // processo, set em filho forkado visto nele e no pai apos wait4.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/props_live_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 64
+        }),
+        "props-live probe deveria sair com 64 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"props-live ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}

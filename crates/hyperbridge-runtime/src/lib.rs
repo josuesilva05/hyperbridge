@@ -162,6 +162,9 @@ impl Runtime {
         for (addr, bytes) in services.take_pending_writes(thread_id) {
             let _ = memory.write_bytes(addr, &bytes);
         }
+        for (addr, bytes) in services.take_forced_writes(thread_id) {
+            let _ = memory.write_bytes_force(addr, &bytes);
+        }
         match executor.run_slice(&mut execution, memory, TimeSlice::new(ticks)) {
             Ok(_) => {
                 let outcome = self.dispatcher.dispatch(

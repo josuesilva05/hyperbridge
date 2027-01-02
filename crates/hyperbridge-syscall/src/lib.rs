@@ -1263,6 +1263,14 @@ struct SharedMap {
     file_offset: u64,
 }
 
+/// Região de um mapeamento de arquivo de propriedades (`/dev/__properties__/
+/// <contexto>`): patched ao vivo quando o property service atualiza o store.
+#[derive(Debug, Clone, Copy)]
+struct PropMap {
+    addr: u64,
+    len: u64,
+}
+
 #[derive(Debug, Clone)]
 struct ProcMm {
     brk: u64,
@@ -1271,6 +1279,7 @@ struct ProcMm {
     reserve_next: u64,
     huge_next: u64,
     shared_maps: Vec<SharedMap>,
+    prop_maps: Vec<PropMap>,
 }
 
 impl Default for ProcMm {
@@ -1282,6 +1291,7 @@ impl Default for ProcMm {
             reserve_next: RESERVE_START,
             huge_next: HUGE_START,
             shared_maps: Vec::new(),
+            prop_maps: Vec::new(),
         }
     }
 }
@@ -1420,6 +1430,9 @@ pub struct MinimalKernel {
     fork_snapshots: BTreeMap<u64, GuestMemory>,
     /// Escritas adiadas por tid logico (destino em outro processo).
     pending_writes: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
+    /// Escritas adiadas do kernel que ignoram a proteção de escrita do guest
+    /// (ex.: atualização ao vivo da área de propriedades mapeada só-leitura).
+    pending_force_writes: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
     /// Datagramas crus enviados ao `logd` virtual (`/dev/socket/logdw`).
     pub android_log_raw: Vec<Vec<u8>>,
     /// Mensagens de log Android parseadas do `logd` virtual.
@@ -1601,6 +1614,14 @@ fn fill_stat_raw(size: u64, is_dir: bool, out: &mut [u8; STAT_SIZE]) {
 const PROP_AREA_MAGIC: u32 = 0x504f_5250; // "PROP"
 const PROP_AREA_VERSION: u32 = 0xfc6e_d0ab;
 const SYNTH_PROP_CONTEXT: &str = "u:object_r:system_prop:s0";
+/// Tamanho fixo do arquivo da área de contexto: permite atualizar o conteúdo
+/// ao vivo sem remapear (o header guarda o `bytes_used` real).
+const PROP_AREA_FILE_SIZE: usize = 64 * 1024;
+const SYNTH_PROP_CONTEXT_PATH: &str = "/dev/__properties__/u:object_r:system_prop:s0";
+
+fn is_property_context_path(path: &std::path::Path) -> bool {
+    path.to_str() == Some(SYNTH_PROP_CONTEXT_PATH)
+}
 
 /// Propriedades sintéticas expostas via `__system_property_get`/`find`.
 const SYNTH_PROPERTIES: &[(&str, &str)] = &[
@@ -1813,7 +1834,9 @@ fn synthetic_property_file_with(path: &str, properties: &[(String, String)]) -> 
         return Some(build_prop_area(&[]));
     }
     if path == format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}") {
-        return Some(build_prop_area(properties));
+        let mut area = build_prop_area(properties);
+        area.resize(PROP_AREA_FILE_SIZE, 0);
+        return Some(area);
     }
     None
 }
@@ -2081,6 +2104,7 @@ impl MinimalKernel {
             job_requests: Vec::new(),
             fork_snapshots: BTreeMap::new(),
             pending_writes: BTreeMap::new(),
+            pending_force_writes: BTreeMap::new(),
             android_log_raw: Vec::new(),
             android_logs: Vec::new(),
             terminated_by_signal: None,
@@ -8007,6 +8031,13 @@ impl MinimalKernel {
             .push((untag(addr), data.to_vec()));
     }
 
+    fn queue_forced_write(&mut self, logical: u64, addr: u64, data: &[u8]) {
+        self.pending_force_writes
+            .entry(logical)
+            .or_default()
+            .push((untag(addr), data.to_vec()));
+    }
+
     pub fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
         let logical = self.logical_tid(thread_id);
         self.pending_writes.remove(&logical).unwrap_or_default()
@@ -10505,10 +10536,55 @@ impl MinimalKernel {
         if name.is_empty() {
             return;
         }
+        let has_prop_maps = self.proc_mm.values().any(|m| !m.prop_maps.is_empty());
+        let old_area = if has_prop_maps {
+            synthetic_property_file_with(SYNTH_PROP_CONTEXT_PATH, &self.properties)
+        } else {
+            None
+        };
         if let Some(slot) = self.properties.iter_mut().find(|(n, _)| *n == name) {
             slot.1 = value;
         } else {
             self.properties.push((name, value));
+        }
+        if let Some(old_area) = old_area {
+            let Some(new_area) =
+                synthetic_property_file_with(SYNTH_PROP_CONTEXT_PATH, &self.properties)
+            else {
+                return;
+            };
+            if old_area.len() != new_area.len() {
+                return;
+            }
+            let mut patches: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+            for (&pid, mm) in &self.proc_mm {
+                for map in &mm.prop_maps {
+                    let patch_len = map
+                        .len
+                        .min(old_area.len() as u64)
+                        .min(new_area.len() as u64);
+                    let mut off = 0u64;
+                    while off < patch_len {
+                        let take = PAGE_SIZE.min(patch_len - off) as usize;
+                        let start = off as usize;
+                        if old_area[start..start + take] != new_area[start..start + take] {
+                            patches.push((
+                                pid,
+                                map.addr + off,
+                                new_area[start..start + take].to_vec(),
+                            ));
+                        }
+                        off += take as u64;
+                    }
+                }
+            }
+            // Aplica a todos os processos que têm a área mapeada (inclusive
+            // o atual e irmãos/filhos), via escritas forçadas por thread.
+            for (pid, addr, bytes) in patches {
+                for logical in self.logical_threads_of_pid(pid) {
+                    self.queue_forced_write(logical, addr, &bytes);
+                }
+            }
         }
     }
 
@@ -10717,6 +10793,12 @@ impl MinimalKernel {
         let protection = PageProtection::new(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
         let map_fixed = flags & 0x10 != 0;
         let anon = flags & 0x20 != 0;
+        let file_is_prop_area = !anon
+            && fd as i64 >= 0
+            && self
+                .files
+                .get(&fd)
+                .is_some_and(|of| is_property_context_path(&of.path));
         // Reserva grande PROT_NONE (ex.: arena primária do scudo): só anota,
         // sem materializar páginas; `mprotect` materializa sob demanda.
         if !map_fixed && protection == PageProtection::NONE {
@@ -10774,6 +10856,7 @@ impl MinimalKernel {
         }
         if map_fixed {
             self.sync_shared_region(pid, target, target.saturating_add(len), true, memory);
+            self.clear_prop_maps_range(pid, target, target.saturating_add(len));
         }
         // MAP_FIXED substitui páginas existentes no intervalo.
         let mut page = target;
@@ -10843,6 +10926,13 @@ impl MinimalKernel {
                         file_offset: offset,
                     });
             }
+            if file_is_prop_area {
+                self.proc_mm
+                    .entry(pid)
+                    .or_default()
+                    .prop_maps
+                    .push(PropMap { addr: target, len });
+            }
             return ok(target);
         }
         if let Err(e) = memory.map_zeroed(target, len, protection) {
@@ -10852,6 +10942,38 @@ impl MinimalKernel {
             };
         }
         ok(target)
+    }
+
+    /// Remove/recorta os mapeamentos da área de propriedades em `[start, end)`.
+    fn clear_prop_maps_range(&mut self, pid: u64, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let Some(m) = self.proc_mm.get_mut(&pid) else {
+            return;
+        };
+        let maps = std::mem::take(&mut m.prop_maps);
+        let mut kept = Vec::new();
+        for map in maps {
+            let mend = map.addr.saturating_add(map.len);
+            if mend <= start || map.addr >= end {
+                kept.push(map);
+                continue;
+            }
+            if map.addr < start {
+                kept.push(PropMap {
+                    addr: map.addr,
+                    len: start - map.addr,
+                });
+            }
+            if mend > end {
+                kept.push(PropMap {
+                    addr: end,
+                    len: mend - end,
+                });
+            }
+        }
+        m.prop_maps = kept;
     }
 
     /// Sincroniza `[start, end)` das regiões memfd MAP_SHARED com o estado
@@ -10943,6 +11065,7 @@ impl MinimalKernel {
         let first = addr & !PAGE_MASK;
         let end = first.saturating_add(len);
         self.sync_shared_region(pid, first, end, true, memory);
+        self.clear_prop_maps_range(pid, first, end);
         if memory.unmap(first, len).is_err() {
             return err(EINVAL);
         }
@@ -11145,6 +11268,30 @@ impl MinimalKernel {
             }
             m.shared_maps = kept;
         }
+        // Atualiza os mapeamentos da área de propriedades para o novo endereço.
+        let old_end = old_addr.saturating_add(old_len);
+        let dest_end = dest.saturating_add(new_len);
+        let m = self.proc_mm.entry(pid).or_default();
+        let maps = std::mem::take(&mut m.prop_maps);
+        let mut kept = Vec::new();
+        for map in maps {
+            let mend = map.addr.saturating_add(map.len);
+            if dest == old_addr || mend <= old_addr || map.addr >= old_end {
+                kept.push(map);
+                continue;
+            }
+            let lo = map.addr.max(old_addr);
+            let hi = mend.min(old_end);
+            let new_lo = dest + (lo - old_addr);
+            let new_hi = (new_lo + (hi - lo)).min(dest_end);
+            if new_hi > new_lo {
+                kept.push(PropMap {
+                    addr: new_lo,
+                    len: new_hi - new_lo,
+                });
+            }
+        }
+        m.prop_maps = kept;
         ok(dest)
     }
 
@@ -11448,6 +11595,13 @@ impl ExitServices for MinimalKernel {
     fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
         let logical = self.logical_tid(thread_id);
         self.pending_writes.remove(&logical).unwrap_or_default()
+    }
+
+    fn take_forced_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        let logical = self.logical_tid(thread_id);
+        self.pending_force_writes
+            .remove(&logical)
+            .unwrap_or_default()
     }
 
     fn memory_fault(
@@ -13941,6 +14095,40 @@ mod tests {
             .iter()
             .any(|(n, v)| n == "persist.test" && v == "v2"));
         k.handle_property_service_message(&[1, 2, 3]);
+    }
+
+    #[test]
+    fn property_service_live_update_patches_mapped_readonly_area() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.map_zeroed(0x2000, 0x2000, PageProtection::READ_WRITE)
+            .unwrap();
+        let ctx_path = format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}\0");
+        mem.write_bytes(0x2100, ctx_path.as_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x2100, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        // MAP_SHARED, PROT_READ (como o bionic mapeia a área de propriedades).
+        let req = SyscallRequest::new(NR_MMAP, [0, PROP_AREA_FILE_SIZE as u64, 1, 1, fd, 0]);
+        let addr = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(addr >= MMAP_START);
+        assert_eq!(mem.protection(addr), Some(PageProtection::READ));
+        // Update via property service: gera escritas forçadas para o mapeamento.
+        let mut msg = vec![0u8; 128];
+        msg[0..4].copy_from_slice(&1u32.to_le_bytes());
+        msg[4..4 + 15].copy_from_slice(b"persist.hb.live");
+        msg[36..36 + 2].copy_from_slice(b"v1");
+        k.handle_property_service_message(&msg);
+        let writes = k.take_forced_writes(tid(1));
+        assert!(!writes.is_empty());
+        for (waddr, bytes) in writes {
+            mem.write_bytes_force(waddr, &bytes).unwrap();
+        }
+        let mut area = vec![0u8; PROP_AREA_FILE_SIZE];
+        mem.read_bytes(addr, &mut area).unwrap();
+        assert!(area.windows(15).any(|w| w == b"persist.hb.live"));
+        // O mapeamento continua somente-leitura para o guest.
+        assert!(mem.write_bytes(addr, &[0]).is_err());
     }
 
     #[test]

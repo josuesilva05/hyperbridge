@@ -393,6 +393,23 @@ impl GuestMemory {
     }
 
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+        self.write_bytes_inner(addr, data, false)
+    }
+
+    /// Escrita do kernel que ignora a proteção de escrita do guest (mas não
+    /// a existência da página), como atualizações de áreas compartilhadas
+    /// mapeadas somente-leitura (`/dev/__properties__`). Copia páginas COW
+    /// e invalida código executável como `write_bytes`.
+    pub fn write_bytes_force(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+        self.write_bytes_inner(addr, data, true)
+    }
+
+    fn write_bytes_inner(
+        &mut self,
+        addr: u64,
+        data: &[u8],
+        force: bool,
+    ) -> Result<(), MemoryError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -413,7 +430,7 @@ impl GuestMemory {
                         addr: cursor,
                         access: AccessType::Write,
                     })?;
-                if !page.protection.write {
+                if !force && !page.protection.write {
                     return Err(MemoryError::PermissionDenied {
                         addr: cursor,
                         access: AccessType::Write,
