@@ -1020,6 +1020,27 @@ Saída `libsync.so:ok ... syslibs2 ok\n`, exit 62 (~3829 fatias — o linker
 real relocaliza ~40 DSOs reais incluindo libc++/binder/HIDL; `unsupported:
 []`).
 
+Sexagésimo teste (`props_set_probe_aarch64.elf` + helper dinâmico
+`props_exec_helper_aarch64.elf` instalado como `/system/bin/hb_props_test.elf`):
+**`__system_property_set` real** pelo protocolo antigo do bionic. O kernel
+mantém agora um store de propriedades dinâmico (`MinimalKernel::properties`,
+iniciado com as 23 sintéticas); `socket(AF_UNIX, SOCK_STREAM)` +
+`connect("/dev/socket/property_service")` cria um cliente virtual cujo
+`sendto`/`write` de 128 B (`prop_msg`: `type=1`, `name` 32 B, `value` 92 B)
+é parseado em `handle_property_service_message`, atualizando/adicionando a
+propriedade; o `rx_pipe` já nasce com `writers=0` para o `poll` do cliente
+ver `POLLHUP` (sucesso do protocolo antigo). `openat`/`newfstatat` geram
+`/dev/__properties__/...` a partir do store atual, então um processo novo
+via `execve` (libc remapeia as áreas) enxerga o valor. O probe: filho chama
+`__system_property_set("persist.hb.test", "hello-prop")` (retorno 0), pai
+confere `__system_property_find("ro.build.version.sdk")`, e um segundo
+filho `execve` no helper confere `persist.hb.test=hello-prop` e
+`ro.build.version.sdk=30` → `"props2 ok\n"`, exit 63 (~800 fatias,
+`unsupported: []`; +1 teste unitário no kernel, 49 no total). Limitação: o
+mapeamento do processo que já tinha inicializado a área não é atualizado ao
+vivo (o valor novo vale para novos mapeamentos/exec); `__system_property_set`
+usa o protocolo antigo (sem `ro.property_service.version` novo).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

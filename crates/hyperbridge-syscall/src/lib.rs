@@ -488,6 +488,8 @@ struct SocketState {
     nl_proto: u32,
     nl_pid: u32,
     nl_groups: u32,
+    /// Cliente do property service virtual (`/dev/socket/property_service`).
+    property_client: bool,
 }
 
 /// Processo filho criado por `clone` fork-like: pai (pid lógico).
@@ -1360,6 +1362,8 @@ pub struct MinimalKernel {
     proc_exe: BTreeMap<u64, String>,
     /// `/proc/<pid>/environ` (envp separado por NUL).
     proc_environ: BTreeMap<u64, Vec<u8>>,
+    /// Propriedades Android do property service virtual (nome, valor).
+    properties: Vec<(String, String)>,
     /// Estado de mm (arenas/reservas) por pid de processo.
     proc_mm: BTreeMap<u64, ProcMm>,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
@@ -1628,43 +1632,43 @@ const SYNTH_PROPERTIES: &[(&str, &str)] = &[
     ("init.svc.adbd", "stopped"),
 ];
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PropTree {
-    prop_name: Option<&'static str>,
-    value: Option<&'static str>,
-    children: BTreeMap<&'static str, PropTree>,
+    prop_name: Option<String>,
+    value: Option<String>,
+    children: BTreeMap<String, PropTree>,
 }
 
 struct PropArenaNode {
-    name: &'static str,
-    prop_name: Option<&'static str>,
-    value: Option<&'static str>,
+    name: String,
+    prop_name: Option<String>,
+    value: Option<String>,
     left: Option<u32>,
     right: Option<u32>,
     children: Option<u32>,
 }
 
-fn build_prop_bst(
-    entries: &[(&'static str, &PropTree)],
-    arena: &mut Vec<PropArenaNode>,
-) -> Option<u32> {
+fn build_prop_bst(entries: &[(String, PropTree)], arena: &mut Vec<PropArenaNode>) -> Option<u32> {
     if entries.is_empty() {
         return None;
     }
     let mid = entries.len() / 2;
     let left = build_prop_bst(&entries[..mid], arena);
     let right = build_prop_bst(&entries[mid + 1..], arena);
-    let (name, tree) = entries[mid];
-    let mut child_entries: Vec<(&'static str, &PropTree)> =
-        tree.children.iter().map(|(k, v)| (*k, v)).collect();
+    let (name, tree) = &entries[mid];
+    let mut child_entries: Vec<(String, PropTree)> = tree
+        .children
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     // `find_prop_bt` ordena primeiro por comprimento e depois lexicograficamente.
-    child_entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+    child_entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
     let children = build_prop_bst(&child_entries, arena);
     let id = arena.len() as u32;
     arena.push(PropArenaNode {
-        name,
-        prop_name: tree.prop_name,
-        value: tree.value,
+        name: name.clone(),
+        prop_name: tree.prop_name.clone(),
+        value: tree.value.clone(),
         left,
         right,
         children,
@@ -1673,19 +1677,22 @@ fn build_prop_bst(
 }
 
 /// Gera um arquivo `prop_area` válido com as propriedades dadas.
-fn build_prop_area(properties: &[(&'static str, &'static str)]) -> Vec<u8> {
+fn build_prop_area(properties: &[(String, String)]) -> Vec<u8> {
     let mut tree = PropTree::default();
-    for &(name, value) in properties {
+    for (name, value) in properties {
         let mut cur = &mut tree;
         for seg in name.split('.') {
-            cur = cur.children.entry(seg).or_default();
+            cur = cur.children.entry(seg.to_string()).or_default();
         }
-        cur.prop_name = Some(name);
-        cur.value = Some(value);
+        cur.prop_name = Some(name.clone());
+        cur.value = Some(value.clone());
     }
-    let mut top: Vec<(&'static str, &PropTree)> =
-        tree.children.iter().map(|(k, v)| (*k, v)).collect();
-    top.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+    let mut top: Vec<(String, PropTree)> = tree
+        .children
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    top.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
     let mut arena = Vec::new();
     let top_id = build_prop_bst(&top, &mut arena);
     // Layout do data (após o header de 128 B): root prop_bt em offset 0 (24 B).
@@ -1695,7 +1702,7 @@ fn build_prop_area(properties: &[(&'static str, &'static str)]) -> Vec<u8> {
     for (i, node) in arena.iter().enumerate() {
         node_offsets[i] = cursor;
         cursor += (node.name.len() as u32 + 24) & !3;
-        if let Some(name) = node.prop_name {
+        if let Some(name) = &node.prop_name {
             prop_offsets[i] = cursor;
             cursor += (0x60 + name.len() as u32 + 4) & !3;
         }
@@ -1721,7 +1728,7 @@ fn build_prop_area(properties: &[(&'static str, &'static str)]) -> Vec<u8> {
         data[off + 16..off + 20].copy_from_slice(&children.to_le_bytes());
         let nb = off + 20;
         data[nb..nb + node.name.len()].copy_from_slice(node.name.as_bytes());
-        if let (Some(value), Some(full_name)) = (node.value, node.prop_name) {
+        if let (Some(value), Some(full_name)) = (&node.value, &node.prop_name) {
             let po = prop as usize;
             // serial: comprimento do valor no byte mais alto.
             data[po..po + 4].copy_from_slice(&((value.len() as u32) << 24).to_le_bytes());
@@ -1791,7 +1798,14 @@ fn build_property_info() -> Vec<u8> {
     buf
 }
 
-fn synthetic_property_file(path: &str) -> Option<Vec<u8>> {
+fn default_properties() -> Vec<(String, String)> {
+    SYNTH_PROPERTIES
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn synthetic_property_file_with(path: &str, properties: &[(String, String)]) -> Option<Vec<u8>> {
     if path == "/dev/__properties__/property_info" {
         return Some(build_property_info());
     }
@@ -1799,9 +1813,14 @@ fn synthetic_property_file(path: &str) -> Option<Vec<u8>> {
         return Some(build_prop_area(&[]));
     }
     if path == format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}") {
-        return Some(build_prop_area(SYNTH_PROPERTIES));
+        return Some(build_prop_area(properties));
     }
     None
+}
+
+#[cfg(test)]
+fn synthetic_property_file(path: &str) -> Option<Vec<u8>> {
+    synthetic_property_file_with(path, &default_properties())
 }
 
 fn synthetic_property_dir() -> Vec<(String, u8)> {
@@ -2034,6 +2053,7 @@ impl MinimalKernel {
             proc_cmdline: BTreeMap::new(),
             proc_exe: BTreeMap::new(),
             proc_environ: BTreeMap::new(),
+            properties: default_properties(),
             proc_mm: BTreeMap::new(),
             next_tid: 1001,
             pending_clones: Vec::new(),
@@ -2573,7 +2593,7 @@ impl MinimalKernel {
             self.files.insert(fd, of);
             return ok(fd);
         }
-        if let Some(data) = synthetic_property_file(&path) {
+        if let Some(data) = self.property_file(&path) {
             let fd = self.next_fd;
             self.next_fd += 1;
             let mut of = OpenFile::mem(data, PathBuf::from(&path));
@@ -4005,6 +4025,7 @@ impl MinimalKernel {
                 nl_proto: 0,
                 nl_pid: 0,
                 nl_groups: 0,
+                property_client: false,
             },
         );
         let fd = self.next_fd;
@@ -4363,6 +4384,7 @@ impl MinimalKernel {
             nl_proto: 0,
             nl_pid: 0,
             nl_groups: 0,
+            property_client: false,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -4809,6 +4831,7 @@ impl MinimalKernel {
                 nl_proto: 0,
                 nl_pid: 0,
                 nl_groups: 0,
+                property_client: false,
             },
         );
         if let Some(st) = self.sockets.get_mut(&id) {
@@ -4862,6 +4885,25 @@ impl MinimalKernel {
             Ok(None) => return err(EINVAL),
             Err(e) => return err(e),
         };
+        // property service virtual: /dev/socket/property_service (stream).
+        if key == "/dev/socket/property_service" {
+            let rx = self.new_channel();
+            if let Some(p) = self.pipes.get_mut(&rx) {
+                p.writers = 0; // poll do cliente vê POLLHUP = sucesso no protocolo antigo
+            }
+            let Some(st) = self.sockets.get_mut(&id) else {
+                return err(EBADF);
+            };
+            st.rx_pipe = rx;
+            st.rx_owned = true;
+            st.tx_pipe = 0;
+            st.tx_owned = false;
+            st.read_closed = false;
+            st.write_closed = false;
+            st.property_client = true;
+            st.bound_path = Some(key);
+            return ok(0);
+        }
         // logd virtual: cliente leitor /dev/socket/logdr (SOCK_SEQPACKET).
         if key == "/dev/socket/logdr" {
             let rx = self.new_channel();
@@ -4971,6 +5013,7 @@ impl MinimalKernel {
                 nl_proto: 0,
                 nl_pid: 0,
                 nl_groups: 0,
+                property_client: false,
             },
         );
         {
@@ -5212,6 +5255,11 @@ impl MinimalKernel {
         }
         if st.netlink {
             return self.netlink_send(fd, &data, memory);
+        }
+        if st.property_client {
+            let n = data.len() as u64;
+            self.handle_property_service_message(&data);
+            return ok(n);
         }
         let (tx, write_closed) = (st.tx_pipe, st.write_closed);
         if write_closed {
@@ -7594,7 +7642,7 @@ impl MinimalKernel {
             }
             return ok(0);
         }
-        if let Some(data) = synthetic_property_file(&path) {
+        if let Some(data) = self.property_file(&path) {
             fill_stat_raw(data.len() as u64, false, &mut out);
             if write_guest(memory, statbuf, &out).is_err() {
                 return err(EFAULT);
@@ -10432,6 +10480,36 @@ impl MinimalKernel {
             .get(&logical)
             .cloned()
             .unwrap_or_else(|| "probe".to_string())
+    }
+
+    fn property_file(&self, path: &str) -> Option<Vec<u8>> {
+        synthetic_property_file_with(path, &self.properties)
+    }
+
+    /// Processa uma mensagem `prop_msg` (128 B) do protocolo antigo do
+    /// `/dev/socket/property_service`: `[type u32=1][name 32B NUL][value 92B NUL]`.
+    fn handle_property_service_message(&mut self, data: &[u8]) {
+        if data.len() < 128 {
+            return;
+        }
+        let ty = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if ty != 1 {
+            return;
+        }
+        let name_raw = &data[4..36];
+        let name_end = name_raw.iter().position(|&c| c == 0).unwrap_or(32);
+        let value_raw = &data[36..128];
+        let value_end = value_raw.iter().position(|&c| c == 0).unwrap_or(92);
+        let name = String::from_utf8_lossy(&name_raw[..name_end]).into_owned();
+        let value = String::from_utf8_lossy(&value_raw[..value_end]).into_owned();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.properties.iter_mut().find(|(n, _)| *n == name) {
+            slot.1 = value;
+        } else {
+            self.properties.push((name, value));
+        }
     }
 
     fn proc_sigaction(&self, pid: u64, sig: u64) -> Option<SigAction> {
@@ -13828,6 +13906,41 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
         mem.read_bytes(0x1230, &mut got).unwrap();
         assert_eq!(&got, b"YYYY");
+    }
+
+    #[test]
+    fn property_service_message_updates_store_for_new_maps() {
+        let (mut k, _mem) = setup();
+        let mut msg = vec![0u8; 128];
+        msg[0..4].copy_from_slice(&1u32.to_le_bytes());
+        msg[4..4 + 12].copy_from_slice(b"persist.test");
+        msg[36..36 + 2].copy_from_slice(b"v1");
+        k.handle_property_service_message(&msg);
+        assert!(k
+            .properties
+            .iter()
+            .any(|(n, v)| n == "persist.test" && v == "v1"));
+        let area = k
+            .property_file("/dev/__properties__/u:object_r:system_prop:s0")
+            .unwrap();
+        assert!(area.windows(2).any(|w| w == b"v1"));
+        // Update de valor existente.
+        let mut msg2 = msg.clone();
+        msg2[36..36 + 2].copy_from_slice(b"v2");
+        k.handle_property_service_message(&msg2);
+        assert!(k
+            .properties
+            .iter()
+            .any(|(n, v)| n == "persist.test" && v == "v2"));
+        // Tipo errado/mensagem curta ignorados.
+        let mut bad = msg2.clone();
+        bad[0..4].copy_from_slice(&9u32.to_le_bytes());
+        k.handle_property_service_message(&bad);
+        assert!(k
+            .properties
+            .iter()
+            .any(|(n, v)| n == "persist.test" && v == "v2"));
+        k.handle_property_service_message(&[1, 2, 3]);
     }
 
     #[test]

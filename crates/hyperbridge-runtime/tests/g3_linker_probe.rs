@@ -2595,3 +2595,39 @@ fn syslibs2_probe_loads_heavy_system_libraries_and_opensl() {
         out.unsupported
     );
 }
+
+#[test]
+fn props2_probe_system_property_set_updates_virtual_store_for_new_process() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let helper: &[u8] = include_bytes!("../../../tests/fixtures/props_exec_helper_aarch64.elf");
+    let dest = root.join("system").join("bin").join("hb_props_test.elf");
+    std::fs::write(&dest, helper).expect("instalar hb_props_test.elf no sysroot");
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/props_set_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 63
+        }),
+        "props2 probe deveria sair com 63 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"props2 ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
