@@ -1030,7 +1030,9 @@ O caminho percorrido (e as lições que cada falha deixou):
   WRITE/SEAL; `mmap(MAP_SHARED)` lê o snapshot mas não reflete escritas de
   volta), `fallocate` (modos 0/1/3/4), `sync_file_range`, `ioctl` básico
   (`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`FIONREAD`/`TIOCGPGRP`), `getcpu`,
-  `rseq` no-op e `membarrier` (QUERY + barreiras privadas).
+  `rseq` no-op e `membarrier` (QUERY + barreiras privadas), `pwrite64` e
+  `sendfile` (memfd/host/memória → memfd/host/pipe/socket/console; `splice`
+  não implementado).
 
 ### 5.2. Área de propriedades (`/dev/__properties__`)
 

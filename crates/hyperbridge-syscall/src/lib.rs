@@ -58,6 +58,8 @@ pub const NR_READ: u64 = 63;
 pub const NR_WRITE: u64 = 64;
 pub const NR_WRITEV: u64 = 66;
 pub const NR_PREAD64: u64 = 67;
+pub const NR_PWRITE64: u64 = 68;
+pub const NR_SENDFILE: u64 = 71;
 pub const NR_READLINKAT: u64 = 78;
 pub const NR_NEWFSTATAT: u64 = 79;
 pub const NR_FSTAT: u64 = 80;
@@ -177,6 +179,7 @@ pub const EFAULT: u64 = 14;
 pub const ENOTDIR: u64 = 20;
 pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
+pub const ESPIPE: u64 = 29;
 pub const ENOSYS: u64 = 38;
 pub const ENOTSOCK: u64 = 88;
 pub const EMSGSIZE: u64 = 90;
@@ -904,6 +907,67 @@ impl OpenFile {
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "ESPIPE",
+            )),
+        }
+    }
+
+    /// Leitura para `sendfile` com offset explícito (não altera a posição do
+    /// arquivo host) ou posição corrente; só fontes regulares/memória.
+    fn read_for_sendfile(
+        &mut self,
+        explicit: Option<u64>,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        match &mut self.data {
+            FileData::Host(f) => {
+                if let Some(off) = explicit {
+                    let cur = f.stream_position()?;
+                    f.seek(SeekFrom::Start(off))?;
+                    let r = Read::read(f, buf);
+                    let _ = f.seek(SeekFrom::Start(cur));
+                    r
+                } else {
+                    Read::read(f, buf)
+                }
+            }
+            FileData::Mem { data, pos } => {
+                let start = explicit.unwrap_or(*pos) as usize;
+                if start >= data.len() {
+                    if explicit.is_none() {
+                        *pos = data.len() as u64;
+                    }
+                    return Ok(0);
+                }
+                let n = buf.len().min(data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                if explicit.is_none() {
+                    *pos = (start + n) as u64;
+                }
+                Ok(n)
+            }
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                let start = explicit.unwrap_or(st.pos) as usize;
+                if start >= st.data.len() {
+                    if explicit.is_none() {
+                        st.pos = st.data.len() as u64;
+                    }
+                    return Ok(0);
+                }
+                let n = buf.len().min(st.data.len() - start);
+                buf[..n].copy_from_slice(&st.data[start..start + n]);
+                if explicit.is_none() {
+                    st.pos = (start + n) as u64;
+                }
+                Ok(n)
+            }
+            FileData::Zero => {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a sendfile source",
             )),
         }
     }
@@ -5579,6 +5643,170 @@ impl MinimalKernel {
         ok(fd)
     }
 
+    /// `pwrite64(fd, buf, count, offset)`: escrita posicionada sem mudar a
+    /// posição corrente do descritor (memfd/host/mem).
+    fn pwrite64(&mut self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let (fd, buf, count, offset) = (a[0], a[1], a[2], a[3]);
+        let len = count.min(MAX_IO_BYTES as u64) as usize;
+        let mut data = vec![0u8; len];
+        if len > 0 && read_guest(memory, buf, &mut data).is_err() {
+            return err(EFAULT);
+        }
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        match &mut of.data {
+            FileData::Host(f) => {
+                let cur = match f.stream_position() {
+                    Ok(v) => v,
+                    Err(_) => return err(ESPIPE),
+                };
+                if f.seek(SeekFrom::Start(offset)).is_err() {
+                    return err(EINVAL);
+                }
+                let res = Write::write(f, &data);
+                let _ = f.seek(SeekFrom::Start(cur));
+                match res {
+                    Ok(n) => ok(n as u64),
+                    Err(e) => err(Self::io_errno(&e)),
+                }
+            }
+            FileData::Mem { data: d, .. } => {
+                let Ok(off) = usize::try_from(offset) else {
+                    return err(EINVAL);
+                };
+                let Some(end) = off.checked_add(len) else {
+                    return err(EINVAL);
+                };
+                if end > d.len() {
+                    d.resize(end, 0);
+                }
+                d[off..end].copy_from_slice(&data);
+                ok(len as u64)
+            }
+            FileData::Memfd { state } => {
+                let mut st = state.borrow_mut();
+                if st.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                    return err(EPERM);
+                }
+                let Ok(off) = usize::try_from(offset) else {
+                    return err(EINVAL);
+                };
+                let Some(end) = off.checked_add(len) else {
+                    return err(EINVAL);
+                };
+                if end > st.data.len() {
+                    if st.seals & F_SEAL_GROW != 0 {
+                        return err(EPERM);
+                    }
+                    st.data.resize(end, 0);
+                }
+                st.data[off..end].copy_from_slice(&data);
+                ok(len as u64)
+            }
+            FileData::Zero => ok(len as u64),
+            _ => err(ESPIPE),
+        }
+    }
+
+    /// `sendfile(out_fd, in_fd, offset, count)`: copia de arquivo/memfd/zero
+    /// para arquivo/memfd/pipe/socket/console, respeitando offset opcional.
+    fn sendfile(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (out_fd, in_fd, offset_ptr, count) = (a[0], a[1], a[2], a[3]);
+        let in_open = in_fd <= 2 || self.files.contains_key(&in_fd);
+        let out_open = out_fd <= 2 || self.files.contains_key(&out_fd);
+        if !in_open || !out_open {
+            return err(EBADF);
+        }
+        if in_fd == out_fd {
+            return err(EINVAL);
+        }
+        let max = count.min(MAX_IO_BYTES as u64) as usize;
+        if max == 0 {
+            return ok(0);
+        }
+        let explicit_off = if offset_ptr != 0 {
+            match read_guest_u64(memory, offset_ptr) {
+                Ok(v) => Some(v),
+                Err(_) => return err(EFAULT),
+            }
+        } else {
+            None
+        };
+        let mut data = vec![0u8; max];
+        let Some(of) = self.files.get_mut(&in_fd) else {
+            return err(EINVAL);
+        };
+        let n = match of.read_for_sendfile(explicit_off, &mut data) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return err(EINVAL),
+            Err(e) => return err(Self::io_errno(&e)),
+        };
+        if let Some(off) = explicit_off {
+            let new_off = off.saturating_add(n as u64);
+            if write_guest(memory, offset_ptr, &new_off.to_le_bytes()).is_err() {
+                return err(EFAULT);
+            }
+        }
+        if n == 0 {
+            return ok(0);
+        }
+        data.truncate(n);
+        enum OutTarget {
+            Pipe(u64, bool),
+            Socket,
+            Console(u64),
+            FileLike,
+        }
+        let target = match self.files.get(&out_fd).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => OutTarget::Pipe(*pipe_id, *write),
+            Some(FileData::Socket { .. }) => OutTarget::Socket,
+            Some(FileData::Console { fd }) => OutTarget::Console(*fd as u64),
+            Some(FileData::Host(_))
+            | Some(FileData::Mem { .. })
+            | Some(FileData::Memfd { .. })
+            | Some(FileData::Zero) => OutTarget::FileLike,
+            None if out_fd <= 2 => OutTarget::Console(if out_fd == 2 { 2 } else { 1 }),
+            _ => return err(EINVAL),
+        };
+        match target {
+            OutTarget::Pipe(pipe_id, write) => {
+                if !write {
+                    return err(EBADF);
+                }
+                let nonblock = self
+                    .files
+                    .get(&out_fd)
+                    .is_some_and(|o| o.status_flags & O_NONBLOCK != 0);
+                self.pipe_write_pipe(thread_id, pipe_id, nonblock, data, context, memory)
+            }
+            OutTarget::Socket => self.socket_write(thread_id, out_fd, data, context, memory),
+            OutTarget::Console(cfd) => {
+                if cfd == 2 {
+                    self.stderr.extend_from_slice(&data);
+                } else {
+                    self.stdout.extend_from_slice(&data);
+                }
+                ok(data.len() as u64)
+            }
+            OutTarget::FileLike => {
+                let Some(of) = self.files.get_mut(&out_fd) else {
+                    return err(EBADF);
+                };
+                match of.write_data(&data) {
+                    Ok(n) => ok(n as u64),
+                    Err(e) => err(Self::io_errno(&e)),
+                }
+            }
+        }
+    }
+
     /// `fallocate(fd, mode, offset, len)`: 0/1 (alocar/estender, KEEP_SIZE),
     /// 2/3 (PUNCH_HOLE|KEEP_SIZE, zera o range em memória) e 4/5 (ZERO_RANGE).
     fn fallocate(&mut self, a: [u64; 6]) -> SyscallDisposition {
@@ -10139,6 +10367,8 @@ impl MinimalKernel {
             NR_WRITEV => self.writev(thread_id, a[0], a[1], a[2], context, memory),
             NR_READ => self.read_common(thread_id, a[0], a[1], a[2], None, memory),
             NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
+            NR_PWRITE64 => self.pwrite64(a, memory),
+            NR_SENDFILE => self.sendfile(thread_id, a, context, memory),
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),
             NR_SIGNALFD4 => self.signalfd4(a, memory),
@@ -13594,5 +13824,66 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 16);
         assert_eq!(mem.read_u32(0x2608).unwrap(), PROP_AREA_MAGIC);
         assert_eq!(mem.read_u32(0x260c).unwrap(), PROP_AREA_VERSION);
+    }
+
+    #[test]
+    fn pwrite64_preserves_position_and_sendfile_copies_with_optional_offset() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.map_zeroed(0x2000, 0x4000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.write_bytes(0x2100, b"m1\0").unwrap();
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2100, 0, 0, 0, 0, 0]);
+        let src = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2100, 0, 0, 0, 0, 0]);
+        let dst = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        mem.write_bytes(0x2200, b"abcdef").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [src, 0x2200, 6, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        // pwrite64 no offset 2 nao muda a posicao corrente (6).
+        mem.write_bytes(0x2220, b"XY").unwrap();
+        let req = SyscallRequest::new(NR_PWRITE64, [src, 0x2220, 2, 2, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_LSEEK, [src, 0, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        // sendfile com offset_ptr explicito 0: le "abXY" sem mover a fonte.
+        mem.write_u64(0x2300, 0).unwrap();
+        let req = SyscallRequest::new(NR_SENDFILE, [dst, src, 0x2300, 4, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        assert_eq!(mem.read_u64(0x2300).unwrap(), 4);
+        let req = SyscallRequest::new(NR_LSEEK, [src, 0, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        let req = SyscallRequest::new(NR_PREAD64, [dst, 0x2240, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let mut got = [0u8; 4];
+        mem.read_bytes(0x2240, &mut got).unwrap();
+        assert_eq!(&got, b"abXY");
+        // sendfile sem offset_ptr usa a posicao corrente; destino=4.
+        let req = SyscallRequest::new(NR_LSEEK, [src, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_LSEEK, [dst, 4, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let req = SyscallRequest::new(NR_SENDFILE, [dst, src, 0, 2, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_PREAD64, [dst, 0x2260, 6, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        let mut got6 = [0u8; 6];
+        mem.read_bytes(0x2260, &mut got6).unwrap();
+        assert_eq!(&got6, b"abXYab");
+        // pipe nao e fonte de sendfile (EINVAL) e pwrite em pipe e ESPIPE.
+        let req = SyscallRequest::new(NR_PIPE2, [0x2400, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let rfd = mem.read_u32(0x2400).unwrap() as u64;
+        let wfd = mem.read_u32(0x2404).unwrap() as u64;
+        let req = SyscallRequest::new(NR_SENDFILE, [dst, rfd, 0, 1, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        let req = SyscallRequest::new(NR_PWRITE64, [wfd, 0x2200, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ESPIPE as i64)
+        );
     }
 }
