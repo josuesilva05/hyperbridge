@@ -260,7 +260,10 @@ fn populate_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: 
         if prot.read {
             page_table[index] = host;
         }
-        if prot.write {
+        // Página COW compartilhada (fork) fica sem entrada de escrita: o
+        // store do JIT cai no callback e vira MemoryAbort; o kernel resolve
+        // a cópia e repete a instrução.
+        if prot.write && !memory.is_cow_shared(addr) {
             page_table[PAGE_TABLE_ENTRIES + index] = host;
         }
         if prot.exec {

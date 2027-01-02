@@ -329,8 +329,13 @@ HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monito
         // com TBI faz o mesmo). Callbacks recebem o endereço cru e mascaram.
         conf.ignore_top_byte = true;
         // Faults precisos: MemoryAbort num callback de memória para a
-        // instrução com o PC nela (SIGSEGV/SIGBUS síncrono).
+        // instrução com o PC nela (SIGSEGV/SIGBUS síncrono). O get/set
+        // elimination não pode descartar escritas de registrador antes do
+        // acesso à memória: senão o contexto salvo no abort fica com
+        // registradores antigos e a retentativa (COW/SIGSEGV handler) usa
+        // valores errados (ex.: add x8,x0,x23 antes de stp [x8]).
         conf.precise_memory_callbacks = true;
+        conf.keep_sets_before_memory_access = true;
     }
 
     hb->monitor = monitor;

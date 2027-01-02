@@ -35,6 +35,9 @@ pub enum HostCallDisposition {
 pub enum MemoryFaultAction {
     /// Handler de sinal rodou; o contexto já aponta para ele: thread READY.
     Handled,
+    /// Falta de escrita em página COW compartilhada foi resolvida (cópia
+    /// privada feita); a instrução que faltou deve ser repetida.
+    Resolved,
     /// Sem handler (SIG_DFL/SIG_IGN): thread/processo terminou pelo sinal.
     Terminated,
     /// Serviço não trata (mantém a exceção do convidado como terminal).
@@ -325,6 +328,13 @@ impl Dispatcher {
                             self.diagnostics.record(
                                 "signal",
                                 format!("thread {thread_id} SIGSEGV at {addr:#x} handled"),
+                            );
+                            Some((Transition::Ready, DispatchOutcome::Ready { thread_id }))
+                        }
+                        MemoryFaultAction::Resolved => {
+                            self.diagnostics.record(
+                                "cow",
+                                format!("thread {thread_id} COW write resolved at {addr:#x}"),
                             );
                             Some((Transition::Ready, DispatchOutcome::Ready { thread_id }))
                         }

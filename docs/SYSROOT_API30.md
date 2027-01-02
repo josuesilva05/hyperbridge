@@ -807,6 +807,29 @@ Limitação restante: `SCM_RIGHTS` ainda não protela refs de mensagens não
 recebidas em socket fechado; malloc/outros estados continuam globais (só
 mm e fds são por processo).
 
+Quadragésimo segundo teste (`cow_probe_aarch64.elf`): **COW fino por
+página no fork**. `GuestMemory` agora guarda cada página num
+`Arc<[u8; 4096]>`; `snapshot()` compartilha os buffers (sem copiar páginas)
+e incrementa a geração do pai para o executor refazer a page table. Páginas
+compartilhadas e graváveis ficam **sem entrada na write table** do JIT
+(`populate_page_table` consulta `is_cow_shared`): o store do fastmem cai no
+callback, vira `MemoryFault{Write}` preciso, o kernel chama
+`cow_resolve(addr)` (copia via `Arc::make_mut`, marca a faixa suja e
+incrementa a geração) e o dispatcher devolve `MemoryFaultAction::Resolved`
+→ a instrução que faltou é repetida. `write_bytes` (escritas do kernel,
+como `getcwd`) também copia só a página compartilhada. O probe mapeia 2
+páginas anônimas RW, filho escreve via JIT (página 0 e 1) e via kernel
+(`getcwd`), pai confere que nada vazou, escreve nas duas e segundo filho vê
+as escritas do pai sem vazar as dele → `"cow ok\n"`, exit 51 (~386 fatias,
+`unsupported: []`; +1 teste unitário na memória, 6 no total).
+**Bug importante do Dynarmic descoberto e corrigido**: com
+`precise_memory_callbacks`, o get/set elimination descarta escritas de
+registrador antes de um acesso à memória; no `MemoryAbort` o contexto salvo
+tinha registradores antigos (ex.: `add x8, x0, x23; stp xzr,xzr,[x8]` via
+`__cxa_finalize` deixava `x8` com o número de syscall antigo), e a
+retentativa escrevia em `0xe2` → SIGSEGV. A bridge agora liga também
+`conf.keep_sets_before_memory_access = true`.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

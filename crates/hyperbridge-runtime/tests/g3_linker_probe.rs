@@ -1939,3 +1939,36 @@ fn fd_probe_per_process_fd_tables_and_cloexec() {
         out.unsupported
     );
 }
+
+#[test]
+fn cow_probe_fork_per_page_cow_jit_and_kernel_writes() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/cow_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 51
+        }),
+        "cow probe deveria sair com 51 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"cow ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}

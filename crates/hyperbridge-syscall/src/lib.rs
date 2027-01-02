@@ -5440,6 +5440,11 @@ impl MinimalKernel {
     ) -> MemoryFaultAction {
         let logical = self.logical_tid(thread_id);
         let pid = self.pid_of(logical);
+        // Escrita em página COW compartilhada (fork): copia a página e
+        // repete a instrução; não vira sinal.
+        if write && memory.cow_resolve(addr) {
+            return MemoryFaultAction::Resolved;
+        }
         let page = addr & !PAGE_MASK;
         // SEGV_MAPERR(1): sem mapeamento; SEGV_ACCERR(2): mapeado/reservado
         // sem permissão para o acesso.

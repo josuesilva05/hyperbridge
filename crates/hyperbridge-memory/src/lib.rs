@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use hyperbridge_core::AccessType;
 
@@ -84,14 +85,18 @@ impl std::error::Error for MemoryError {}
 
 #[derive(Debug, Clone)]
 struct Page {
-    data: Box<[u8; PAGE_SIZE as usize]>,
+    /// Buffer da página compartilhado por fork (COW): `Arc::make_mut` copia
+    /// só quando há mais de um dono; o JIT escreve direto no ponteiro host
+    /// das páginas privadas e as compartilhadas ficam sem entrada na write
+    /// table (o fault de escrita resolve a cópia no kernel).
+    data: Arc<[u8; PAGE_SIZE as usize]>,
     protection: PageProtection,
 }
 
 impl Page {
     fn zeroed(protection: PageProtection) -> Self {
         Self {
-            data: Box::new([0u8; PAGE_SIZE as usize]),
+            data: Arc::new([0u8; PAGE_SIZE as usize]),
             protection,
         }
     }
@@ -117,10 +122,48 @@ impl GuestMemory {
     /// (`map_zeroed`, `unmap`, `protect`). Consumidores que derivam
     /// estruturas do mapa (ex.: page table do JIT) usam para saber
     /// quando reconstruir. `write_bytes` não altera a geração.
-    /// Cópia independente das páginas (snapshot de fork; conteúdo copiado
-    /// página a página — COW fino ficaria para uma versão futura).
-    pub fn snapshot(&self) -> GuestMemory {
-        self.clone()
+    /// Snapshot de fork com **COW por página**: os buffers são `Arc`
+    /// compartilhados; a primeira escrita de cada lado (via JIT ou
+    /// `write_bytes`) copia só aquela página. Incrementa a geração do pai
+    /// para que o executor refaça a page table (retirando as entradas de
+    /// escrita das páginas compartilhadas).
+    pub fn snapshot(&mut self) -> GuestMemory {
+        let mut copy = self.clone();
+        // O filho começa sem faixas sujas: seu executor limpa o cache inteiro
+        // ao trocar de espaço e vai reconstruir a page table do zero.
+        copy.dirty.clear();
+        if !self.pages.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        copy
+    }
+
+    /// `true` se a página que contém `addr` é um buffer COW compartilhado
+    /// (pai e filho após fork).
+    pub fn is_cow_shared(&self, addr: u64) -> bool {
+        self.pages
+            .get(&(addr & !PAGE_MASK))
+            .is_some_and(|page| Arc::strong_count(&page.data) > 1)
+    }
+
+    /// Resolve o COW de escrita da página que contém `addr`: copia o buffer
+    /// se ainda compartilhado, marca a faixa como suja (invalida JIT) e
+    /// incrementa a geração. Devolve `true` se copiou (o kernel repete a
+    /// instrução que faltou); `false` se a página não é gravável ou já é
+    /// privada (vira SIGSEGV normal).
+    pub fn cow_resolve(&mut self, addr: u64) -> bool {
+        let key = addr & !PAGE_MASK;
+        let Some(page) = self.pages.get(&key) else {
+            return false;
+        };
+        if !page.protection.write || Arc::strong_count(&page.data) <= 1 {
+            return false;
+        }
+        let page = self.pages.get_mut(&key).expect("página existe");
+        let _ = Arc::make_mut(&mut page.data);
+        self.mark_dirty(key, key + PAGE_SIZE);
+        self.generation = self.generation.wrapping_add(1);
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -361,25 +404,32 @@ impl GuestMemory {
         while offset < data.len() {
             let page_base = cursor & !PAGE_MASK;
             let page_offset = (cursor - page_base) as usize;
-            let page = self
-                .pages
-                .get_mut(&page_base)
-                .ok_or(MemoryError::Unmapped {
-                    addr: cursor,
-                    access: AccessType::Write,
-                })?;
-            if !page.protection.write {
-                return Err(MemoryError::PermissionDenied {
-                    addr: cursor,
-                    access: AccessType::Write,
-                });
-            }
-            let take = (page.data.len() - page_offset).min(data.len() - offset);
-            page.data[page_offset..page_offset + take]
-                .copy_from_slice(&data[offset..offset + take]);
-            let executable = page.protection.exec;
+            let take = (PAGE_SIZE as usize - page_offset).min(data.len() - offset);
+            let (copied, executable) = {
+                let page = self
+                    .pages
+                    .get_mut(&page_base)
+                    .ok_or(MemoryError::Unmapped {
+                        addr: cursor,
+                        access: AccessType::Write,
+                    })?;
+                if !page.protection.write {
+                    return Err(MemoryError::PermissionDenied {
+                        addr: cursor,
+                        access: AccessType::Write,
+                    });
+                }
+                let copied = Arc::strong_count(&page.data) > 1;
+                let buf = Arc::make_mut(&mut page.data);
+                buf[page_offset..page_offset + take].copy_from_slice(&data[offset..offset + take]);
+                (copied, page.protection.exec)
+            };
             offset += take;
-            if executable {
+            if copied {
+                // O ponteiro host da página mudou: page table/JIT refreshed.
+                self.mark_dirty(page_base, page_base + PAGE_SIZE);
+                self.generation = self.generation.wrapping_add(1);
+            } else if executable {
                 self.dirty.push((page_base, page_base + PAGE_SIZE));
             }
             if offset < data.len() {
@@ -515,5 +565,59 @@ mod tests {
         mem.unmap(0x10000, PAGE_SIZE * 4).unwrap();
         assert_eq!(mem.take_dirty_ranges(), vec![(0x10000, 0x12000)]);
         assert!(mem.take_dirty_ranges().is_empty());
+    }
+
+    #[test]
+    fn snapshot_shares_pages_cow_and_write_copies_only_touched_page() {
+        let mut parent = GuestMemory::new();
+        parent
+            .map_zeroed(0x10000, PAGE_SIZE * 2, PageProtection::READ_WRITE)
+            .unwrap();
+        parent.write_bytes(0x10000, b"AAAA").unwrap();
+        parent.write_bytes(0x11000, b"BBBB").unwrap();
+        let ptr0 = parent.page_host_ptr(0x10000).unwrap();
+        let mut child = parent.snapshot();
+        // Snapshot compartilha os buffers (sem copiar páginas).
+        assert_eq!(child.page_host_ptr(0x10000).unwrap(), ptr0);
+        assert!(parent.is_cow_shared(0x10000));
+        assert!(child.is_cow_shared(0x11000));
+        assert!(parent.generation() > 0);
+        // Escrita do filho copia só a primeira página; pai não vê.
+        child.write_bytes(0x10000, b"CCCC").unwrap();
+        assert!(!child.is_cow_shared(0x10000));
+        assert_ne!(child.page_host_ptr(0x10000).unwrap(), ptr0);
+        assert_eq!(parent.page_host_ptr(0x10000).unwrap(), ptr0);
+        // O filho soltou o Arc antigo: o pai agora é dono único e não copia.
+        assert!(!parent.is_cow_shared(0x10000));
+        let mut out = [0u8; 4];
+        parent.read_bytes(0x10000, &mut out).unwrap();
+        assert_eq!(&out, b"AAAA");
+        child.read_bytes(0x10000, &mut out).unwrap();
+        assert_eq!(&out, b"CCCC");
+        parent.write_bytes(0x10000, b"DDDD").unwrap();
+        assert_eq!(parent.page_host_ptr(0x10000).unwrap(), ptr0);
+        child.read_bytes(0x10000, &mut out).unwrap();
+        assert_eq!(&out, b"CCCC");
+        // Segunda página continua compartilhada e é resolvida por cow_resolve.
+        assert!(child.is_cow_shared(0x11000));
+        assert_eq!(child.take_dirty_ranges(), vec![(0x10000, 0x11000)]);
+        assert!(child.cow_resolve(0x11000));
+        assert!(!child.is_cow_shared(0x11000));
+        assert!(!child.cow_resolve(0x11000));
+        assert_eq!(child.take_dirty_ranges(), vec![(0x11000, 0x12000)]);
+        child.read_bytes(0x11000, &mut out).unwrap();
+        assert_eq!(&out, b"BBBB");
+        // Página somente-leitura compartilhada não resolve COW (segue RO).
+        let mut ro = GuestMemory::new();
+        ro.map_zeroed(0x20000, PAGE_SIZE, PageProtection::READ_WRITE)
+            .unwrap();
+        ro.write_bytes(0x20000, b"R").unwrap();
+        ro.protect(0x20000, PAGE_SIZE, PageProtection::READ)
+            .unwrap();
+        let mut ro2 = ro.clone();
+        assert!(ro.is_cow_shared(0x20000));
+        assert!(!ro.cow_resolve(0x20000));
+        ro2 = ro2.snapshot();
+        assert!(ro2.is_cow_shared(0x20000));
     }
 }
