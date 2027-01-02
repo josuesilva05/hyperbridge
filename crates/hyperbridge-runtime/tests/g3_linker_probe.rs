@@ -1321,6 +1321,46 @@ fn inet_probe_exercises_tcp_and_udp_loopback() {
 }
 
 #[test]
+fn proc2_probe_forks_waits_and_execs_static_binary() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Instala o ELF estatico de exec no sysroot (asset de teste, fora do repo).
+    let exec_bytes: &[u8] = include_bytes!("../../../tests/fixtures/exec_static_aarch64.elf");
+    let dest = root.join("system").join("bin").join("hb_exec_test.elf");
+    std::fs::write(&dest, exec_bytes).expect("instalar hb_exec_test.elf no sysroot");
+
+    // fork-like via clone (filho escreve "kid" e sai 7) + wait4 bloqueante;
+    // wait4 repetido/WNOHANG sem filhos -> ECHILD; execve estatico na main
+    // escreve "exec ok" e sai 39.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/proc2_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 39
+        }),
+        "proc2 probe deveria sair com 39 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"kid\nexec ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

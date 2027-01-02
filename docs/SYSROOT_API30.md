@@ -517,6 +517,31 @@ em `sockaddr_in` é big-endian na leitura e na escrita; e o `connect` do
 bionic (via libnetd_client) chama `getsockopt(SO_DOMAIN=39)` antes — com o
 domínio errado (1 p/ um socket INET), o wrapper se comportava mal.
 
+Trigésimo teste (`proc2_probe_aarch64.elf` + `exec_static_aarch64.elf`):
+**processos: fork-like, `wait4`, `execve`**. Kernel ganhou: `clone` sem
+`CLONE_THREAD` como fork (filho com pid próprio = seu tid lógico, `SP` herdado
+quando `stack == 0`, `CLONE_CHILD_SETTID`/`CLEARTID` compartilhados,
+`thread_pid` por tid — `getpid`/`getppid` corretos por processo; espaço de
+endereços e tabela de fds ainda compartilhados, COW fora de escopo),
+`wait4` (bloqueante com `WaitWaiter` acordado na saída do filho com
+`x0 = pid` e o `status` escrito no guest — `exit<<8`; `WNOHANG` → 0;
+sem filhos/pid errado → `ECHILD`) e `execve` para ELF **estático** (`ET_EXEC`
+do sysroot: valida segmentos antes de tocar na memória, desmapeia tudo,
+remapeia `PT_LOAD` com as proteções, pilha nova de 1 MiB com
+argc/argv/envp/auxv completos — `AT_PHDR/PHENT/PHNUM/PAGESZ/ENTRY/RANDOM/
+EXECFN/HWCAP`). O probe cobre: fork via clone cru (o `fork()` da libc falha
+o stack-protector com stack compartilhada; o filho confere a identidade via
+`gettid` cru — o `getpid` cacheado no TLS seria o do pai — escreve `kid` e
+sai 7), `wait4` bloqueante colhendo `WEXITSTATUS == 7`, segundo `wait4` →
+`ECHILD`, `wait4(WNOHANG)` sem filhos → `ECHILD`, e `execve` na thread
+principal para o binário estático (escreve `exec ok`, sai 39) →
+`"kid\nexec ok\n"`, exit 39 (~357 fatias, `unsupported: []`). +1 teste
+unitário no kernel (fork/wait4). Limitações documentadas: memória e fds
+compartilhados entre pai e filho (sem COW), `execve` de `ET_DYN` ainda não
+suportado no kernel (o driver executa dinâmicos via `linker64`), e `execve`
+a partir de um filho também troca a imagem do pai neste modelo — uso
+suportado é na thread principal ou no fim da vida do filho.
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

@@ -116,6 +116,8 @@ pub const NR_GETTID: u64 = 178;
 pub const NR_BRK: u64 = 214;
 pub const NR_MUNMAP: u64 = 215;
 pub const NR_CLONE: u64 = 220;
+pub const NR_EXECVE: u64 = 221;
+pub const NR_WAIT4: u64 = 260;
 pub const NR_MREMAP: u64 = 216;
 pub const NR_MMAP: u64 = 222;
 pub const NR_MPROTECT: u64 = 226;
@@ -125,6 +127,8 @@ pub const NR_STATX: u64 = 291;
 
 // Erros como retorno negativo (x0 = -errno).
 pub const ENOENT: u64 = 2;
+pub const ENOEXEC: u64 = 8;
+pub const ECHILD: u64 = 10;
 pub const ESRCH: u64 = 3;
 pub const EINTR: u64 = 4;
 pub const EIO: u64 = 5;
@@ -368,6 +372,30 @@ struct SocketState {
     inet_bound: Option<(u32, u16)>,
     /// Peer AF_INET conectado (UDP: destino do connect; TCP: extremo aceito).
     inet_peer: Option<(u32, u16)>,
+}
+
+/// Processo filho criado por `clone` fork-like: pai (pid lógico).
+#[derive(Debug, Clone, Copy)]
+struct ProcInfo {
+    parent: u64,
+}
+
+/// Estado de saída de um filho aguardando `wait4`.
+#[derive(Debug, Clone, Copy)]
+enum ChildExit {
+    Exited(i32),
+    #[allow(dead_code)]
+    Signaled(u64),
+}
+
+/// Thread bloqueada em `wait4`.
+#[derive(Debug)]
+struct WaitWaiter {
+    logical: u64,
+    parent: u64,
+    target: i64,
+    status_ptr: u64,
+    rusage_ptr: u64,
 }
 
 /// `accept` bloqueado: o que fazer quando uma conexão chega.
@@ -754,6 +782,14 @@ pub struct MinimalKernel {
     pi_waiters: BTreeMap<u64, Vec<PiWaiter>>,
     /// Cabeça de robust list por tid lógico (`set_robust_list`).
     robust_heads: BTreeMap<u64, u64>,
+    /// pid por tid lógico (só líderes forkados; demais usam `self.pid`).
+    thread_pid: BTreeMap<u64, u64>,
+    /// Processos filhos vivos (pid -> pai).
+    processes: BTreeMap<u64, ProcInfo>,
+    /// Saídas de filhos ainda não coletadas por `wait4`.
+    child_exits: BTreeMap<u64, ChildExit>,
+    /// Threads bloqueadas em `wait4`.
+    wait_waiters: Vec<WaitWaiter>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
     sig_suspend_old: BTreeMap<u64, u64>,
     /// `siginfo_t` enfileirado por `rt_sigqueueinfo`/`rt_tgsigqueueinfo`:
@@ -950,6 +986,10 @@ impl MinimalKernel {
             sigwait_waiters: Vec::new(),
             pi_waiters: BTreeMap::new(),
             robust_heads: BTreeMap::new(),
+            thread_pid: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            child_exits: BTreeMap::new(),
+            wait_waiters: Vec::new(),
             sig_suspend_old: BTreeMap::new(),
             sig_queued: BTreeMap::new(),
             pipes: BTreeMap::new(),
@@ -4387,6 +4427,331 @@ impl MinimalKernel {
         GuestThreadId::from_raw(logical)
     }
 
+    /// pid do processo da thread (líder forkado tem pid próprio = seu tid).
+    pub fn pid_of(&self, logical: u64) -> u64 {
+        self.thread_pid
+            .get(&logical)
+            .copied()
+            .unwrap_or(self.pid as u64)
+    }
+
+    fn is_process_leader(&self, logical: u64) -> bool {
+        logical == self.pid_of(logical)
+    }
+
+    /// Escreve `status` (e zera rusage) de um filho que saiu.
+    fn write_wait_status(
+        status_ptr: u64,
+        rusage_ptr: u64,
+        exit: ChildExit,
+        memory: &mut GuestMemory,
+    ) {
+        if status_ptr != 0 {
+            let word: u32 = match exit {
+                ChildExit::Exited(code) => ((code & 0xff) as u32) << 8,
+                ChildExit::Signaled(sig) => (sig & 0x7f) as u32,
+            };
+            let _ = write_guest(memory, status_ptr, &word.to_le_bytes());
+        }
+        if rusage_ptr != 0 {
+            let _ = write_guest(memory, rusage_ptr, &[0u8; 144]);
+        }
+    }
+
+    /// Registra a saída de um líder de processo e acorda um `wait4` do pai.
+    fn record_process_exit(&mut self, logical: u64, code: i32, memory: &mut GuestMemory) {
+        if !self.is_process_leader(logical) {
+            return;
+        }
+        let pid = logical;
+        let Some(info) = self.processes.get(&pid).copied() else {
+            return;
+        };
+        self.child_exits.insert(pid, ChildExit::Exited(code));
+        let pos = self.wait_waiters.iter().position(|w| {
+            w.parent == info.parent && (w.target == 0 || w.target == -1 || w.target == pid as i64)
+        });
+        if let Some(pos) = pos {
+            let w = self.wait_waiters.swap_remove(pos);
+            if let Some(exit) = self.child_exits.remove(&pid) {
+                Self::write_wait_status(w.status_ptr, w.rusage_ptr, exit, memory);
+            }
+            self.processes.remove(&pid);
+            self.wake_with_x0(w.logical, pid as i64);
+        }
+    }
+
+    /// `wait4(pid, status, options, rusage)`: coleta um filho que saiu.
+    fn wait4(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (target, status_ptr, options, rusage_ptr) = (a[0] as i64, a[1], a[2], a[3]);
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let children: Vec<u64> = self
+            .processes
+            .iter()
+            .filter(|(_, info)| info.parent == caller_pid)
+            .map(|(pid, _)| *pid)
+            .collect();
+        if children.is_empty() {
+            return err(ECHILD);
+        }
+        if target > 0 && !children.contains(&(target as u64)) {
+            return err(ECHILD);
+        }
+        let pick = if target > 0 {
+            Some(target as u64)
+        } else {
+            children
+                .iter()
+                .copied()
+                .find(|pid| self.child_exits.contains_key(pid))
+        };
+        if let Some(pid) = pick {
+            if let Some(exit) = self.child_exits.remove(&pid) {
+                self.processes.remove(&pid);
+                Self::write_wait_status(status_ptr, rusage_ptr, exit, memory);
+                return ok(pid);
+            }
+        }
+        if options & 1 != 0 {
+            return ok(0); // WNOHANG
+        }
+        self.wait_waiters.push(WaitWaiter {
+            logical,
+            parent: caller_pid,
+            target,
+            status_ptr,
+            rusage_ptr,
+        });
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `execve(path, argv, envp)`: substitui a imagem da thread por um
+    /// executável estático (ET_EXEC) do sysroot — segmentos PT_LOAD, pilha
+    /// nova com argc/argv/envp/auxv. Dinâmicos (ET_DYN) ainda não são
+    /// suportados aqui (precisam do linker; o driver de bring-up os executa
+    /// via `linker64` + `AT_ENTRY`). Limitação: o modelo de memória é único
+    /// (fork compartilha o espaço), então `execve` num filho também troca a
+    /// imagem visível ao pai — o uso suportado é executar na thread
+    /// principal ou num filho cujo pai já terminou de esperar.
+    fn execve(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (path_ptr, argv_ptr, envp_ptr) = (a[0], a[1], a[2]);
+        let logical = self.logical_tid(thread_id);
+        let Some(path) = read_c_string(memory, path_ptr, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(host) = self.resolve_guest_path(AT_FDCWD, &path) else {
+            return err(ENOENT);
+        };
+        let Ok(bytes) = std::fs::read(&host) else {
+            return err(ENOENT);
+        };
+        if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+            return err(ENOEXEC);
+        }
+        let rd16 = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        let rd32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let rd64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        if rd16(16) != 2 {
+            return err(ENOEXEC); // só ET_EXEC
+        }
+        let entry = rd64(24);
+        let phoff = rd64(32) as usize;
+        let phentsize = rd16(54) as usize;
+        let phnum = rd16(56) as usize;
+        if phentsize < 56
+            || phoff
+                .checked_add(phentsize * phnum)
+                .is_none_or(|e| e > bytes.len())
+        {
+            return err(ENOEXEC);
+        }
+        // Valida segmentos antes de destruir a memória atual.
+        struct Seg {
+            flags: u32,
+            offset: u64,
+            vaddr: u64,
+            filesz: u64,
+            memsz: u64,
+        }
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut total: u64 = 0;
+        for i in 0..phnum {
+            let o = phoff + i * phentsize;
+            if rd32(o) != 1 {
+                continue;
+            }
+            let seg = Seg {
+                flags: rd32(o + 4),
+                offset: rd64(o + 8),
+                vaddr: rd64(o + 16),
+                filesz: rd64(o + 32),
+                memsz: rd64(o + 40),
+            };
+            if seg.filesz > seg.memsz
+                || seg
+                    .offset
+                    .checked_add(seg.filesz)
+                    .is_none_or(|e| e > bytes.len() as u64)
+                || seg
+                    .vaddr
+                    .checked_add(seg.memsz)
+                    .is_none_or(|e| e >= (1u64 << 34))
+            {
+                return err(ENOEXEC);
+            }
+            total = total.saturating_add((seg.memsz + 0xFFF) & !0xFFF);
+            if total > (256 << 20) {
+                return err(ENOMEM);
+            }
+            segs.push(seg);
+        }
+        // Lê argv/envp do guest (antes de desmapear).
+        let read_ptr_array = |ptr: u64, memory: &GuestMemory| -> Vec<String> {
+            let mut out = Vec::new();
+            if ptr == 0 {
+                return out;
+            }
+            for i in 0..64u64 {
+                let Some(p) = read_guest_u64(memory, ptr + i * 8).ok() else {
+                    break;
+                };
+                if p == 0 {
+                    break;
+                }
+                match read_c_string(memory, p, MAX_PATH) {
+                    Some(s) => out.push(s),
+                    None => break,
+                }
+            }
+            out
+        };
+        let argv = read_ptr_array(argv_ptr, memory);
+        let envp = read_ptr_array(envp_ptr, memory);
+
+        // Desmapeia tudo e reseta arenas.
+        let pages: Vec<u64> = memory.iter_pages().map(|(a, _, _)| a).collect();
+        for pg in pages {
+            let _ = memory.unmap(pg, PAGE_SIZE);
+        }
+        self.reservations.clear();
+        self.reserve_next = RESERVE_START;
+        self.huge_next = HUGE_START;
+        self.mmap_next = MMAP_START;
+        self.brk = 0;
+        self.sig_pending.remove(&logical);
+        self.sig_suspend_old.remove(&logical);
+
+        for seg in &segs {
+            let start = seg.vaddr & !PAGE_MASK;
+            let end = (seg.vaddr + seg.memsz + PAGE_MASK) & !PAGE_MASK;
+            if memory
+                .map_zeroed(start, end - start, PageProtection::ALL)
+                .is_err()
+            {
+                let _ = memory.map_zeroed(start, end - start, PageProtection::ALL);
+            }
+            let data = &bytes[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+            if write_guest(memory, seg.vaddr, data).is_err() {
+                return err(EFAULT);
+            }
+            let prot =
+                PageProtection::new(seg.flags & 4 != 0, seg.flags & 2 != 0, seg.flags & 1 != 0);
+            let _ = memory.protect(start, end - start, prot);
+        }
+
+        // Pilha nova (1 MiB em 0x3FF0_0000) com argc/argv/envp/auxv.
+        const STACK_BASE: u64 = 0x3FF0_0000;
+        const STACK_SIZE: u64 = 0x10_0000;
+        if memory
+            .map_zeroed(STACK_BASE, STACK_SIZE, PageProtection::READ_WRITE)
+            .is_err()
+        {
+            return err(ENOMEM);
+        }
+        let mut sp = STACK_BASE + STACK_SIZE;
+        let push_str = |memory: &mut GuestMemory, sp: &mut u64, s: &[u8]| -> u64 {
+            *sp -= (s.len() + 1) as u64;
+            let mut buf = s.to_vec();
+            buf.push(0);
+            let _ = write_guest(memory, *sp, &buf);
+            *sp
+        };
+        let mut argv_ptrs: Vec<u64> = Vec::new();
+        for s in argv.iter().rev() {
+            argv_ptrs.push(push_str(memory, &mut sp, s.as_bytes()));
+        }
+        argv_ptrs.reverse();
+        let mut envp_ptrs: Vec<u64> = Vec::new();
+        for s in envp.iter().rev() {
+            envp_ptrs.push(push_str(memory, &mut sp, s.as_bytes()));
+        }
+        envp_ptrs.reverse();
+        let execfn_ptr = push_str(memory, &mut sp, path.as_bytes());
+        sp -= 16;
+        let random_ptr = sp;
+        let rnd = self.next_random_bytes(16);
+        let _ = write_guest(memory, random_ptr, &rnd);
+        sp &= !0xF;
+        let auxv: [(u64, u64); 14] = [
+            (3, phoff as u64),     // AT_PHDR
+            (4, phentsize as u64), // AT_PHENT
+            (5, phnum as u64),     // AT_PHNUM
+            (6, 4096),             // AT_PAGESZ
+            (8, 0),                // AT_FLAGS
+            (9, entry),            // AT_ENTRY
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (14, 0),
+            (16, 0x80),       // AT_HWCAP (CRC32)
+            (17, 100),        // AT_CLKTCK
+            (25, random_ptr), // AT_RANDOM
+            (31, execfn_ptr), // AT_EXECFN
+        ];
+        let argc = argv_ptrs.len() as u64;
+        let slots = 1 + (argc as usize + 1) + (envp_ptrs.len() + 1) + auxv.len() * 2 + 2;
+        sp -= (slots * 8) as u64;
+        sp &= !0xF;
+        let mut words: Vec<u64> = Vec::new();
+        words.push(argc);
+        words.extend_from_slice(&argv_ptrs);
+        words.push(0);
+        words.extend_from_slice(&envp_ptrs);
+        words.push(0);
+        for (k, v) in auxv {
+            words.push(k);
+            words.push(v);
+        }
+        words.push(0);
+        words.push(0);
+        for (i, w) in words.iter().enumerate() {
+            if write_guest(memory, sp + (i as u64) * 8, &w.to_le_bytes()).is_err() {
+                return err(EFAULT);
+            }
+        }
+        for r in context.x.iter_mut() {
+            *r = 0;
+        }
+        context.sp = sp;
+        context.pc = entry;
+        context.nzcv = 0;
+        ok(0)
+    }
+
     /// Reservas `PROT_NONE` anotadas (diagnóstico de layout de VA).
     pub fn reservations_snapshot(&self) -> Vec<(u64, u64)> {
         self.reservations.clone()
@@ -5074,6 +5439,7 @@ impl MinimalKernel {
 
     fn clone_thread(
         &mut self,
+        thread_id: GuestThreadId,
         context: &GuestCpuContext,
         a: [u64; 6],
         memory: &mut GuestMemory,
@@ -5086,15 +5452,17 @@ impl MinimalKernel {
         const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
         const CLONE_SETTLS: u64 = 0x0008_0000;
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-        // Só threads (clone de processo/fork não é suportado aqui).
-        if flags & CLONE_THREAD == 0 || stack == 0 {
+        let is_thread = flags & CLONE_THREAD != 0;
+        if is_thread && stack == 0 {
             return err(ENOSYS);
         }
         let logical = self.next_tid;
         self.next_tid += 1;
         let mut child = context.clone();
         child.set_x0(0);
-        child.sp = stack;
+        // Fork-like: stack==0 herda o SP do pai (espaço de endereços único
+        // neste kernel — COW não modelado; ver nota em execve).
+        child.sp = if stack != 0 { stack } else { context.sp };
         if flags & CLONE_SETTLS != 0 {
             child.tpidr_el0 = tls;
         }
@@ -5106,6 +5474,14 @@ impl MinimalKernel {
         }
         if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
             self.clear_child_tid.insert(logical, child_tidptr);
+        }
+        if !is_thread {
+            // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
+            let caller = self.logical_tid(thread_id);
+            let parent_pid = self.pid_of(caller);
+            self.processes
+                .insert(logical, ProcInfo { parent: parent_pid });
+            self.thread_pid.insert(logical, logical);
         }
         self.pending_clones.push(CloneRequest {
             logical_tid: logical,
@@ -6302,14 +6678,25 @@ impl MinimalKernel {
                 let logical = self.logical_tid(thread_id);
                 // Robust futexes da thread que sai (FUTEX_OWNER_DIED / hand-off).
                 self.handle_thread_exit_robust(logical, memory);
+                // Saída de líder de processo filho (acorda wait4 do pai).
+                self.record_process_exit(logical, a[0] as i32, memory);
                 if let Some(addr) = self.clear_child_tid.remove(&logical) {
                     let _ = write_guest(memory, addr, &[0u8; 4]);
                     self.wake_futex(untag(addr), usize::MAX, FUTEX_BITSET_MATCH_ANY);
                 }
                 SyscallDisposition::Exit { code: a[0] as i32 }
             }
-            NR_GETPID => ok(self.pid as u64),
-            NR_GETPPID => ok(1),
+            NR_GETPID => ok(self.pid_of(self.logical_tid(thread_id))),
+            NR_GETPPID => {
+                let cp = self.pid_of(self.logical_tid(thread_id));
+                if cp == self.pid as u64 {
+                    ok(1)
+                } else {
+                    ok(self.processes.get(&cp).map(|i| i.parent).unwrap_or(1))
+                }
+            }
+            NR_WAIT4 => self.wait4(thread_id, a, memory),
+            NR_EXECVE => self.execve(thread_id, a, context, memory),
             NR_GETPGID => ok(self.pid as u64),
             NR_SETSID => ok(self.pid as u64),
             NR_GETCWD => self.getcwd(a, memory),
@@ -6334,7 +6721,7 @@ impl MinimalKernel {
             NR_GETRANDOM => self.getrandom(a[0], a[1], memory),
             NR_BRK => self.brk(a[0]),
             NR_FUTEX => self.futex(thread_id, a, memory),
-            NR_CLONE => self.clone_thread(context, a, memory),
+            NR_CLONE => self.clone_thread(thread_id, context, a, memory),
             NR_IOCTL => err(ENOTTY),
             _ => {
                 self.unsupported.push(request.number);
@@ -8176,5 +8563,65 @@ mod tests {
         assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
         let sport2 = u16::from_be_bytes([sb[2], sb[3]]);
         assert!(sport2 >= 49152 && sport2 != uport);
+    }
+
+    #[test]
+    fn fork_like_clone_wait4_blocking_wnohang_and_echild() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        c.pc = 0x4000;
+        c.sp = 0x80F00;
+        // clone fork-like: flags SIGCHLD|CHILD_SETTID|CHILD_CLEARTID, stack 0.
+        let flags = 17u64 | 0x0100_0000 | 0x0020_0000;
+        let req = SyscallRequest::new(NR_CLONE, [flags, 0, 0, 0, 0x1100, 0]);
+        let child_pid = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert_eq!(child_pid, 1001);
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 1001);
+        let reqs = k.take_pending_clones();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].logical_tid, 1001);
+        assert_eq!(reqs[0].context.x0(), 0);
+        assert_eq!(reqs[0].context.sp, 0x80F00);
+        assert_eq!(reqs[0].context.pc, 0x4000);
+        k.bind_clone(1001, tid(2));
+        // getpid do filho = seu pid; getppid = 1000; da main = 1000/1.
+        let req = SyscallRequest::new(NR_GETPID, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 1001);
+        let req = SyscallRequest::new(NR_GETPPID, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 1000);
+        let req = SyscallRequest::new(NR_GETPPID, [0; 6]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        // wait4(WNOHANG) sem filho sair -> 0.
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // wait4 bloqueante da main -> Block token 1000 (pid logico da main).
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1000)
+            }
+        );
+        // Filho sai com 7: acorda o pai com x0=1001 e status 7<<8.
+        let req = SyscallRequest::new(NR_EXIT, [7, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(2), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Exit { code: 7 }
+        );
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(1001));
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 7 << 8);
+        // wait4 repetido -> ECHILD.
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ECHILD as i64)
+        );
+        // wait4(-1, WNOHANG) sem filhos -> ECHILD.
+        let req = SyscallRequest::new(NR_WAIT4, [u64::MAX, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ECHILD as i64)
+        );
     }
 }
