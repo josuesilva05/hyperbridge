@@ -36,6 +36,8 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     bool in_range(uint64_t vaddr, size_t n) const { return vaddr + n <= mem_size && vaddr + n >= vaddr; }
 
     uint8_t read_byte(uint64_t vaddr) const {
+        // TBI: pointer tags de MTE/scudo (top byte) são ignorados no acesso.
+        vaddr &= 0x00FFFFFFFFFFFFFFull;
         if (page_table != nullptr) {
             const uint64_t idx = vaddr >> 12;
             if (idx < page_table_entries) {
@@ -47,6 +49,7 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     }
 
     void write_byte(uint64_t vaddr, uint8_t value) {
+        vaddr &= 0x00FFFFFFFFFFFFFFull;
         if (page_table != nullptr) {
             const uint64_t idx = vaddr >> 12;
             if (idx < page_table_entries) {
@@ -204,6 +207,10 @@ HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monito
         conf.silently_mirror_page_table = false;
         conf.detect_misaligned_access_via_page_table = 0xF8; // 8|16|32|64|128
         conf.recompile_on_fastmem_failure = true;
+        // TBI: ponteiros da heap do scudo/MTE carregam tag no byte 63:56;
+        // o JIT ignora esses bits no lookup da page_table (o hardware ARM64
+        // com TBI faz o mesmo). Callbacks recebem o endereço cru e mascaram.
+        conf.ignore_top_byte = true;
     }
 
     hb->monitor = monitor;

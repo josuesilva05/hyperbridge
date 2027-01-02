@@ -156,16 +156,44 @@ fn ok(value: u64) -> SyscallDisposition {
 }
 
 fn read_c_string(memory: &GuestMemory, addr: u64, max: usize) -> Option<String> {
+    let addr = untag(addr);
     let mut out = Vec::new();
     for i in 0..max as u64 {
         let mut b = [0u8; 1];
-        memory.read_bytes(addr.checked_add(i)?, &mut b).ok()?;
+        read_guest(memory, addr.checked_add(i)?, &mut b).ok()?;
         if b[0] == 0 {
             break;
         }
         out.push(b[0]);
     }
     String::from_utf8(out).ok()
+}
+
+/// Remove a tag TBI/MTE (bits 63:56) de ponteiro de usuário, como o
+/// `untagged_addr()` do kernel Linux (scudo/MTE usam o top byte na heap).
+#[inline]
+fn untag(addr: u64) -> u64 {
+    addr & 0x00FF_FFFF_FFFF_FFFF
+}
+
+fn read_guest(
+    memory: &GuestMemory,
+    addr: u64,
+    out: &mut [u8],
+) -> Result<(), hyperbridge_memory::MemoryError> {
+    memory.read_bytes(untag(addr), out)
+}
+
+fn write_guest(
+    memory: &mut GuestMemory,
+    addr: u64,
+    data: &[u8],
+) -> Result<(), hyperbridge_memory::MemoryError> {
+    memory.write_bytes(untag(addr), data)
+}
+
+fn read_guest_u64(memory: &GuestMemory, addr: u64) -> Result<u64, hyperbridge_memory::MemoryError> {
+    memory.read_u64(untag(addr))
 }
 
 fn fill_stat(meta: &std::fs::Metadata, out: &mut [u8; STAT_SIZE]) {
@@ -286,7 +314,7 @@ impl MinimalKernel {
         }
         let len = count.min(MAX_IO_BYTES as u64) as usize;
         let mut data = vec![0u8; len];
-        if memory.read_bytes(buf, &mut data).is_err() {
+        if read_guest(memory, buf, &mut data).is_err() {
             return err(EFAULT);
         }
         self.write_bytes(fd, &data)
@@ -303,10 +331,10 @@ impl MinimalKernel {
         let mut data = Vec::new();
         for i in 0..cnt {
             let base = iov + (i * 16) as u64;
-            let Some(iov_base) = memory.read_u64(base).ok() else {
+            let Some(iov_base) = read_guest_u64(memory, base).ok() else {
                 return err(EFAULT);
             };
-            let Some(iov_len) = memory.read_u64(base + 8).ok() else {
+            let Some(iov_len) = read_guest_u64(memory, base + 8).ok() else {
                 return err(EFAULT);
             };
             let take = (iov_len as usize).min(MAX_IO_BYTES.saturating_sub(data.len()));
@@ -315,7 +343,7 @@ impl MinimalKernel {
             }
             let start = data.len();
             data.resize(start + take, 0);
-            if memory.read_bytes(iov_base, &mut data[start..]).is_err() {
+            if read_guest(memory, iov_base, &mut data[start..]).is_err() {
                 return err(EFAULT);
             }
         }
@@ -329,7 +357,7 @@ impl MinimalKernel {
             let start = i * UTS_FIELD_LEN;
             out[start..start + bytes.len()].copy_from_slice(bytes);
         }
-        if memory.write_bytes(addr, &out).is_err() {
+        if write_guest(memory, addr, &out).is_err() {
             return err(EFAULT);
         }
         ok(0)
@@ -347,7 +375,7 @@ impl MinimalKernel {
             self.rng_state = x;
             *byte = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
         }
-        if memory.write_bytes(buf, &data).is_err() {
+        if write_guest(memory, buf, &data).is_err() {
             return err(EFAULT);
         }
         ok(len as u64)
@@ -509,7 +537,7 @@ impl MinimalKernel {
             Ok(n) => n,
             Err(_) => return err(EINVAL),
         };
-        if n > 0 && memory.write_bytes(buf, &data[..n]).is_err() {
+        if n > 0 && write_guest(memory, buf, &data[..n]).is_err() {
             return err(EFAULT);
         }
         ok(n as u64)
@@ -552,7 +580,7 @@ impl MinimalKernel {
         };
         let mut out = [0u8; STAT_SIZE];
         fill_stat(&meta, &mut out);
-        if memory.write_bytes(statbuf, &out).is_err() {
+        if write_guest(memory, statbuf, &out).is_err() {
             return err(EFAULT);
         }
         ok(0)
@@ -596,7 +624,7 @@ impl MinimalKernel {
         };
         let mut out = [0u8; STAT_SIZE];
         fill_stat(&meta, &mut out);
-        if memory.write_bytes(statbuf, &out).is_err() {
+        if write_guest(memory, statbuf, &out).is_err() {
             return err(EFAULT);
         }
         ok(0)
@@ -636,7 +664,7 @@ impl MinimalKernel {
         };
         let bytes = target.as_bytes();
         let n = bytes.len().min(bufsiz as usize);
-        if memory.write_bytes(buf, &bytes[..n]).is_err() {
+        if write_guest(memory, buf, &bytes[..n]).is_err() {
             return err(EFAULT);
         }
         ok(n as u64)
@@ -656,7 +684,7 @@ impl MinimalKernel {
         out[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
         out[72..80].copy_from_slice(&(PAGE_SIZE).to_le_bytes()); // f_frsize
         out[80..88].copy_from_slice(&0x20u64.to_le_bytes()); // f_flags
-        if memory.write_bytes(addr, &out).is_err() {
+        if write_guest(memory, addr, &out).is_err() {
             return err(EFAULT);
         }
         ok(0)
@@ -753,7 +781,7 @@ impl MinimalKernel {
                 match of.file.read(&mut buf[..want]) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if memory.write_bytes(target + done as u64, &buf[..n]).is_err() {
+                        if write_guest(memory, target + done as u64, &buf[..n]).is_err() {
                             break;
                         }
                         done += n;
@@ -901,7 +929,7 @@ impl MinimalKernel {
         while cursor < old_end {
             if let Some(prot) = memory.protection(cursor) {
                 let mut buf = vec![0u8; PAGE_SIZE as usize];
-                let _ = memory.read_bytes(cursor, &mut buf);
+                let _ = read_guest(memory, cursor, &mut buf);
                 pages.push((cursor - old_addr, prot, buf));
                 last_prot = prot;
             }
@@ -924,7 +952,7 @@ impl MinimalKernel {
             if memory.map_zeroed(target, PAGE_SIZE, *prot).is_err() {
                 return err(ENOMEM);
             }
-            let _ = memory.write_bytes(target, buf);
+            let _ = write_guest(memory, target, buf);
         }
         // Extensão além do tamanho antigo: páginas zeradas com a última proteção.
         let mut ext = old_len.min(new_len);
@@ -947,7 +975,7 @@ impl MinimalKernel {
             16 => {
                 let mut name = [0u8; 16];
                 name[..9].copy_from_slice(b"linker64\0");
-                if memory.write_bytes(a[1], &name).is_err() {
+                if write_guest(memory, a[1], &name).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
@@ -957,7 +985,7 @@ impl MinimalKernel {
     }
 
     fn rt_sigprocmask(&self, oldset: u64, memory: &mut GuestMemory) -> SyscallDisposition {
-        if oldset != 0 && memory.write_bytes(oldset, &[0u8; 8]).is_err() {
+        if oldset != 0 && write_guest(memory, oldset, &[0u8; 8]).is_err() {
             return err(EFAULT);
         }
         ok(0)
@@ -1020,14 +1048,14 @@ impl MinimalKernel {
             NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
             NR_RT_SIGACTION => {
                 // oldact (a[2]) = struct kernel_sigaction de 32 bytes; devolve "SIG_DFL".
-                if a[2] != 0 && memory.write_bytes(a[2], &[0u8; 32]).is_err() {
+                if a[2] != 0 && write_guest(memory, a[2], &[0u8; 32]).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
             }
             NR_SIGALTSTACK => {
                 // ss_sp(0), ss_flags(8), ss_size(16) — devolve "desabilitado".
-                if a[1] != 0 && memory.write_bytes(a[1], &[0u8; 24]).is_err() {
+                if a[1] != 0 && write_guest(memory, a[1], &[0u8; 24]).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
@@ -1039,7 +1067,7 @@ impl MinimalKernel {
                     let n = (a[1] as usize).min(8);
                     let mut mask = [0u8; 8];
                     mask[0] = 1;
-                    if memory.write_bytes(a[2], &mask[..n]).is_err() {
+                    if write_guest(memory, a[2], &mask[..n]).is_err() {
                         return err(EFAULT);
                     }
                 }
@@ -1049,18 +1077,18 @@ impl MinimalKernel {
             NR_SET_ROBUST_LIST => ok(0),
             NR_CLOCK_GETTIME => {
                 let out = [0u8; 16];
-                if memory.write_bytes(a[1], &out).is_err() {
+                if write_guest(memory, a[1], &out).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
             }
             NR_GETTIMEOFDAY => {
                 let out = [0u8; 16];
-                if memory.write_bytes(a[0], &out).is_err() {
+                if write_guest(memory, a[0], &out).is_err() {
                     return err(EFAULT);
                 }
                 if a[1] != 0 {
-                    let _ = memory.write_bytes(a[1], &[0u8; 8]);
+                    let _ = write_guest(memory, a[1], &[0u8; 8]);
                 }
                 ok(0)
             }
@@ -1105,7 +1133,7 @@ impl ExitServices for MinimalKernel {
             HLE_HOST_LOG => {
                 let len = request.args[1].min(MAX_IO_BYTES as u64) as usize;
                 let mut data = vec![0u8; len];
-                if memory.read_bytes(request.args[0], &mut data).is_err() {
+                if read_guest(memory, request.args[0], &mut data).is_err() {
                     return Ok(HostCallDisposition::Complete {
                         return_value: EFAULT.wrapping_neg(),
                     });

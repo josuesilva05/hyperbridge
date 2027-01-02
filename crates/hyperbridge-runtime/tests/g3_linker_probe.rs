@@ -1,16 +1,19 @@
-//! Sonda G3 (requer `HB_AOSP_SYSROOT`; sem a variável o teste é pulado):
+//! Sonda G3 (requer `HB_AOSP_SYSROOT`; sem a variável os testes são pulados):
 //! roda o `linker64` real da imagem AOSP API 30 sob Dynarmic + MinimalKernel,
-//! que carrega `dyn_probe_aarch64.elf` (PT_INTERP=`/system/bin/linker64`,
-//! DT_NEEDED=`libc.so`) e chega ao `_start` do probe, que faz `exit(7)`.
+//! que carrega um executável dinâmico (PT_INTERP=`/system/bin/linker64`,
+//! DT_NEEDED=`libc.so`) contra o `libc.so` real do sysroot:
+//! - `dyn_probe_aarch64.elf`: `_start` faz `exit(7)` via svc direto;
+//! - `dyn_libc_probe_aarch64.elf`: usa a libc via PLT — `malloc`, `memset`,
+//!   `write`, `free`, `__errno` (TLS) e `exit(9)` da libc (saída `"A"×16`).
 //!
 //! Uso:
 //!   $env:HB_AOSP_SYSROOT="$env:LOCALAPPDATA\hyperbridge\aosp-30\sysroot"
 //!   cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture
 #![cfg(all(windows, feature = "dynarmic"))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use hyperbridge_core::{GuestCpuContext, JitInstanceId};
+use hyperbridge_core::{GuestCpuContext, GuestThreadId, JitInstanceId};
 use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
 use hyperbridge_memory::PageProtection;
@@ -45,16 +48,26 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
-#[test]
-fn linker64_loads_dynamic_probe() {
-    let Some(root) = std::env::var_os("HB_AOSP_SYSROOT") else {
-        eprintln!("skip: HB_AOSP_SYSROOT não definido");
-        return;
-    };
-    let root = PathBuf::from(root);
+struct ProbeOutput {
+    outcome: Option<DispatchOutcome>,
+    slices: u32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    unsupported: Vec<u64>,
+    tid: GuestThreadId,
+    exit_code: Option<i32>,
+}
+
+fn sysroot_from_env() -> Option<PathBuf> {
+    std::env::var_os("HB_AOSP_SYSROOT").map(PathBuf::from)
+}
+
+/// Monta o runtime (linker64 em LINKER_BIAS, probe PIE em MAIN_BIAS, pilha
+/// com argv/envp/auxv), roda até sair da fatia ou estourar MAX_SLICES e
+/// devolve o resultado + diagnóstico impresso (visível com --nocapture).
+fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
     let linker_bytes =
         std::fs::read(root.join("system").join("bin").join("linker64")).expect("linker64");
-    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dyn_probe_aarch64.elf");
 
     let mut runtime = Runtime::new().unwrap();
 
@@ -148,11 +161,11 @@ fn linker64_loads_dynamic_probe() {
 
     let monitor = DynarmicMonitor::new(2).unwrap();
     let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
-    let mut kernel = MinimalKernel::new().with_sysroot(&root);
+    let mut kernel = MinimalKernel::new().with_sysroot(root);
     kernel.trace_calls = true;
 
-    // Cada fatia termina num svc; o linker + libc levam ~340 fatias até o
-    // _start do probe executar `exit(7)`.
+    // Cada fatia termina num svc; linker + libc levam ~350 fatias até o
+    // _start do probe.
     const MAX_SLICES: u32 = 20_000;
     let mut slices = 0u32;
     let mut last_outcome = None;
@@ -178,9 +191,9 @@ fn linker64_loads_dynamic_probe() {
         }
     }
 
-    // Diagnóstico (visível com --nocapture).
-    eprintln!("linker_entry={linker_entry:#x} probe_entry={probe_entry:#x}");
-    eprintln!("slices={slices} last_outcome={last_outcome:?}");
+    eprintln!(
+        "linker_entry={linker_entry:#x} probe_entry={probe_entry:#x} slices={slices} last_outcome={last_outcome:?}"
+    );
     eprintln!("stdout: {:?}", String::from_utf8_lossy(&kernel.stdout));
     eprintln!("stderr: {:?}", String::from_utf8_lossy(&kernel.stderr));
     eprintln!("unsupported: {:?}", kernel.unsupported);
@@ -192,23 +205,84 @@ fn linker64_loads_dynamic_probe() {
             c.x0(),
             c.x[8]
         );
+    } else {
+        eprintln!("regs: (thread já coletada)");
+    }
+    let tail = kernel.call_log.len().saturating_sub(14);
+    for (nr, args) in &kernel.call_log[tail..] {
+        eprintln!(
+            "  syscall {nr} ({:#x}, {:#x}, {:#x}, {:#x})",
+            args[0], args[1], args[2], args[3]
+        );
     }
 
-    // Critério: o probe dinâmico (nosso _start) rodou e saiu com 7.
+    let exit_code = runtime.scheduler.info(tid).ok().and_then(|i| i.exit_code);
+    ProbeOutput {
+        outcome: last_outcome,
+        slices,
+        stdout: kernel.stdout,
+        stderr: kernel.stderr,
+        unsupported: kernel.unsupported,
+        tid,
+        exit_code,
+    }
+}
+
+#[test]
+fn linker64_loads_dynamic_probe() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dyn_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+
     assert_eq!(
-        last_outcome,
+        out.outcome,
         Some(DispatchOutcome::Exited {
-            thread_id: tid,
+            thread_id: out.tid,
             code: 7
         }),
         "linker64+libc deveriam chegar ao _start do probe e sair com 7 (stderr={:?})",
-        String::from_utf8_lossy(&kernel.stderr)
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        kernel.unsupported.is_empty(),
+        out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",
-        kernel.unsupported
+        out.unsupported
     );
-    assert!(kernel.stdout.is_empty());
-    assert_eq!(runtime.scheduler.reap(tid).unwrap(), 7);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.exit_code, Some(7));
+}
+
+#[test]
+fn linker64_loads_libc_probe_using_malloc_write_exit() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dyn_libc_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!("slices={} exit={:?}", out.slices, out.exit_code);
+
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 9
+        }),
+        "probe da libc deveria sair com 9 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.stdout,
+        vec![b'A'; 16],
+        "write(1, p, 16) via libc deveria emitir 16 'A'"
+    );
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
 }

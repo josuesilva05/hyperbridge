@@ -86,6 +86,15 @@ em `0x1000_0000`, monta pilha estilo Linux em `0x3FFF_1F00` e executa:
 **o linker64 real + libc.so real carregam, realocam e chegam ao `_start` do
 probe, que sai com 7** (~344 fatias de `svc`, `unsupported: []`, stderr vazio).
 
+Segundo teste no mesmo arquivo (`dyn_libc_probe_aarch64.elf`): o probe usa a
+libc real via **PLT** — `malloc` → `memset` → `write(1)` → `free` →
+`__errno` (lê TLS via `tpidr_el0`) → `exit(9)` da libc — e produz stdout
+`"AAAAAAAAAAAAAAAA"` (~349 fatias, `unsupported: []`). Os ponteiros da heap
+do scudo vêm com **tag TBI/MTE no top byte** (ex.: `0xb4000001711db210`):
+o executor liga `ignore_top_byte` no Dynarmic (page table ignora o top byte,
+como o hardware), os callbacks da bridge mascaram o endereço e o kernel aplica
+`untag` nas syscalls.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
