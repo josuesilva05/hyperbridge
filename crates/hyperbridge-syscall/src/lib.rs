@@ -506,6 +506,12 @@ enum FileData {
 struct FdTable {
     files: BTreeMap<u64, OpenFile>,
     next_fd: u64,
+    /// Diretório de trabalho atual (virtual) do processo.
+    cwd: String,
+    /// Máscara de criação de arquivos (`umask`).
+    umask: u32,
+    /// Limites de recurso alterados por `setrlimit`/`prlimit64`.
+    rlimits: BTreeMap<u64, (u64, u64)>,
 }
 
 impl Default for FdTable {
@@ -513,6 +519,9 @@ impl Default for FdTable {
         Self {
             files: BTreeMap::new(),
             next_fd: 3,
+            cwd: "/".to_string(),
+            umask: 0o022,
+            rlimits: BTreeMap::new(),
         }
     }
 }
@@ -953,8 +962,10 @@ pub struct MinimalKernel {
     pending_x0: BTreeMap<u64, i64>,
     /// `CLONE_CHILD_CLEARTID`: tid lógico -> endereço a zerar/acordar no exit.
     clear_child_tid: BTreeMap<u64, u64>,
-    /// Ações de sinal registradas por `rt_sigaction` (sig -> ação).
-    sigactions: BTreeMap<u64, SigAction>,
+    /// Ações de sinal registradas por `rt_sigaction`, por processo
+    /// (pid -> sig -> ação). Fork herda uma cópia; exec reseta handlers
+    /// capturados e preserva SIG_IGN.
+    sigactions: BTreeMap<u64, BTreeMap<u64, SigAction>>,
     /// Máscara de sinais bloqueados por tid lógico (bit sig-1).
     sig_masks: BTreeMap<u64, u64>,
     /// Sinais pendentes por tid lógico (bloqueados no momento da entrega).
@@ -1431,12 +1442,18 @@ impl MinimalKernel {
         let prev = FdTable {
             files: std::mem::take(&mut self.files),
             next_fd: self.next_fd,
+            cwd: std::mem::take(&mut self.cwd),
+            umask: self.umask,
+            rlimits: std::mem::take(&mut self.rlimits),
         };
         let old = self.active_pid;
         self.proc_fd_tables.insert(old, prev);
         let next = self.proc_fd_tables.remove(&pid).unwrap_or_default();
         self.files = next.files;
         self.next_fd = next.next_fd;
+        self.cwd = next.cwd;
+        self.umask = next.umask;
+        self.rlimits = next.rlimits;
         self.active_pid = pid;
     }
 
@@ -1732,7 +1749,7 @@ impl MinimalKernel {
 
     fn prlimit64(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (pid, resource, new_ptr, old_ptr) = (a[0], a[1], a[2], a[3]);
-        if pid != 0 && pid != self.pid as u64 {
+        if pid != 0 && pid != self.active_pid {
             return err(ESRCH);
         }
         let Some(cur) = self.rlimit_get(resource) else {
@@ -5113,6 +5130,8 @@ impl MinimalKernel {
         };
         let target: Option<String> = match path.as_str() {
             "/proc/self/exe" | "/proc/thread-self/exe" => Some(self.proc_exe_for(self.active_pid)),
+            "/proc/self/cwd" | "/proc/thread-self/cwd" => Some(self.cwd.clone()),
+            "/proc/self/root" | "/proc/thread-self/root" => Some("/".to_string()),
             _ => {
                 if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
                     rest.parse::<u64>()
@@ -5462,7 +5481,7 @@ impl MinimalKernel {
         } else {
             1
         };
-        let handler = self.sigactions.get(&11).map(|a| a.handler).unwrap_or(0);
+        let handler = self.proc_sigaction(pid, 11).map(|a| a.handler).unwrap_or(0);
         if handler <= 1 {
             if self.terminated_by_signal.is_none() {
                 self.terminated_by_signal = Some((logical, 11));
@@ -5745,6 +5764,11 @@ impl MinimalKernel {
             if write_guest(memory, sp + (i as u64) * 8, &w.to_le_bytes()).is_err() {
                 return err(EFAULT);
             }
+        }
+        // exec bem-sucedido: handlers capturados voltam ao default; SIG_IGN
+        // é preservado (POSIX).
+        if let Some(actions) = self.sigactions.get_mut(&pid) {
+            actions.retain(|_, a| a.handler == 1);
         }
         // exec bem-sucedido: atualiza /proc/self/{exe,cmdline} do processo.
         let full_path = if path.starts_with('/') {
@@ -6536,8 +6560,14 @@ impl MinimalKernel {
                 FdTable {
                     files: child_files,
                     next_fd: self.next_fd,
+                    cwd: self.cwd.clone(),
+                    umask: self.umask,
+                    rlimits: self.rlimits.clone(),
                 },
             );
+            if let Some(actions) = self.sigactions.get(&parent_pid).cloned() {
+                self.sigactions.insert(logical, actions);
+            }
             if let Some(cmd) = self.proc_cmdline.get(&parent_pid).cloned() {
                 self.proc_cmdline.insert(logical, cmd);
             }
@@ -6567,9 +6597,10 @@ impl MinimalKernel {
         if sig == 0 || sig > 64 {
             return err(EINVAL);
         }
+        let pid = self.active_pid;
         if oldact != 0 {
             let mut buf = [0u8; 32];
-            if let Some(old) = self.sigactions.get(&sig) {
+            if let Some(old) = self.proc_sigaction(pid, sig) {
                 buf[0..8].copy_from_slice(&old.handler.to_le_bytes());
                 buf[8..16].copy_from_slice(&old.flags.to_le_bytes());
                 buf[16..24].copy_from_slice(&old.restorer.to_le_bytes());
@@ -6586,7 +6617,7 @@ impl MinimalKernel {
             let handler = u64::from_le_bytes(buf[0..8].try_into().unwrap());
             let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap());
             let restorer = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-            self.sigactions.insert(
+            self.sigactions.entry(pid).or_default().insert(
                 sig,
                 SigAction {
                     handler,
@@ -6640,7 +6671,7 @@ impl MinimalKernel {
         }
         let bit = 1u64 << (sig - 1);
         let pid = self.pid_of(logical);
-        let act = self.sigactions.get(&sig).copied();
+        let act = self.proc_sigaction(pid, sig);
         let handler = act.map(|a| a.handler).unwrap_or(0);
         // Job control: SIGSTOP para sempre (não bloqueável); SIGCONT retoma o
         // processo; SIGTSTP/TTIN/TTOU param no default e rodam handler próprio.
@@ -6883,7 +6914,10 @@ impl MinimalKernel {
             return ok(0);
         }
         if matches!(sig, 20..=22) {
-            let handler = self.sigactions.get(&sig).map(|a| a.handler).unwrap_or(0);
+            let handler = self
+                .proc_sigaction(target_pid, sig)
+                .map(|a| a.handler)
+                .unwrap_or(0);
             if handler == 0 && target_mask & bit == 0 {
                 self.stop_process(target_pid, sig, memory);
                 return ok(0);
@@ -6891,7 +6925,10 @@ impl MinimalKernel {
         }
         if sig == 18 {
             self.resume_process(target_pid, memory);
-            let handler = self.sigactions.get(&18).map(|a| a.handler).unwrap_or(0);
+            let handler = self
+                .proc_sigaction(target_pid, 18)
+                .map(|a| a.handler)
+                .unwrap_or(0);
             if handler <= 1 && target_mask & bit == 0 {
                 return ok(0);
             }
@@ -7461,6 +7498,10 @@ impl MinimalKernel {
             .get(&logical)
             .cloned()
             .unwrap_or_else(|| "probe".to_string())
+    }
+
+    fn proc_sigaction(&self, pid: u64, sig: u64) -> Option<SigAction> {
+        self.sigactions.get(&pid).and_then(|m| m.get(&sig)).copied()
     }
 
     fn proc_cmdline_for(&self, pid: u64) -> Vec<u8> {
@@ -10387,6 +10428,83 @@ mod tests {
             k.synthetic_proc_file("/proc/self/cmdline", &mem),
             Some(b"/system/bin/probe\0".to_vec())
         );
+    }
+
+    #[test]
+    fn process_state_cwd_umask_rlimit_sigactions_isolated_on_fork() {
+        let root = temp_sysroot("procstate");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        let (k, mut mem) = setup();
+        let mut k = k.with_sysroot(&root);
+        let mut c = ctx();
+        let mut cc = ctx();
+        // Pai: chdir("/d"), umask 077, rlimit NOFILE 300/400, SIGUSR1=0x1234.
+        mem.write_bytes(0x1100, b"/d\0").unwrap();
+        let req = SyscallRequest::new(NR_CHDIR, [0x1100, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_UMASK, [0o077, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            0o022
+        );
+        mem.write_bytes(0x1300, &300u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1308, &400u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SETRLIMIT, [7, 0x1300, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1400, &0x1234u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1400, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Fork: filho herda cópia e muda tudo.
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut cm = mem.snapshot();
+        // Filho lê cwd herdado.
+        let req = SyscallRequest::new(NR_GETCWD, [0x1200, 32, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 3);
+        let mut buf = [0u8; 3];
+        cm.read_bytes(0x1200, &mut buf).unwrap();
+        assert_eq!(&buf[..2], b"/d");
+        // Filho muda cwd, umask, rlimit e handler.
+        cm.write_bytes(0x1100, b"/\0").unwrap();
+        let req = SyscallRequest::new(NR_CHDIR, [0x1100, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        let req = SyscallRequest::new(NR_UMASK, [0o022, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()),
+            0o077
+        );
+        cm.write_bytes(0x1300, &100u64.to_le_bytes()).unwrap();
+        cm.write_bytes(0x1308, &200u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SETRLIMIT, [7, 0x1300, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        cm.write_bytes(0x1400, &0x9999u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1400, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        // Pai intacto: getcwd=/d, umask 077, rlimit 300/400, handler 0x1234.
+        let req = SyscallRequest::new(NR_GETCWD, [0x1200, 32, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        mem.read_bytes(0x1200, &mut buf).unwrap();
+        assert_eq!(&buf[..2], b"/d");
+        let req = SyscallRequest::new(NR_UMASK, [0o022, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            0o077
+        );
+        let req = SyscallRequest::new(NR_GETRLIMIT, [7, 0x1300, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1300).unwrap(), 300);
+        assert_eq!(mem.read_u64(0x1308).unwrap(), 400);
+        mem.write_bytes(0x1440, &[0u8; 32]).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0, 0x1440, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1440).unwrap(), 0x1234);
+        // Query do handler do filho vê o 0x9999 dele; exec reset é coberto no probe.
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0, 0x1440, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        assert_eq!(cm.read_u64(0x1440).unwrap(), 0x9999);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -845,6 +845,20 @@ um `execve` de helper estático que valida `/proc/self/exe` e
 enquanto o pai permanece inalterado → `"proc5 ok\n"`, exit 52 (~401
 fatias, `unsupported: []`; +1 teste unitário no kernel, 37 no total).
 
+Quadragésimo quarto teste (`proc6_probe_aarch64.elf` +
+`proc_state_exec_helper_aarch64.elf`): **estado de processo por processo**.
+`cwd`, `umask`, `rlimits` e `sigactions` agora são por pid: os três
+primeiros viajam na `FdTable` e trocam junto com os fds na ativação do
+processo; `sigactions` é `pid -> sig -> ação` (fork clona; `execve` reseta
+handlers capturados para SIG_DFL e preserva `SIG_IGN`). `prlimit64` aceita o
+pid ativo. O probe: pai faz `chdir("/system")`, `umask(022)`, rlimit NOFILE
+300/400 e handler SIGUSR1; filho confere a herança, muda cwd para
+`/system/lib64`, umask 077, rlimit 100/200 e SIGUSR2=`SIG_IGN`, e executa o
+helper estático que valida cwd/umask/rlimit/SIG_IGN preservados e SIGUSR1
+resetado (exit 80); o pai confere que seu estado não mudou e que
+`/proc/self/cwd` aponta `/system` → `"proc6 ok\n"`, exit 53 (~389 fatias,
+`unsupported: []`; +1 teste unitário no kernel, 38 no total).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
