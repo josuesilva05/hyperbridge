@@ -1032,6 +1032,32 @@ O caminho percorrido (e as lições que cada falha deixou):
   (`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`FIONREAD`/`TIOCGPGRP`), `getcpu`,
   `rseq` no-op e `membarrier` (QUERY + barreiras privadas).
 
+### 5.2. Área de propriedades (`/dev/__properties__`)
+
+O bionic API 30 usa `ContextsSerialized`: `__system_properties_init()` faz
+`stat("/dev/__properties__")`, `access("/dev/__properties__/property_info")`,
+mapeia `property_info`, `properties_serial` e, sob demanda,
+`/dev/__properties__/<contexto>` via `prop_area`. O kernel gera esses arquivos
+em memória (sem copiar nada da imagem AOSP):
+
+- `property_info` v1: header de 24 B (`current_version=1`,
+  `minimum_supported_version=1`, `size`, `contexts_offset`, `types_offset`,
+  `root_offset`), arrays de contexto/tipo e `TrieNodeInternal` raiz com
+  `PropertyEntry` apontando `context_index=0` (qualquer propriedade resolve
+  para o contexto `u:object_r:system_prop:s0`).
+- `properties_serial`: `prop_area` mínimo (`magic="PROP"`/`0x504F5250`,
+  `version=0xFC6ED0AB`) usado por `GetSerialPropArea`.
+- área do contexto: `prop_area` com header de 128 B + trie `prop_bt`
+  (`left`/`right`/`children`/`prop`; a BST ordena por comprimento do nome e
+  depois lexicograficamente) e registros `prop_info`
+  (`serial=len<<24`, valor em +4, nome em +0x60). Tabela fixa com 23
+  propriedades (`ro.build.version.sdk=30`, `ro.product.model=HyperBridge`,
+  `persist.sys.timezone=UTC`, `sys.boot_completed=1`, ...).
+- Limitações: não há `__system_property_set`/`init`; o conjunto é estático.
+  Probes freestanding com `_start` próprio chamam `__system_properties_init()`
+  explicitamente; binários com CRT normal (ex.: toybox/sh) já passam por
+  `__libc_init_common`.
+
 ## 6. Próximos passos do G3
 1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP
    API 30; binário NDK real com `malloc`, TLS, `pthread` (`futex` real ainda

@@ -1505,6 +1505,237 @@ fn fill_stat_raw(size: u64, is_dir: bool, out: &mut [u8; STAT_SIZE]) {
     out[104..112].copy_from_slice(&MTIME.to_le_bytes()); // st_ctime
 }
 
+// --- Área de propriedades sintética (/dev/__properties__) ---
+// Formato `prop_area` e `PropertyInfoArea` do bionic API 30 (magic/versão e
+// trie serializada), gerados em memória sem copiar binários da imagem AOSP.
+const PROP_AREA_MAGIC: u32 = 0x504f_5250; // "PROP"
+const PROP_AREA_VERSION: u32 = 0xfc6e_d0ab;
+const SYNTH_PROP_CONTEXT: &str = "u:object_r:system_prop:s0";
+
+/// Propriedades sintéticas expostas via `__system_property_get`/`find`.
+const SYNTH_PROPERTIES: &[(&str, &str)] = &[
+    ("ro.build.version.sdk", "30"),
+    ("ro.build.version.release", "11"),
+    ("ro.build.version.codename", "REL"),
+    ("ro.build.id", "RP1A.200720.009"),
+    ("ro.build.type", "userdebug"),
+    ("ro.build.tags", "test-keys"),
+    (
+        "ro.build.fingerprint",
+        "Android/hyperbridge/generic_arm64:11/RP1A/200720.009/1:userdebug/test-keys",
+    ),
+    ("ro.product.brand", "Android"),
+    ("ro.product.manufacturer", "HyperBridge"),
+    ("ro.product.model", "HyperBridge"),
+    ("ro.product.device", "generic_arm64"),
+    ("ro.product.name", "aosp_arm64"),
+    ("ro.debuggable", "1"),
+    ("ro.secure", "1"),
+    ("ro.hardware", "hyperbridge"),
+    ("ro.arch", "arm64"),
+    ("ro.kernel.qemu", "1"),
+    ("ro.boot.qemu", "1"),
+    ("persist.sys.timezone", "UTC"),
+    ("persist.sys.locale", "en-US"),
+    ("sys.boot_completed", "1"),
+    ("dev.bootcomplete", "1"),
+    ("init.svc.adbd", "stopped"),
+];
+
+#[derive(Default)]
+struct PropTree {
+    prop_name: Option<&'static str>,
+    value: Option<&'static str>,
+    children: BTreeMap<&'static str, PropTree>,
+}
+
+struct PropArenaNode {
+    name: &'static str,
+    prop_name: Option<&'static str>,
+    value: Option<&'static str>,
+    left: Option<u32>,
+    right: Option<u32>,
+    children: Option<u32>,
+}
+
+fn build_prop_bst(
+    entries: &[(&'static str, &PropTree)],
+    arena: &mut Vec<PropArenaNode>,
+) -> Option<u32> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mid = entries.len() / 2;
+    let left = build_prop_bst(&entries[..mid], arena);
+    let right = build_prop_bst(&entries[mid + 1..], arena);
+    let (name, tree) = entries[mid];
+    let mut child_entries: Vec<(&'static str, &PropTree)> =
+        tree.children.iter().map(|(k, v)| (*k, v)).collect();
+    // `find_prop_bt` ordena primeiro por comprimento e depois lexicograficamente.
+    child_entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+    let children = build_prop_bst(&child_entries, arena);
+    let id = arena.len() as u32;
+    arena.push(PropArenaNode {
+        name,
+        prop_name: tree.prop_name,
+        value: tree.value,
+        left,
+        right,
+        children,
+    });
+    Some(id)
+}
+
+/// Gera um arquivo `prop_area` válido com as propriedades dadas.
+fn build_prop_area(properties: &[(&'static str, &'static str)]) -> Vec<u8> {
+    let mut tree = PropTree::default();
+    for &(name, value) in properties {
+        let mut cur = &mut tree;
+        for seg in name.split('.') {
+            cur = cur.children.entry(seg).or_default();
+        }
+        cur.prop_name = Some(name);
+        cur.value = Some(value);
+    }
+    let mut top: Vec<(&'static str, &PropTree)> =
+        tree.children.iter().map(|(k, v)| (*k, v)).collect();
+    top.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+    let mut arena = Vec::new();
+    let top_id = build_prop_bst(&top, &mut arena);
+    // Layout do data (após o header de 128 B): root prop_bt em offset 0 (24 B).
+    let mut node_offsets = vec![0u32; arena.len()];
+    let mut prop_offsets = vec![0u32; arena.len()];
+    let mut cursor = 24u32;
+    for (i, node) in arena.iter().enumerate() {
+        node_offsets[i] = cursor;
+        cursor += (node.name.len() as u32 + 24) & !3;
+        if let Some(name) = node.prop_name {
+            prop_offsets[i] = cursor;
+            cursor += (0x60 + name.len() as u32 + 4) & !3;
+        }
+    }
+    let mut data = vec![0u8; cursor as usize];
+    // Root prop_bt: namelen=0, prop=0, left=0, right=0, children=topo da BST.
+    if let Some(id) = top_id {
+        data[16..20].copy_from_slice(&node_offsets[id as usize].to_le_bytes());
+    }
+    for (i, node) in arena.iter().enumerate() {
+        let off = node_offsets[i] as usize;
+        let left = node.left.map(|id| node_offsets[id as usize]).unwrap_or(0);
+        let right = node.right.map(|id| node_offsets[id as usize]).unwrap_or(0);
+        let children = node
+            .children
+            .map(|id| node_offsets[id as usize])
+            .unwrap_or(0);
+        let prop = prop_offsets[i];
+        data[off..off + 4].copy_from_slice(&(node.name.len() as u32).to_le_bytes());
+        data[off + 4..off + 8].copy_from_slice(&prop.to_le_bytes());
+        data[off + 8..off + 12].copy_from_slice(&left.to_le_bytes());
+        data[off + 12..off + 16].copy_from_slice(&right.to_le_bytes());
+        data[off + 16..off + 20].copy_from_slice(&children.to_le_bytes());
+        let nb = off + 20;
+        data[nb..nb + node.name.len()].copy_from_slice(node.name.as_bytes());
+        if let (Some(value), Some(full_name)) = (node.value, node.prop_name) {
+            let po = prop as usize;
+            // serial: comprimento do valor no byte mais alto.
+            data[po..po + 4].copy_from_slice(&((value.len() as u32) << 24).to_le_bytes());
+            data[po + 4..po + 4 + value.len()].copy_from_slice(value.as_bytes());
+            let np = po + 0x60;
+            data[np..np + full_name.len()].copy_from_slice(full_name.as_bytes());
+        }
+    }
+    let mut out = vec![0u8; 128];
+    out[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&1u32.to_le_bytes());
+    out[8..12].copy_from_slice(&PROP_AREA_MAGIC.to_le_bytes());
+    out[12..16].copy_from_slice(&PROP_AREA_VERSION.to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+/// Gera `/dev/__properties__/property_info` com uma única contexto (root
+/// com context_index=0) apontando para a área de propriedades sintética.
+fn build_property_info() -> Vec<u8> {
+    let mut buf = vec![0u8; 24]; // PropertyInfoAreaHeader
+    let ctx_off = buf.len() as u32;
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    let types_off = buf.len() as u32;
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    let root_off = buf.len() as u32;
+    buf.extend_from_slice(&[0u8; 32]); // TrieNodeInternal
+    let entry_off = buf.len() as u32;
+    buf.extend_from_slice(&[0u8; 16]); // PropertyEntry
+    let empty_off = buf.len() as u32;
+    buf.push(0);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    let ctx_str_off = buf.len() as u32;
+    buf.extend_from_slice(SYNTH_PROP_CONTEXT.as_bytes());
+    buf.push(0);
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    let type_str_off = buf.len() as u32;
+    buf.extend_from_slice(b"string\0");
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+    let size = buf.len() as u32;
+    buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // current_version
+    buf[4..8].copy_from_slice(&1u32.to_le_bytes()); // minimum_supported_version
+    buf[8..12].copy_from_slice(&size.to_le_bytes());
+    buf[12..16].copy_from_slice(&ctx_off.to_le_bytes());
+    buf[16..20].copy_from_slice(&types_off.to_le_bytes());
+    buf[20..24].copy_from_slice(&root_off.to_le_bytes());
+    buf[ctx_off as usize + 4..ctx_off as usize + 8].copy_from_slice(&ctx_str_off.to_le_bytes());
+    buf[types_off as usize + 4..types_off as usize + 8]
+        .copy_from_slice(&type_str_off.to_le_bytes());
+    // root TrieNodeInternal.property_entry = entry_off
+    buf[root_off as usize..root_off as usize + 4].copy_from_slice(&entry_off.to_le_bytes());
+    // PropertyEntry: name vazio, ctx=0, type=0
+    buf[entry_off as usize..entry_off as usize + 4].copy_from_slice(&empty_off.to_le_bytes());
+    buf[entry_off as usize + 8..entry_off as usize + 12].copy_from_slice(&0u32.to_le_bytes());
+    buf[entry_off as usize + 12..entry_off as usize + 16].copy_from_slice(&0u32.to_le_bytes());
+    buf
+}
+
+fn synthetic_property_file(path: &str) -> Option<Vec<u8>> {
+    if path == "/dev/__properties__/property_info" {
+        return Some(build_property_info());
+    }
+    if path == "/dev/__properties__/properties_serial" {
+        return Some(build_prop_area(&[]));
+    }
+    if path == format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}") {
+        return Some(build_prop_area(SYNTH_PROPERTIES));
+    }
+    None
+}
+
+fn synthetic_property_dir() -> Vec<(String, u8)> {
+    vec![
+        (".".to_string(), DT_DIR),
+        ("..".to_string(), DT_DIR),
+        ("property_info".to_string(), DT_REG),
+        ("properties_serial".to_string(), DT_REG),
+        (SYNTH_PROP_CONTEXT.to_string(), DT_REG),
+    ]
+}
+
+fn synthetic_property_exists(path: &str) -> bool {
+    path == "/dev/__properties__"
+        || path == "/dev/__properties__/"
+        || path == "/dev/__properties__/property_info"
+        || path == "/dev/__properties__/properties_serial"
+        || path == format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}")
+}
+
 /// Segmento `PT_LOAD` de um ELF64 AArch64.
 struct ExecSeg {
     flags: u32,
@@ -2245,6 +2476,23 @@ impl MinimalKernel {
             let fd = self.next_fd;
             self.next_fd += 1;
             self.files.insert(fd, clone);
+            return ok(fd);
+        }
+        // Área de propriedades virtual (/dev/__properties__) gerada em memória.
+        if path == "/dev/__properties__" || path == "/dev/__properties__/" {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            let mut of = OpenFile::dir(synthetic_property_dir(), PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
+            return ok(fd);
+        }
+        if let Some(data) = synthetic_property_file(&path) {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            let mut of = OpenFile::mem(data, PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
@@ -6484,6 +6732,20 @@ impl MinimalKernel {
             return err(EFAULT);
         };
         let mut out = [0u8; STAT_SIZE];
+        if path == "/dev/__properties__" || path == "/dev/__properties__/" {
+            fill_stat_raw(4096, true, &mut out);
+            if write_guest(memory, statbuf, &out).is_err() {
+                return err(EFAULT);
+            }
+            return ok(0);
+        }
+        if let Some(data) = synthetic_property_file(&path) {
+            fill_stat_raw(data.len() as u64, false, &mut out);
+            if write_guest(memory, statbuf, &out).is_err() {
+                return err(EFAULT);
+            }
+            return ok(0);
+        }
         // /proc sintético: /proc/self/exe -> linker64 do sysroot; /proc/self/fd/N -> arquivo do fd.
         if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
             let exe = self.proc_exe_for(self.active_pid);
@@ -6590,6 +6852,9 @@ impl MinimalKernel {
         let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
             return err(EFAULT);
         };
+        if synthetic_property_exists(&path) {
+            return ok(0);
+        }
         match self.resolve_guest_path(dirfd, &path) {
             Some(p) if p.exists() => ok(0),
             _ => err(ENOENT),
@@ -13267,5 +13532,67 @@ mod tests {
         let mut mb = [0u8; 3];
         mem.read_bytes(addr, &mut mb).unwrap();
         assert_eq!(&mb, b"MAP");
+    }
+
+    #[test]
+    fn synthetic_property_area_files_have_valid_bionic_layout() {
+        let info = synthetic_property_file("/dev/__properties__/property_info").unwrap();
+        assert!(info.len() >= 24);
+        let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        assert_eq!(u32_at(&info, 0), 1); // current_version
+        assert!(u32_at(&info, 4) <= 1); // minimum_supported_version
+        assert_eq!(u32_at(&info, 8) as usize, info.len());
+        let ctx_off = u32_at(&info, 12) as usize;
+        let root_off = u32_at(&info, 20) as usize;
+        assert_eq!(u32_at(&info, ctx_off), 1);
+        let ctx_str_off = u32_at(&info, ctx_off + 4) as usize;
+        let ctx_str = &info[ctx_str_off..];
+        assert!(ctx_str.starts_with(SYNTH_PROP_CONTEXT.as_bytes()));
+        let entry_off = u32_at(&info, root_off) as usize;
+        assert_eq!(u32_at(&info, entry_off + 8), 0); // context_index 0
+                                                     // Area de contexto: magic/version no header e trie com propriedades.
+        let area =
+            synthetic_property_file(&format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}")).unwrap();
+        assert_eq!(u32_at(&area, 8), PROP_AREA_MAGIC);
+        assert_eq!(u32_at(&area, 12), PROP_AREA_VERSION);
+        assert!(area.windows(20).any(|w| w == b"ro.build.version.sdk"));
+        assert!(area.windows(2).any(|w| w == b"30"));
+        // properties_serial e o diretorio virtual existem.
+        let serial = synthetic_property_file("/dev/__properties__/properties_serial").unwrap();
+        assert_eq!(u32_at(&serial, 8), PROP_AREA_MAGIC);
+        assert!(synthetic_property_exists("/dev/__properties__"));
+        assert!(synthetic_property_exists(
+            "/dev/__properties__/property_info"
+        ));
+        assert!(!synthetic_property_exists("/dev/__properties__/nope"));
+        // Syscalls: stat/faccessat/openat/fstat/read do property_info.
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.map_zeroed(0x2000, 0x3000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.write_bytes(0x2100, b"/dev/__properties__/property_info\0")
+            .unwrap();
+        let req = SyscallRequest::new(NR_NEWFSTATAT, [AT_FDCWD, 0x2100, 0x2300, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x2300 + 48).unwrap() as usize, info.len());
+        let req = SyscallRequest::new(NR_FACCESSAT, [AT_FDCWD, 0x2100, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x2100, 0x88000, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2500, 24, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 24);
+        assert_eq!(mem.read_u32(0x2500).unwrap(), 1);
+        assert_eq!(mem.read_u32(0x2508).unwrap() as usize, info.len());
+        // Contexto abre com o header prop_area valido.
+        let ctx_path = format!("/dev/__properties__/{SYNTH_PROP_CONTEXT}\0");
+        mem.write_bytes(0x2200, ctx_path.as_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x2200, 0x88000, 0, 0, 0]);
+        let cfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(cfd >= 3);
+        let req = SyscallRequest::new(NR_READ, [cfd, 0x2600, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 16);
+        assert_eq!(mem.read_u32(0x2608).unwrap(), PROP_AREA_MAGIC);
+        assert_eq!(mem.read_u32(0x260c).unwrap(), PROP_AREA_VERSION);
     }
 }
