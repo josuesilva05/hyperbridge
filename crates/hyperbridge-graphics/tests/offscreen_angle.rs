@@ -1,7 +1,10 @@
 use hyperbridge_graphics::{OffscreenContext, SCENE_BG};
 
+static EGL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn renders_controlled_scene_with_angle_and_reads_screenshot() {
+    let _guard = EGL_LOCK.lock().unwrap();
     let mut ctx = match OffscreenContext::new(64, 64) {
         Ok(ctx) => ctx,
         Err(err) => {

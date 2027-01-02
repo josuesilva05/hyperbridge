@@ -201,6 +201,46 @@ type GlEnableVertexAttribArrayFn = unsafe extern "system" fn(u32);
 type GlVertexAttribPointerFn = unsafe extern "system" fn(u32, i32, u32, u8, i32, *const c_void);
 #[cfg(windows)]
 type GlDrawArraysFn = unsafe extern "system" fn(u32, i32, i32);
+#[cfg(windows)]
+type GlActiveTextureFn = unsafe extern "system" fn(u32);
+#[cfg(windows)]
+type GlGenTexturesFn = unsafe extern "system" fn(i32, *mut u32);
+#[cfg(windows)]
+type GlBindTextureFn = unsafe extern "system" fn(u32, u32);
+#[cfg(windows)]
+type GlTexImage2DFn =
+    unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+#[cfg(windows)]
+type GlTexParameteriFn = unsafe extern "system" fn(u32, u32, i32);
+#[cfg(windows)]
+type GlDeleteTexturesFn = unsafe extern "system" fn(i32, *const u32);
+#[cfg(windows)]
+type GlDrawElementsFn = unsafe extern "system" fn(u32, i32, u32, *const c_void);
+#[cfg(windows)]
+type GlScissorFn = unsafe extern "system" fn(i32, i32, i32, i32);
+#[cfg(windows)]
+type GlBlendFuncFn = unsafe extern "system" fn(u32, u32);
+#[cfg(windows)]
+type GlDepthFuncFn = unsafe extern "system" fn(u32);
+#[cfg(windows)]
+type GlCullFaceFn = unsafe extern "system" fn(u32);
+#[cfg(windows)]
+type GlFrontFaceFn = unsafe extern "system" fn(u32);
+#[cfg(windows)]
+type GlDepthMaskFn = unsafe extern "system" fn(u8);
+
+/// Parâmetros de `glTexImage2D` (agrupados para evitar excesso de argumentos).
+pub struct TexImage2D<'a> {
+    pub target: u32,
+    pub level: i32,
+    pub internal_format: i32,
+    pub width: i32,
+    pub height: i32,
+    pub border: i32,
+    pub format: u32,
+    pub ty: u32,
+    pub data: Option<&'a [u8]>,
+}
 
 /// Wrappers seguros sobre `libEGL.dll` + `libGLESv2.dll` (ANGLE).
 pub struct AngleLib {
@@ -308,6 +348,32 @@ pub struct AngleLib {
     gl_vertex_attrib_pointer: GlVertexAttribPointerFn,
     #[cfg(windows)]
     gl_draw_arrays: GlDrawArraysFn,
+    #[cfg(windows)]
+    gl_active_texture: GlActiveTextureFn,
+    #[cfg(windows)]
+    gl_gen_textures: GlGenTexturesFn,
+    #[cfg(windows)]
+    gl_bind_texture: GlBindTextureFn,
+    #[cfg(windows)]
+    gl_tex_image_2d: GlTexImage2DFn,
+    #[cfg(windows)]
+    gl_tex_parameteri: GlTexParameteriFn,
+    #[cfg(windows)]
+    gl_delete_textures: GlDeleteTexturesFn,
+    #[cfg(windows)]
+    gl_draw_elements: GlDrawElementsFn,
+    #[cfg(windows)]
+    gl_scissor: GlScissorFn,
+    #[cfg(windows)]
+    gl_blend_func: GlBlendFuncFn,
+    #[cfg(windows)]
+    gl_depth_func: GlDepthFuncFn,
+    #[cfg(windows)]
+    gl_cull_face: GlCullFaceFn,
+    #[cfg(windows)]
+    gl_front_face: GlFrontFaceFn,
+    #[cfg(windows)]
+    gl_depth_mask: GlDepthMaskFn,
     #[cfg(not(windows))]
     _unsupported: (),
 }
@@ -499,6 +565,34 @@ impl AngleLib {
                     GlVertexAttribPointerFn
                 ),
                 gl_draw_arrays: sym!(gles_module, gles_name, "glDrawArrays", GlDrawArraysFn),
+                gl_active_texture: sym!(
+                    gles_module,
+                    gles_name,
+                    "glActiveTexture",
+                    GlActiveTextureFn
+                ),
+                gl_gen_textures: sym!(gles_module, gles_name, "glGenTextures", GlGenTexturesFn),
+                gl_bind_texture: sym!(gles_module, gles_name, "glBindTexture", GlBindTextureFn),
+                gl_tex_image_2d: sym!(gles_module, gles_name, "glTexImage2D", GlTexImage2DFn),
+                gl_tex_parameteri: sym!(
+                    gles_module,
+                    gles_name,
+                    "glTexParameteri",
+                    GlTexParameteriFn
+                ),
+                gl_delete_textures: sym!(
+                    gles_module,
+                    gles_name,
+                    "glDeleteTextures",
+                    GlDeleteTexturesFn
+                ),
+                gl_draw_elements: sym!(gles_module, gles_name, "glDrawElements", GlDrawElementsFn),
+                gl_scissor: sym!(gles_module, gles_name, "glScissor", GlScissorFn),
+                gl_blend_func: sym!(gles_module, gles_name, "glBlendFunc", GlBlendFuncFn),
+                gl_depth_func: sym!(gles_module, gles_name, "glDepthFunc", GlDepthFuncFn),
+                gl_cull_face: sym!(gles_module, gles_name, "glCullFace", GlCullFaceFn),
+                gl_front_face: sym!(gles_module, gles_name, "glFrontFace", GlFrontFaceFn),
+                gl_depth_mask: sym!(gles_module, gles_name, "glDepthMask", GlDepthMaskFn),
             })
         })();
         if result.is_err() {
@@ -1324,6 +1418,179 @@ impl AngleLib {
         #[cfg(not(windows))]
         {
             let _ = (mode, first, count);
+        }
+    }
+
+    pub fn gl_active_texture(&self, texture: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_active_texture)(texture);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = texture;
+        }
+    }
+
+    pub fn gl_gen_textures(&self, textures: &mut [u32]) {
+        if textures.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_gen_textures)(textures.len() as i32, textures.as_mut_ptr());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = textures;
+        }
+    }
+
+    pub fn gl_bind_texture(&self, target: u32, texture: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_bind_texture)(target, texture);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, texture);
+        }
+    }
+
+    pub fn gl_tex_image_2d(&self, params: TexImage2D<'_>) {
+        let data_ptr = params
+            .data
+            .map_or(std::ptr::null(), |data| data.as_ptr() as *const c_void);
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_tex_image_2d)(
+                params.target,
+                params.level,
+                params.internal_format,
+                params.width,
+                params.height,
+                params.border,
+                params.format,
+                params.ty,
+                data_ptr,
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (params, data_ptr);
+        }
+    }
+
+    pub fn gl_tex_parameteri(&self, target: u32, pname: u32, param: i32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_tex_parameteri)(target, pname, param);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, pname, param);
+        }
+    }
+
+    pub fn gl_delete_textures(&self, textures: &[u32]) {
+        if textures.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_delete_textures)(textures.len() as i32, textures.as_ptr());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = textures;
+        }
+    }
+
+    pub fn gl_draw_elements_offset(&self, mode: u32, count: i32, ty: u32, offset: usize) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_draw_elements)(mode, count, ty, offset as *const c_void);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, count, ty, offset);
+        }
+    }
+
+    pub fn gl_draw_elements_client(&self, mode: u32, count: i32, ty: u32, indices: &[u8]) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_draw_elements)(mode, count, ty, indices.as_ptr() as *const c_void);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, count, ty, indices);
+        }
+    }
+
+    pub fn gl_scissor(&self, x: i32, y: i32, width: i32, height: i32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_scissor)(x, y, width, height);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y, width, height);
+        }
+    }
+
+    pub fn gl_blend_func(&self, sfactor: u32, dfactor: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_blend_func)(sfactor, dfactor);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sfactor, dfactor);
+        }
+    }
+
+    pub fn gl_depth_func(&self, func: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_depth_func)(func);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = func;
+        }
+    }
+
+    pub fn gl_cull_face(&self, mode: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_cull_face)(mode);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = mode;
+        }
+    }
+
+    pub fn gl_front_face(&self, mode: u32) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_front_face)(mode);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = mode;
+        }
+    }
+
+    pub fn gl_depth_mask(&self, flag: bool) {
+        #[cfg(windows)]
+        unsafe {
+            (self.gl_depth_mask)(flag as u8);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flag;
         }
     }
 }

@@ -212,3 +212,84 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type,
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     hle_call(0x261, (long)mode, (long)first, (long)count, 0, 0, 0);
 }
+
+void glDrawElements(GLenum mode, GLsizei count, GLenum type,
+                    const void *indices) {
+    hle_call(0x262, (long)mode, (long)count, (long)type, PTR(indices), 0, 0);
+}
+
+void glActiveTexture(GLenum texture) {
+    hle_call(0x263, (long)texture, 0, 0, 0, 0, 0);
+}
+
+void glGenTextures(GLsizei n, GLuint *textures) {
+    hle_call(0x264, (long)n, PTR(textures), 0, 0, 0, 0);
+}
+
+void glBindTexture(GLenum target, GLuint texture) {
+    hle_call(0x265, (long)target, (long)texture, 0, 0, 0, 0);
+}
+
+struct hb_tex_image_2d_args {
+    unsigned long long target;
+    long long level;
+    long long internal_format;
+    long long width;
+    long long height;
+    long long border;
+    unsigned long long format;
+    unsigned long long type;
+    unsigned long long pixels;
+};
+
+void glTexImage2D(GLenum target, GLint level, GLint internalformat,
+                  GLsizei width, GLsizei height, GLint border, GLenum format,
+                  GLenum type, const void *pixels) {
+    struct hb_tex_image_2d_args args;
+    args.target = (unsigned long long)target;
+    args.level = (long long)level;
+    args.internal_format = (long long)internalformat;
+    args.width = (long long)width;
+    args.height = (long long)height;
+    args.border = (long long)border;
+    args.format = (unsigned long long)format;
+    args.type = (unsigned long long)type;
+    args.pixels = (unsigned long long)(unsigned long)pixels;
+    hle_call(0x266, PTR(&args), 0, 0, 0, 0, 0);
+}
+
+void glTexParameteri(GLenum target, GLenum pname, GLint param) {
+    hle_call(0x267, (long)target, (long)pname, (long)param, 0, 0, 0);
+}
+
+void glDeleteTextures(GLsizei n, const GLuint *textures) {
+    hle_call(0x268, (long)n, PTR(textures), 0, 0, 0, 0);
+}
+
+void glGetIntegerv(GLenum pname, GLint *data) {
+    hle_call(0x269, (long)pname, PTR(data), 0, 0, 0, 0);
+}
+
+void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    hle_call(0x26A, (long)x, (long)y, (long)width, (long)height, 0, 0);
+}
+
+void glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    hle_call(0x26B, (long)sfactor, (long)dfactor, 0, 0, 0, 0);
+}
+
+void glDepthFunc(GLenum func) {
+    hle_call(0x26C, (long)func, 0, 0, 0, 0, 0);
+}
+
+void glCullFace(GLenum mode) {
+    hle_call(0x26D, (long)mode, 0, 0, 0, 0, 0);
+}
+
+void glFrontFace(GLenum mode) {
+    hle_call(0x26E, (long)mode, 0, 0, 0, 0, 0);
+}
+
+void glDepthMask(GLboolean flag) {
+    hle_call(0x26F, (long)(unsigned int)flag, 0, 0, 0, 0, 0);
+}

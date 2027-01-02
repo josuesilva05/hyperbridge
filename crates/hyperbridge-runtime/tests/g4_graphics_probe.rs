@@ -1,17 +1,20 @@
-//! Sonda G4: probe PIE dinâmico AArch64 chama EGL/GLES via libEGL.so/
-//! libGLESv2.so stubs (`svc #1` HLE) -> `GfxHle` -> ANGLE no host, desenha um
-//! triângulo, lê pixels e sai com 77.
+//! Sondas G4: probes PIE dinâmicos AArch64 chamam EGL/GLES via
+//! libEGL.so/libGLESv2.so stubs (`svc #1` HLE) -> `GfxHle` -> ANGLE no host.
+//!
+//! - `gfx_probe_aarch64.elf`: triângulo com VBO/shaders, `glReadPixels`, exit 77.
+//! - `gfx_textured_probe_aarch64.elf`: quad texturizado indexado (textura/VBO/
+//!   EBO/uniform matrix/estados GL), `glReadPixels`, exit 78.
 //!
 //! Requer `HB_AOSP_SYSROOT` (para o `linker64` real) e ANGLE disponível no
-//! host; sem qualquer um dos dois o teste e pulado.
+//! host; sem qualquer um dos dois os testes são pulados.
 #![cfg(all(windows, feature = "dynarmic"))]
 
 use std::path::{Path, PathBuf};
 
-use hyperbridge_core::{GuestCpuContext, GuestThreadId, JitInstanceId};
+use hyperbridge_core::{GuestCpuContext, JitInstanceId};
 use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
-use hyperbridge_graphics::GfxHle;
+use hyperbridge_graphics::{GfxHle, GfxHleStats};
 use hyperbridge_memory::PageProtection;
 use hyperbridge_runtime::{KernelGraphicsServices, Runtime};
 use hyperbridge_syscall::MinimalKernel;
@@ -141,25 +144,36 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
     kernel.expire_futex_waits(kernel.now_ns());
 }
 
-#[test]
-fn guest_egl_gles_probe_renders_triangle_via_hle_and_angle() {
-    let Some(sysroot) = std::env::var_os("HB_AOSP_SYSROOT").map(PathBuf::from) else {
-        eprintln!("skip: HB_AOSP_SYSROOT não definido");
-        return;
-    };
+struct GfxProbeResult {
+    fixture: &'static str,
+    slices: u32,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    unsupported: Vec<u64>,
+    unsupported_host_calls: Vec<u32>,
+    logs: Vec<String>,
+    stats: GfxHleStats,
+    last_outcome: Option<DispatchOutcome>,
+}
+
+fn run_gfx_probe(fixture: &'static str) -> Option<GfxProbeResult> {
+    static EGL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EGL_LOCK.lock().unwrap();
+    let sysroot = std::env::var_os("HB_AOSP_SYSROOT").map(PathBuf::from)?;
     let linker_path = sysroot.join("system").join("bin").join("linker64");
     if !linker_path.is_file() {
         eprintln!("skip: linker64 ausente em {}", linker_path.display());
-        return;
+        return None;
     }
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let probe = std::fs::read(fixtures.join("gfx_probe_aarch64.elf")).expect("probe fixture");
+    let probe = std::fs::read(fixtures.join(fixture)).expect("probe fixture");
     let linker_bytes = std::fs::read(&linker_path).expect("linker64");
-    let gfx = match GfxHle::new() {
+    let mut gfx = match GfxHle::new() {
         Ok(gfx) => gfx,
         Err(err) => {
             eprintln!("skip: ANGLE indisponível: {err}");
-            return;
+            return None;
         }
     };
     let temp_root = TempRoot::with_fixtures(&linker_path, &fixtures);
@@ -172,12 +186,11 @@ fn guest_egl_gles_probe_renders_triangle_via_hle_and_angle() {
 
     let mut ctx = GuestCpuContext::with_pc(linker_entry);
     ctx.sp = STACK_TOP;
-    let _tid: GuestThreadId = runtime.spawn_thread(ctx);
+    runtime.spawn_thread(ctx);
     let monitor = DynarmicMonitor::new(2).unwrap();
     let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
     let mut kernel = MinimalKernel::new().with_sysroot(&temp_root.path);
     kernel.trace_calls = std::env::var_os("HB_PROBE_TRACE").is_some();
-    let mut gfx = gfx;
 
     const MAX_SLICES: u32 = 20_000;
     let mut slices = 0u32;
@@ -242,36 +255,115 @@ fn guest_egl_gles_probe_renders_triangle_via_hle_and_angle() {
     let stdout = String::from_utf8_lossy(&kernel.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&kernel.stderr).into_owned();
     let stats = gfx.stats();
+    let logs: Vec<String> = kernel
+        .android_logs
+        .iter()
+        .map(|log| {
+            format!(
+                "{} {:?}: {}",
+                log.tag,
+                log.priority,
+                log.message.replace('\n', "\\n")
+            )
+        })
+        .collect();
     eprintln!(
-        "g4 gfx probe: slices={slices} exit={exit_code:?} stdout={stdout:?} stderr={stderr:?} unsupported={:?} unsupported_host={:?} stats={stats:?} last={last_outcome:?}",
+        "g4 gfx probe {fixture}: slices={slices} exit={exit_code:?} stdout={stdout:?} stderr={stderr:?} unsupported={:?} unsupported_host={:?} stats={stats:?} last={last_outcome:?}",
         kernel.unsupported, kernel.unsupported_host_calls
     );
-    for log in &kernel.android_logs {
-        eprintln!(
-            "logd {} {:?}: {}",
-            log.tag,
-            log.priority,
-            log.message.replace('\n', "\\n")
-        );
+    for log in &logs {
+        eprintln!("logd {log}");
     }
-    assert_eq!(
+    Some(GfxProbeResult {
+        fixture,
+        slices,
         exit_code,
-        Some(77),
-        "probe falhou: stdout={stdout:?} stderr={stderr:?} unsupported={:?} unsupported_host={:?} last={last_outcome:?}",
-        kernel.unsupported,
-        kernel.unsupported_host_calls
+        stdout,
+        stderr,
+        unsupported: kernel.unsupported,
+        unsupported_host_calls: kernel.unsupported_host_calls,
+        logs,
+        stats,
+        last_outcome,
+    })
+}
+
+fn assert_gfx_success(res: &GfxProbeResult, expected_exit: i32, marker: &str) {
+    assert_eq!(
+        res.exit_code,
+        Some(expected_exit),
+        "{} falhou (slices={}): stdout={:?} stderr={:?} unsupported={:?} unsupported_host={:?} logs={:?} last={:?}",
+        res.fixture,
+        res.slices,
+        res.stdout,
+        res.stderr,
+        res.unsupported,
+        res.unsupported_host_calls,
+        res.logs,
+        res.last_outcome
     );
-    assert!(stdout.contains("gfx ok"), "stdout inesperado: {stdout:?}");
     assert!(
-        kernel.unsupported_host_calls.is_empty(),
-        "host calls desconhecidos: {:?}",
-        kernel.unsupported_host_calls
+        res.stdout.contains(marker),
+        "{}: stdout inesperado: {:?}",
+        res.fixture,
+        res.stdout
     );
     assert!(
-        stats.egl_initializes >= 1,
-        "EGL não inicializado: {stats:?}"
+        res.unsupported.is_empty(),
+        "{}: syscalls não implementadas: {:?}",
+        res.fixture,
+        res.unsupported
     );
-    assert!(stats.shader_sources >= 2, "shaders não enviados: {stats:?}");
-    assert!(stats.draws >= 1, "draw não executado: {stats:?}");
-    assert!(stats.readbacks >= 1, "readback não executado: {stats:?}");
+    assert!(
+        res.unsupported_host_calls.is_empty(),
+        "{}: host calls desconhecidos: {:?}",
+        res.fixture,
+        res.unsupported_host_calls
+    );
+    assert!(
+        res.stats.egl_initializes >= 1,
+        "{}: EGL não inicializado: {:?}",
+        res.fixture,
+        res.stats
+    );
+    assert!(
+        res.stats.shader_sources >= 2,
+        "{}: shaders não enviados: {:?}",
+        res.fixture,
+        res.stats
+    );
+    assert!(
+        res.stats.draws >= 1,
+        "{}: draw não executado: {:?}",
+        res.fixture,
+        res.stats
+    );
+    assert!(
+        res.stats.readbacks >= 1,
+        "{}: readback não executado: {:?}",
+        res.fixture,
+        res.stats
+    );
+}
+
+#[test]
+fn guest_egl_gles_probe_renders_triangle_via_hle_and_angle() {
+    let Some(res) = run_gfx_probe("gfx_probe_aarch64.elf") else {
+        return;
+    };
+    assert_gfx_success(&res, 77, "gfx ok");
+    assert_eq!(res.stats.texture_uploads, 0);
+}
+
+#[test]
+fn guest_egl_gles_textured_probe_uses_textures_indexed_draw_and_state_via_hle() {
+    let Some(res) = run_gfx_probe("gfx_textured_probe_aarch64.elf") else {
+        return;
+    };
+    assert_gfx_success(&res, 78, "gfx3d ok");
+    assert!(
+        res.stats.texture_uploads >= 1,
+        "textura não enviada: {:?}",
+        res.stats
+    );
 }

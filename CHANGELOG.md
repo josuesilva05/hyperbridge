@@ -28,10 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   baseline and on-demand screenshot (RGBA8/PPM/hash); `GfxHle` EGL/GLES2 HLE
   for guest `svc #1` with opaque validated handles and guest memory access.
 - Guest EGL/GLES stubs (`libEGL_stub_aarch64.elf`/`libGLESv2_stub_aarch64.elf`,
-  SONAME `libEGL.so`/`libGLESv2.so`) and dynamic probe `gfx_probe_aarch64.elf`;
-  `g4_graphics_probe` runs it on real `linker64` + Dynarmic + ANGLE (`gfx ok`,
-  exit 77, 1 draw/readback) and `KernelGraphicsServices` composes graphics HLE
-  with `MinimalKernel`.
+  SONAME `libEGL.so`/`libGLESv2.so`) and dynamic probes
+  `gfx_probe_aarch64.elf`/`gfx_textured_probe_aarch64.elf`;
+  `g4_graphics_probe` runs both on real `linker64` + Dynarmic + ANGLE
+  (`gfx ok` exit 77; `gfx3d ok` exit 78 with texture upload and indexed draw)
+  and `KernelGraphicsServices` composes graphics HLE with `MinimalKernel`.
+  HLE expanded with RGBA textures, `glDrawElements`, `glGetIntegerv`, scissor/
+  blend/depth/cull state; client-side vertex arrays are rejected safely
+  without a bound VBO.
 - `hyperbridge-runtime`: minimal composition root.
 - Proposal documentation v3.4 (`docs/PROPOSTA_NUCLEO.md`), gate plan
   (`docs/GATES.md`), native Dynarmic bridge checklist, CI workflow, issue/PR

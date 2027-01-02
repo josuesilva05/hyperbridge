@@ -24,29 +24,43 @@ Primeira fatia executável do G4, sem binários proprietários (`libunity.so`/
     `eglCreatePbufferSurface`, `eglBindAPI`, `eglCreateContext`,
     `eglMakeCurrent`, `eglDestroyContext`, `eglDestroySurface`, `eglTerminate`,
     `eglGetError`.
-  - GLES2: `glGetError`, `glViewport`, `glClearColor`, `glClear`, `glFinish`,
-    `glReadPixels`, `glEnable`/`glDisable`, `glPixelStorei`, shaders/programas
+  - GLES2: `glGetError`, `glGetIntegerv` (pname escalar), `glViewport`,
+    `glClearColor`, `glClear`, `glFinish`, `glReadPixels`, `glEnable`/
+    `glDisable`, `glPixelStorei`, `glScissor`, `glBlendFunc`, `glDepthFunc`,
+    `glCullFace`, `glFrontFace`, `glDepthMask`, shaders/programas
     (`glCreateShader`, `glShaderSource`, `glCompileShader`, `glGetShaderiv`,
     `glGetShaderInfoLog`, `glDeleteShader`, `glCreateProgram`, `glAttachShader`,
     `glBindAttribLocation`, `glLinkProgram`, `glGetProgramiv`,
     `glGetProgramInfoLog`, `glUseProgram`, `glDeleteProgram`), uniforms
     (`glGetUniformLocation`, `glUniform4f`, `glUniform1f`,
-    `glUniformMatrix4fv`) e buffers/draw (`glGenBuffers`, `glBindBuffer`,
+    `glUniformMatrix4fv`), buffers/draw (`glGenBuffers`, `glBindBuffer`,
     `glBufferData`, `glDeleteBuffers`, `glEnableVertexAttribArray`,
-    `glVertexAttribPointer`, `glDrawArrays`).
+    `glVertexAttribPointer`, `glDrawArrays`, `glDrawElements` com EBO ou
+    índices de cliente copiados para o host) e texturas (`glActiveTexture`,
+    `glGenTextures`, `glBindTexture`, `glTexImage2D` RGBA/UNSIGNED_BYTE,
+    `glTexParameteri`, `glDeleteTextures`).
   - `glShaderSource`: `length[i] == 0` (ou ponteiro `length` nulo) lê string
     terminada em NUL; `length[i] > 0` lê exatamente aquele tamanho.
   - `glReadPixels`: o stub passa um ponteiro para 7 `u64` na memória guest
     (`x, y, width, height, format, type, pixels`); só RGBA/UNSIGNED_BYTE.
+  - `glTexImage2D`: o stub passa um ponteiro para 9 `u64` (`target, level,
+    internalformat, width, height, border, format, type, pixels`); só
+    RGBA/UNSIGNED_BYTE, sem PBO.
+  - Limitação de segurança: `glVertexAttribPointer` exige VBO vinculado
+    (`bound_array_buffer != 0`); arrays de vértice de cliente (ponteiro guest)
+    são rejeitados com `GL_INVALID_OPERATION` até existir cópia/ponte própria.
 - **Fixtures guest do HLE**: `tests/fixtures/gfx/libEGL_stub_aarch64.elf` e
   `libGLESv2_stub_aarch64.elf` (stubs AArch64 freestanding sem libc com
   SONAME `libEGL.so`/`libGLESv2.so`, que movem floats para registradores e
-  emitem `svc #1` com o id em `x16`) e `tests/fixtures/gfx_probe_aarch64.elf`
-  (PIE dinâmico). Fontes em `tests/fixtures/src/libEGL_stub.c`,
-  `libGLESv2_stub.c` e `gfx_probe_aarch64.c`. O probe compila shaders, desenha
-  o triângulo, faz `glReadPixels(32x32)`, valida fundo/centro e sai com 77
-  (`gfx ok`). Os arquivos usam extensão `.elf` (e não `.so`) para não colidir
-  com a regra do `.gitignore` que proíbe bibliotecas proprietárias `*.so`.
+  emitem `svc #1` com o id em `x16`) e os probes PIE dinâmicos
+  `tests/fixtures/gfx_probe_aarch64.elf` (triângulo, exit 77, `gfx ok`) e
+  `tests/fixtures/gfx_textured_probe_aarch64.elf` (quad texturizado indexado
+  com VBO+EBO, `glUniformMatrix4fv`, estados de depth/blend/scissor e textura
+  2x2 validada nos quatro quadrantes; exit 78, `gfx3d ok`). Fontes em
+  `tests/fixtures/src/libEGL_stub.c`, `libGLESv2_stub.c`,
+  `gfx_probe_aarch64.c` e `gfx_textured_probe_aarch64.c`. Os arquivos usam
+  extensão `.elf` (e não `.so`) para não colidir com a regra do `.gitignore`
+  que proíbe bibliotecas proprietárias `*.so`.
 
 ## Requisitos externos
 
@@ -79,9 +93,12 @@ cargo test -p hyperbridge-runtime --features dynarmic --test g4_graphics_probe -
 O exemplo imprime um JSON com `gl_version`/`gl_renderer`, dimensões, `p50_ns`/
 `p99_ns`/`p999_ns`/`max_ns`/`mean_ns`/`jitter_ns`, cobertura do triângulo
 (`non_bg_pixels`) e `screenshot_hash`. A sonda `g4_graphics_probe` monta um
-sysroot temporário mínimo (apenas `linker64` + os stubs de EGL/GLES), executa o
-probe PIE no runtime e exige `gfx ok`, exit 77, `draws >= 1` e `readbacks >= 1`;
-se `HB_AOSP_SYSROOT` ou ANGLE faltarem, imprime `skip:` e passa.
+sysroot temporário mínimo (apenas `linker64` + os stubs de EGL/GLES), executa
+cada probe PIE no runtime e exige `gfx ok`/exit 77 (triângulo) e `gfx3d ok`/
+exit 78 (quad texturizado com `texture_uploads >= 1`), além de `draws >= 1` e
+`readbacks >= 1`; se `HB_AOSP_SYSROOT` ou ANGLE faltarem, imprime `skip:` e
+passa. Os testes ANGLE deste workspace serializam o display default com um
+mutex porque `eglInitialize`/`eglTerminate` são estado global do ANGLE.
 
 ## Como regerar os fixtures guest
 
@@ -101,16 +118,24 @@ $flags = @("--target=aarch64-linux-gnu", "-nostdlib", "-ffreestanding", "-O2",
     tests/fixtures/gfx/libEGL_stub_aarch64.elf `
     tests/fixtures/gfx/libGLESv2_stub_aarch64.elf `
     gfx_probe.o -o tests/fixtures/gfx_probe_aarch64.elf
+& $clang @flags -c tests/fixtures/src/gfx_textured_probe_aarch64.c -o gfx_textured_probe.o
+& $lld -m aarch64elf -pie --dynamic-linker=/system/bin/linker64 --no-as-needed `
+    tests/fixtures/gfx/libEGL_stub_aarch64.elf `
+    tests/fixtures/gfx/libGLESv2_stub_aarch64.elf `
+    gfx_textured_probe.o -o tests/fixtures/gfx_textured_probe_aarch64.elf
 ```
 
 ## Escopo e próximos passos
 
 Cobrimos o caminho offscreen (Pbuffer) no host e o HLE guest EGL/GLES2 via
-`svc #1` com stubs próprios. Ainda faltam para o G4 completo:
+`svc #1` com stubs próprios, incluindo texturas RGBA, desenho indexado,
+matriz de uniform e estados básicos. Ainda faltam para o G4 completo:
 
-- cobertura GLES maior (texturas, `glTexImage2D`, `glDrawElements`, estados e
-  extensões) e roteamento das chamadas de `libunity.so`/`libil2cpp.so` para o
-  HLE (seam no linker/HLE de libs);
+- mais cobertura GLES para o engine real (arrays de cliente de vértice,
+  compressão/PBO, `glTexSubImage2D`, `glGenerateMipmap`, `glDrawElements` com
+  múltiplos atributos de cliente, shaders/extensões e `glGetString`) e
+  roteamento das chamadas de `libunity.so`/`libil2cpp.so` para o HLE (seam no
+  linker/HLE de libs);
 - superfície de janela/swapchain DXGI com flip e swap sem readback por frame;
 - crash dump completo e wiring do fastmem VEH ao JIT;
 - inventário JNI/Java e harness de cena controlada com `libunity.so` +

@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use hyperbridge_core::HostError;
-use hyperbridge_host_win::angle::AngleLib;
+use hyperbridge_host_win::angle::{AngleLib, TexImage2D};
 use hyperbridge_memory::GuestMemory;
 
 // EGL constants.
@@ -33,10 +33,15 @@ const EGL_BAD_SURFACE: i32 = 0x300D;
 
 // GLES constants.
 const GL_NO_ERROR: u32 = 0;
+const GL_INVALID_ENUM: u32 = 0x0500;
 const GL_INVALID_VALUE: u32 = 0x0501;
 const GL_INVALID_OPERATION: u32 = 0x0502;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_UNSIGNED_SHORT: u32 = 0x1403;
+const GL_UNSIGNED_INT: u32 = 0x1405;
+const GL_ARRAY_BUFFER: u32 = 0x8892;
+const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 
 pub const HLE_EGL_GET_DISPLAY: u32 = 0x200;
 pub const HLE_EGL_INITIALIZE: u32 = 0x201;
@@ -84,6 +89,20 @@ pub const HLE_GL_DELETE_BUFFERS: u32 = 0x25E;
 pub const HLE_GL_ENABLE_VERTEX_ATTRIB_ARRAY: u32 = 0x25F;
 pub const HLE_GL_VERTEX_ATTRIB_POINTER: u32 = 0x260;
 pub const HLE_GL_DRAW_ARRAYS: u32 = 0x261;
+pub const HLE_GL_DRAW_ELEMENTS: u32 = 0x262;
+pub const HLE_GL_ACTIVE_TEXTURE: u32 = 0x263;
+pub const HLE_GL_GEN_TEXTURES: u32 = 0x264;
+pub const HLE_GL_BIND_TEXTURE: u32 = 0x265;
+pub const HLE_GL_TEX_IMAGE_2D: u32 = 0x266;
+pub const HLE_GL_TEX_PARAMETERI: u32 = 0x267;
+pub const HLE_GL_DELETE_TEXTURES: u32 = 0x268;
+pub const HLE_GL_GET_INTEGERV: u32 = 0x269;
+pub const HLE_GL_SCISSOR: u32 = 0x26A;
+pub const HLE_GL_BLEND_FUNC: u32 = 0x26B;
+pub const HLE_GL_DEPTH_FUNC: u32 = 0x26C;
+pub const HLE_GL_CULL_FACE: u32 = 0x26D;
+pub const HLE_GL_FRONT_FACE: u32 = 0x26E;
+pub const HLE_GL_DEPTH_MASK: u32 = 0x26F;
 
 const DISPLAY_GUEST: u64 = 1;
 const MAX_ATTRIB_VALUES: usize = 256;
@@ -91,6 +110,8 @@ const MAX_SHADER_BYTES: usize = 64 * 1024;
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIXEL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BUFFERS: usize = 1024;
+const MAX_TEXTURE_DIM: i32 = 8192;
+const MAX_ELEMENT_INDICES: usize = 1024 * 1024;
 
 /// Contadores observáveis para testes/diagnóstico.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,6 +119,7 @@ pub struct GfxHleStats {
     pub host_calls: u64,
     pub egl_initializes: u64,
     pub shader_sources: u64,
+    pub texture_uploads: u64,
     pub draws: u64,
     pub readbacks: u64,
 }
@@ -116,6 +138,8 @@ pub struct GfxHle {
     current_draw: u64,
     current_read: u64,
     current_context: u64,
+    bound_array_buffer: u32,
+    bound_element_buffer: u32,
     pending_egl_error: i32,
     pending_gl_error: u32,
     stats: GfxHleStats,
@@ -157,6 +181,8 @@ impl GfxHle {
             current_draw: 0,
             current_read: 0,
             current_context: 0,
+            bound_array_buffer: 0,
+            bound_element_buffer: 0,
             pending_egl_error: EGL_SUCCESS,
             pending_gl_error: GL_NO_ERROR,
             stats: GfxHleStats::default(),
@@ -212,6 +238,14 @@ impl GfxHle {
         }
     }
 
+    fn reset_current_state(&mut self) {
+        self.current_draw = 0;
+        self.current_read = 0;
+        self.current_context = 0;
+        self.bound_array_buffer = 0;
+        self.bound_element_buffer = 0;
+    }
+
     /// Despacha um host call de gráficos. Retorna `None` se o id não pertence
     /// ao espaço EGL/GLES (o chamador deve repassar ao kernel).
     pub fn handle_host_call(
@@ -265,7 +299,21 @@ impl GfxHle {
             | HLE_GL_DELETE_BUFFERS
             | HLE_GL_ENABLE_VERTEX_ATTRIB_ARRAY
             | HLE_GL_VERTEX_ATTRIB_POINTER
-            | HLE_GL_DRAW_ARRAYS => {
+            | HLE_GL_DRAW_ARRAYS
+            | HLE_GL_DRAW_ELEMENTS
+            | HLE_GL_ACTIVE_TEXTURE
+            | HLE_GL_GEN_TEXTURES
+            | HLE_GL_BIND_TEXTURE
+            | HLE_GL_TEX_IMAGE_2D
+            | HLE_GL_TEX_PARAMETERI
+            | HLE_GL_DELETE_TEXTURES
+            | HLE_GL_GET_INTEGERV
+            | HLE_GL_SCISSOR
+            | HLE_GL_BLEND_FUNC
+            | HLE_GL_DEPTH_FUNC
+            | HLE_GL_CULL_FACE
+            | HLE_GL_FRONT_FACE
+            | HLE_GL_DEPTH_MASK => {
                 self.stats.host_calls += 1;
                 self.dispatch_known(id, args, memory)
             }
@@ -544,7 +592,14 @@ impl GfxHle {
             }
             HLE_GL_BIND_BUFFER => {
                 if self.require_current() {
-                    self.angle.gl_bind_buffer(args[0] as u32, args[1] as u32);
+                    let target = args[0] as u32;
+                    let buffer = args[1] as u32;
+                    self.angle.gl_bind_buffer(target, buffer);
+                    match target {
+                        GL_ARRAY_BUFFER => self.bound_array_buffer = buffer,
+                        GL_ELEMENT_ARRAY_BUFFER => self.bound_element_buffer = buffer,
+                        _ => {}
+                    }
                 }
                 0
             }
@@ -586,6 +641,12 @@ impl GfxHle {
                     return 0;
                 }
                 self.angle.gl_delete_buffers(&ids);
+                if ids.contains(&self.bound_array_buffer) {
+                    self.bound_array_buffer = 0;
+                }
+                if ids.contains(&self.bound_element_buffer) {
+                    self.bound_element_buffer = 0;
+                }
                 0
             }
             HLE_GL_ENABLE_VERTEX_ATTRIB_ARRAY => {
@@ -595,16 +656,23 @@ impl GfxHle {
                 0
             }
             HLE_GL_VERTEX_ATTRIB_POINTER => {
-                if self.require_current() {
-                    self.angle.gl_vertex_attrib_pointer(
-                        args[0] as u32,
-                        args[1] as i32,
-                        args[2] as u32,
-                        args[3] != 0,
-                        args[4] as i32,
-                        args[5] as usize,
-                    );
+                if !self.require_current() {
+                    return 0;
                 }
+                // Arrays de cliente (endereço guest) não podem ser passados
+                // crus ao ANGLE; exigimos VBO até existir cópia/ponte própria.
+                if self.bound_array_buffer == 0 {
+                    self.set_gl_error(GL_INVALID_OPERATION);
+                    return 0;
+                }
+                self.angle.gl_vertex_attrib_pointer(
+                    args[0] as u32,
+                    args[1] as i32,
+                    args[2] as u32,
+                    args[3] != 0,
+                    args[4] as i32,
+                    args[5] as usize,
+                );
                 0
             }
             HLE_GL_DRAW_ARRAYS => {
@@ -612,6 +680,218 @@ impl GfxHle {
                     self.angle
                         .gl_draw_arrays(args[0] as u32, args[1] as i32, args[2] as i32);
                     self.stats.draws += 1;
+                }
+                0
+            }
+            HLE_GL_DRAW_ELEMENTS => {
+                if !self.require_current() {
+                    return 0;
+                }
+                let mode = args[0] as u32;
+                let count = args[1] as i32;
+                let ty = args[2] as u32;
+                let indices = args[3];
+                if count <= 0 || count as usize > MAX_ELEMENT_INDICES {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                let elem_size = match ty {
+                    GL_UNSIGNED_BYTE => 1usize,
+                    GL_UNSIGNED_SHORT => 2,
+                    GL_UNSIGNED_INT => 4,
+                    _ => {
+                        self.set_gl_error(GL_INVALID_ENUM);
+                        return 0;
+                    }
+                };
+                if self.bound_element_buffer != 0 {
+                    self.angle
+                        .gl_draw_elements_offset(mode, count, ty, indices as usize);
+                } else {
+                    if indices == 0 {
+                        self.set_gl_error(GL_INVALID_VALUE);
+                        return 0;
+                    }
+                    let mut data = vec![0u8; count as usize * elem_size];
+                    if memory.read_bytes(indices, &mut data).is_err() {
+                        self.set_gl_error(GL_INVALID_VALUE);
+                        return 0;
+                    }
+                    self.angle.gl_draw_elements_client(mode, count, ty, &data);
+                }
+                self.stats.draws += 1;
+                0
+            }
+            HLE_GL_ACTIVE_TEXTURE => {
+                if self.require_current() {
+                    self.angle.gl_active_texture(args[0] as u32);
+                }
+                0
+            }
+            HLE_GL_GEN_TEXTURES => {
+                if !self.require_current() {
+                    return 0;
+                }
+                let count = args[0] as i32;
+                if count <= 0 || count as usize > MAX_BUFFERS || args[1] == 0 {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                let mut ids = vec![0u32; count as usize];
+                self.angle.gl_gen_textures(&mut ids);
+                if !write_u32s(memory, args[1], &ids) {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                }
+                0
+            }
+            HLE_GL_BIND_TEXTURE => {
+                if self.require_current() {
+                    self.angle.gl_bind_texture(args[0] as u32, args[1] as u32);
+                }
+                0
+            }
+            HLE_GL_TEX_IMAGE_2D => {
+                if !self.require_current() {
+                    return 0;
+                }
+                let mut params = [0u64; 9];
+                for (i, slot) in params.iter_mut().enumerate() {
+                    match memory.read_u64(args[0] + (i as u64) * 8) {
+                        Ok(value) => *slot = value,
+                        Err(_) => {
+                            self.set_gl_error(GL_INVALID_VALUE);
+                            return 0;
+                        }
+                    }
+                }
+                let width = params[3] as i32;
+                let height = params[4] as i32;
+                let border = params[5] as i32;
+                let format = params[6] as u32;
+                let ty = params[7] as u32;
+                let pixels_ptr = params[8];
+                if width <= 0
+                    || height <= 0
+                    || width > MAX_TEXTURE_DIM
+                    || height > MAX_TEXTURE_DIM
+                    || border != 0
+                    || (params[1] as i32) < 0
+                {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                if format != GL_RGBA || ty != GL_UNSIGNED_BYTE {
+                    self.set_gl_error(GL_INVALID_OPERATION);
+                    return 0;
+                }
+                let Some(len) = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                else {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                };
+                if len > MAX_PIXEL_BYTES {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                let data = if pixels_ptr == 0 {
+                    None
+                } else {
+                    let mut bytes = vec![0u8; len];
+                    if memory.read_bytes(pixels_ptr, &mut bytes).is_err() {
+                        self.set_gl_error(GL_INVALID_VALUE);
+                        return 0;
+                    }
+                    Some(bytes)
+                };
+                self.angle.gl_tex_image_2d(TexImage2D {
+                    target: params[0] as u32,
+                    level: params[1] as i32,
+                    internal_format: params[2] as i32,
+                    width,
+                    height,
+                    border,
+                    format,
+                    ty,
+                    data: data.as_deref(),
+                });
+                self.stats.texture_uploads += 1;
+                0
+            }
+            HLE_GL_TEX_PARAMETERI => {
+                if self.require_current() {
+                    self.angle
+                        .gl_tex_parameteri(args[0] as u32, args[1] as u32, args[2] as i32);
+                }
+                0
+            }
+            HLE_GL_DELETE_TEXTURES => {
+                if !self.require_current() {
+                    return 0;
+                }
+                let count = args[0] as i32;
+                if count <= 0 || count as usize > MAX_BUFFERS || args[1] == 0 {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                let mut ids = vec![0u32; count as usize];
+                if !read_u32s(memory, args[1], &mut ids) {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                    return 0;
+                }
+                self.angle.gl_delete_textures(&ids);
+                0
+            }
+            HLE_GL_GET_INTEGERV => {
+                if !self.require_current() {
+                    return 0;
+                }
+                let mut value = 0i32;
+                self.angle.gl_get_integerv(args[0] as u32, &mut value);
+                if !write_i32(memory, args[1], value) {
+                    self.set_gl_error(GL_INVALID_VALUE);
+                }
+                0
+            }
+            HLE_GL_SCISSOR => {
+                if self.require_current() {
+                    self.angle.gl_scissor(
+                        args[0] as i32,
+                        args[1] as i32,
+                        args[2] as i32,
+                        args[3] as i32,
+                    );
+                }
+                0
+            }
+            HLE_GL_BLEND_FUNC => {
+                if self.require_current() {
+                    self.angle.gl_blend_func(args[0] as u32, args[1] as u32);
+                }
+                0
+            }
+            HLE_GL_DEPTH_FUNC => {
+                if self.require_current() {
+                    self.angle.gl_depth_func(args[0] as u32);
+                }
+                0
+            }
+            HLE_GL_CULL_FACE => {
+                if self.require_current() {
+                    self.angle.gl_cull_face(args[0] as u32);
+                }
+                0
+            }
+            HLE_GL_FRONT_FACE => {
+                if self.require_current() {
+                    self.angle.gl_front_face(args[0] as u32);
+                }
+                0
+            }
+            HLE_GL_DEPTH_MASK => {
+                if self.require_current() {
+                    self.angle.gl_depth_mask(args[0] != 0);
                 }
                 0
             }
@@ -745,9 +1025,7 @@ impl GfxHle {
         if context_guest == 0 {
             let ok = self.angle.egl_make_current(self.display_host, 0, 0, 0);
             if ok {
-                self.current_draw = 0;
-                self.current_read = 0;
-                self.current_context = 0;
+                self.reset_current_state();
             }
             return u64::from(ok);
         }
@@ -788,6 +1066,8 @@ impl GfxHle {
                 read_guest
             };
             self.current_context = context_guest;
+            self.bound_array_buffer = 0;
+            self.bound_element_buffer = 0;
         }
         u64::from(ok)
     }
@@ -803,9 +1083,7 @@ impl GfxHle {
         };
         if self.current_context == context_guest {
             let _ = self.angle.egl_make_current(self.display_host, 0, 0, 0);
-            self.current_draw = 0;
-            self.current_read = 0;
-            self.current_context = 0;
+            self.reset_current_state();
         }
         self.contexts.remove(&context_guest);
         u64::from(
@@ -825,9 +1103,7 @@ impl GfxHle {
         };
         if self.current_draw == surface_guest || self.current_read == surface_guest {
             let _ = self.angle.egl_make_current(self.display_host, 0, 0, 0);
-            self.current_draw = 0;
-            self.current_read = 0;
-            self.current_context = 0;
+            self.reset_current_state();
         }
         self.surfaces.remove(&surface_guest);
         u64::from(
@@ -845,9 +1121,7 @@ impl GfxHle {
             return 0;
         }
         let _ = self.angle.egl_make_current(self.display_host, 0, 0, 0);
-        self.current_draw = 0;
-        self.current_read = 0;
-        self.current_context = 0;
+        self.reset_current_state();
         for (_, context) in self.contexts.drain() {
             let _ = self.angle.egl_destroy_context(self.display_host, context);
         }
@@ -987,6 +1261,8 @@ impl Drop for GfxHle {
             return;
         }
         let _ = self.angle.egl_make_current(self.display_host, 0, 0, 0);
+        self.bound_array_buffer = 0;
+        self.bound_element_buffer = 0;
         for (_, context) in self.contexts.drain() {
             let _ = self.angle.egl_destroy_context(self.display_host, context);
         }
