@@ -30,7 +30,7 @@ Backend Dynarmic: fork pinado + bridge C++ com spike de transferência de contex
 
 ## Rodar os testes
 
-Fixtures ARM64 reais em `tests/fixtures/` (`hello_aarch64.elf`, `mem_aarch64.elf`, `dyn_probe_aarch64.elf`, `dyn_libc_probe_aarch64.elf`, `dyn_multi_probe_aarch64.elf` e `dyn_pthread_probe_aarch64.elf` e `elf_test_aarch64.elf` (TLS/dlopen/dl_iterate_phdr) dinâmicos; fontes/comandos em `tests/fixtures/src/`); os testes com Dynarmic ficam atrás da feature `dynarmic` (ver `native/dynarmic-bridge/README.md` para o build nativo). Sonda G3: `cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture` com `HB_AOSP_SYSROOT` (ver `docs/SYSROOT_API30.md`).
+Fixtures ARM64 reais em `tests/fixtures/` (`hello_aarch64.elf`, `mem_aarch64.elf`, `dyn_probe_aarch64.elf`, `dyn_libc_probe_aarch64.elf`, `dyn_multi_probe_aarch64.elf` e `dyn_pthread_probe_aarch64.elf` e `elf_test_aarch64.elf` (TLS/dlopen/dl_iterate_phdr) e `crt_probe_aarch64.elf` (init_array/atexit/printf) dinâmicos; fontes/comandos em `tests/fixtures/src/`); os testes com Dynarmic ficam atrás da feature `dynarmic` (ver `native/dynarmic-bridge/README.md` para o build nativo). Sonda G3: `cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture` com `HB_AOSP_SYSROOT` (ver `docs/SYSROOT_API30.md`).
 
 ```powershell
 cargo fmt --all -- --check

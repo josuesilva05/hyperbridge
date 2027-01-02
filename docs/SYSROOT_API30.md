@@ -128,6 +128,15 @@ páginas do `GuestMemory` agrupadas por proteção (o kernel ganhou `FileData::
 Mem` além de `Host(File)`; `read`/`pread64`/`lseek`/`fstat`/dup funcionam nos
 dois tipos).
 
+Sexto teste (`crt_probe_aarch64.elf`): **construtor (`__attribute__((constructor))`
+→ `.init_array` chamado pelo linker antes do `_start`), `__cxa_atexit` /
+`atexit` (o bionic é inline em `__cxa_atexit`) e `printf` da libc (stdio com
+flush no `exit`)** — saída `I\nD\nM:42\n`, exit 15. Achado: o
+`__attribute__((destructor))` (`.fini_array` do executável) só é registrado se
+o crt0 chamar `__libc_init(..., &structors)` (`libc_init_dynamic.cpp`); nossos
+probes têm `_start` freestanding, então o destructor é registrado via
+`__cxa_atexit` (que é o mesmo mecanismo do `__cxa_finalize` do exit).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

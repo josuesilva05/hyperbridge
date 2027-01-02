@@ -388,6 +388,42 @@ fn elf_test_fixture_exercises_tls_phdr_and_dlopen() {
 }
 
 #[test]
+fn crt_probe_runs_init_array_printf_and_fini_array() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Construtor (init_array) escreve "I\n" antes do _start; _start usa printf
+    // ("M:%d\n" → stdio com flush no exit); exit(15) chama o destructor ("D\n").
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/crt_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    eprintln!(
+        "slices={} exit={:?} stdout={stdout:?}",
+        out.slices, out.exit_code
+    );
+
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 15
+        }),
+        "crt probe deveria sair com 15 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert!(stdout.contains("I\n"), "construtor não rodou: {stdout:?}");
+    assert!(stdout.contains("M:42\n"), "printf não saiu: {stdout:?}");
+    assert!(stdout.contains("D\n"), "destructor não rodou: {stdout:?}");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
