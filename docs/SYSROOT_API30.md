@@ -649,6 +649,20 @@ buffer 3 e prioridades 4/5/6) e `+1 teste unitário` no kernel. As chamadas
 `__system_property_*` do liblog continuam vindo de um `/dev/__properties__`
 indisponível (libc degrada para defaults sem erro).
 
+Trigésimo sexto teste (`syslibs_probe_aarch64.elf`): **bibliotecas reais do
+sistema via `dlopen`**. Carrega 12 `.so` reais da imagem API 30 e chama APIs
+C exportadas: `liblog.so`, `libcutils.so` (`str_parms_create_str` com
+separador `;`/`str_parms_get_int` (0 = ok)/`str_parms_to_str`/`property_get`
+com default sem `/dev/__properties__`), `libutils.so` (`androidSetThreadName`
+→ `prctl(PR_SET_NAME)`), `libbase.so`, `libziparchive.so`, `libssl.so`
+(`OPENSSL_init_ssl` + `TLS_client_method` + `SSL_CTX_new`/`free` sobre o
+`libcrypto.so` real), `libvulkan.so` (`vkEnumerateInstanceVersion`),
+`libnativewindow.so`, `libEGL.so`/`libGLESv2.so` (dlopen + `dlsym` de
+`eglGetDisplay`; sem inicializar o driver gráfico) e `libbinder.so`; imprime
+`nome:ok` para cada um + `syslibs ok`, exit 45 (~3428 fatias, 0,87 s,
+`unsupported: []`). Toda a carga (realocações, TLS, CFI shadow, constructores
+C++ estáticos, `libc++`/`libc++abi`) roda sem falhas e sem syscalls faltando.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
