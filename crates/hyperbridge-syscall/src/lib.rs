@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -34,6 +34,7 @@ pub const NR_STATFS: u64 = 43;
 pub const NR_FSTATFS: u64 = 44;
 pub const NR_FACCESSAT: u64 = 48;
 pub const NR_OPENAT: u64 = 56;
+pub const NR_PIPE2: u64 = 59;
 pub const NR_CLOSE: u64 = 57;
 pub const NR_GETDENTS64: u64 = 61;
 pub const NR_LSEEK: u64 = 62;
@@ -93,6 +94,7 @@ pub const ENOTDIR: u64 = 20;
 pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
 pub const ENOSYS: u64 = 38;
+pub const EPIPE: u64 = 32;
 pub const ETIMEDOUT: u64 = 110;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
@@ -111,6 +113,10 @@ const RESERVE_START: u64 = 0x1_0000_0000;
 const RESERVE_LIMIT: u64 = 0x4_0000_0000;
 const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
+/// Capacidade do buffer de um pipe (estilo Linux: 64 KiB).
+const PIPE_CAP: usize = 65536;
+/// `O_NONBLOCK` do Linux (arm64).
+const O_NONBLOCK: u64 = 0o4000;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SigAction {
@@ -134,6 +140,24 @@ const FUTEX_CLOCK_REALTIME: u64 = 0x100;
 /// Bitset do Linux que casa com qualquer bit (`FUTEX_BITSET_MATCH_ANY`).
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
+/// Estado de um pipe anônimo (`pipe2`): buffer, contagem de pontas abertas
+/// e waiters bloqueados (tids lógicos, FIFO).
+#[derive(Debug, Default)]
+struct PipeState {
+    buf: VecDeque<u8>,
+    writers: usize,
+    readers: usize,
+    read_waiters: Vec<u64>,
+    write_waiters: Vec<u64>,
+}
+
+/// Operação de pipe bloqueada, por tid lógico.
+#[derive(Debug)]
+enum PendingPipeOp {
+    Read { buf: u64, count: usize },
+    Write { remaining: Vec<u8>, done: usize },
+}
+
 /// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
 #[derive(Debug, Clone, Copy)]
 struct FutexWaiter {
@@ -156,6 +180,11 @@ enum FileData {
         entries: Vec<(String, u8)>,
         pos: usize,
     },
+    /// Ponta de pipe anônimo (`pipe2`): id do pipe no kernel + se é escrita.
+    Pipe {
+        pipe_id: u64,
+        write: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -163,6 +192,8 @@ struct OpenFile {
     data: FileData,
     #[allow(dead_code)]
     path: PathBuf,
+    /// Flags de status (`O_NONBLOCK` etc.; modo de acesso nos 2 bits baixos).
+    status_flags: u64,
 }
 
 impl OpenFile {
@@ -170,6 +201,7 @@ impl OpenFile {
         Self {
             data: FileData::Host(file),
             path,
+            status_flags: 0,
         }
     }
 
@@ -177,6 +209,7 @@ impl OpenFile {
         Self {
             data: FileData::Mem { data, pos: 0 },
             path,
+            status_flags: 0,
         }
     }
 
@@ -184,6 +217,15 @@ impl OpenFile {
         Self {
             data: FileData::Dir { entries, pos: 0 },
             path,
+            status_flags: 0,
+        }
+    }
+
+    fn pipe(pipe_id: u64, write: bool, status_flags: u64) -> Self {
+        Self {
+            data: FileData::Pipe { pipe_id, write },
+            path: PathBuf::from(if write { "pipe:[w]" } else { "pipe:[r]" }),
+            status_flags,
         }
     }
 
@@ -215,6 +257,10 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
+            FileData::Pipe { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pipe",
+            )),
         }
     }
 
@@ -234,6 +280,10 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
+            FileData::Pipe { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pipe",
+            )),
         }
     }
 
@@ -242,6 +292,7 @@ impl OpenFile {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
+            FileData::Pipe { .. } => Ok(0),
         }
     }
 
@@ -250,6 +301,7 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
+            FileData::Pipe { .. } => Ok(0),
         }
     }
 
@@ -264,6 +316,10 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
+            FileData::Pipe { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ESPIPE",
+            )),
         }
     }
 
@@ -278,10 +334,15 @@ impl OpenFile {
                 entries: entries.clone(),
                 pos: *pos,
             },
+            FileData::Pipe { pipe_id, write } => FileData::Pipe {
+                pipe_id: *pipe_id,
+                write: *write,
+            },
         };
         Ok(OpenFile {
             data,
             path: self.path.clone(),
+            status_flags: self.status_flags,
         })
     }
 
@@ -300,6 +361,12 @@ impl OpenFile {
             }
             FileData::Dir { .. } => {
                 fill_stat_raw(4096, true, out);
+                true
+            }
+            FileData::Pipe { .. } => {
+                fill_stat_raw(0, false, out);
+                // S_IFIFO | 0600
+                out[16..20].copy_from_slice(&0o010600u32.to_le_bytes());
                 true
             }
         }
@@ -362,6 +429,11 @@ pub struct MinimalKernel {
     clear_child_tid: BTreeMap<u64, u64>,
     /// Ações de sinal registradas por `rt_sigaction` (sig -> ação).
     sigactions: BTreeMap<u64, SigAction>,
+    /// Pipes anônimos (`pipe2`): id -> estado.
+    pipes: BTreeMap<u64, PipeState>,
+    next_pipe_id: u64,
+    /// Operações bloqueadas em pipes, por tid lógico.
+    pending_pipe_ops: BTreeMap<u64, PendingPipeOp>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -509,6 +581,9 @@ impl MinimalKernel {
             pending_x0: BTreeMap::new(),
             clear_child_tid: BTreeMap::new(),
             sigactions: BTreeMap::new(),
+            pipes: BTreeMap::new(),
+            next_pipe_id: 1,
+            pending_pipe_ops: BTreeMap::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -583,7 +658,14 @@ impl MinimalKernel {
         }
     }
 
-    fn write(&mut self, fd: u64, buf: u64, count: u64, memory: &GuestMemory) -> SyscallDisposition {
+    fn write(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         if count == 0 {
             return ok(0);
         }
@@ -595,15 +677,22 @@ impl MinimalKernel {
         if read_guest(memory, buf, &mut data).is_err() {
             return err(EFAULT);
         }
+        if matches!(
+            self.files.get(&fd).map(|o| &o.data),
+            Some(FileData::Pipe { .. })
+        ) {
+            return self.pipe_write(thread_id, fd, data, memory);
+        }
         self.write_bytes(fd, &data)
     }
 
     fn writev(
         &mut self,
+        thread_id: GuestThreadId,
         fd: u64,
         iov: u64,
         iovcnt: u64,
-        memory: &GuestMemory,
+        memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let cnt = iovcnt.min(64) as usize;
         let mut data = Vec::new();
@@ -624,6 +713,12 @@ impl MinimalKernel {
             if read_guest(memory, iov_base, &mut data[start..]).is_err() {
                 return err(EFAULT);
             }
+        }
+        if matches!(
+            self.files.get(&fd).map(|o| &o.data),
+            Some(FileData::Pipe { .. })
+        ) {
+            return self.pipe_write(thread_id, fd, data, memory);
         }
         self.write_bytes(fd, &data)
     }
@@ -788,6 +883,7 @@ impl MinimalKernel {
                     let Ok(clone) = of.try_clone() else {
                         return err(EIO);
                     };
+                    self.note_dup(&clone);
                     self.files.insert(new_fd, clone);
                 }
                 self.next_fd = new_fd + 1;
@@ -796,14 +892,25 @@ impl MinimalKernel {
             1 => ok(0), // F_GETFD
             2 => ok(0), // F_SETFD
             3 => {
-                // F_GETFL: std fds em O_RDWR; arquivos abertos como O_RDONLY
+                // F_GETFL: std fds em O_RDWR; arquivos abertos como O_RDONLY;
+                // pipes devolvem status_flags (modo de acesso + O_NONBLOCK).
                 if fd <= 2 && !self.files.contains_key(&fd) {
                     ok(2)
                 } else {
-                    ok(0)
+                    match self.files.get(&fd) {
+                        Some(of) => ok(of.status_flags),
+                        None => err(EBADF),
+                    }
                 }
             }
-            4 => ok(0), // F_SETFL
+            4 => {
+                // F_SETFL: preserva o modo de acesso (2 bits baixos) e aplica
+                // O_NONBLOCK/O_APPEND/etc.
+                if let Some(of) = self.files.get_mut(&fd) {
+                    of.status_flags = (of.status_flags & 3) | (arg & !3);
+                }
+                ok(0)
+            }
             _ => ok(0),
         }
     }
@@ -816,6 +923,7 @@ impl MinimalKernel {
             let Ok(clone) = of.try_clone() else {
                 return err(EIO);
             };
+            self.note_dup(&clone);
             self.files.insert(newfd, clone);
             return ok(newfd);
         }
@@ -828,7 +936,12 @@ impl MinimalKernel {
 
     fn close(&mut self, fd: u64) -> SyscallDisposition {
         match self.files.remove(&fd) {
-            Some(_) => ok(0),
+            Some(of) => {
+                if let FileData::Pipe { pipe_id, write } = of.data {
+                    self.pipe_close_end(pipe_id, write);
+                }
+                ok(0)
+            }
             None => {
                 if fd <= 2 {
                     ok(0)
@@ -839,14 +952,339 @@ impl MinimalKernel {
         }
     }
 
+    /// `pipe2(fds, flags)`: cria um pipe anônimo; devolve `[read_fd, write_fd]`.
+    fn pipe2(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fds_ptr, flags) = (a[0], a[1] & O_NONBLOCK);
+        if fds_ptr == 0 {
+            return err(EFAULT);
+        }
+        let pipe_id = self.next_pipe_id;
+        self.next_pipe_id += 1;
+        let state = PipeState {
+            writers: 1,
+            readers: 1,
+            ..Default::default()
+        };
+        self.pipes.insert(pipe_id, state);
+        let rfd = self.next_fd;
+        let wfd = rfd + 1;
+        self.next_fd += 2;
+        self.files
+            .insert(rfd, OpenFile::pipe(pipe_id, false, flags));
+        self.files
+            .insert(wfd, OpenFile::pipe(pipe_id, true, 1 | flags));
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&(rfd as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(wfd as u32).to_le_bytes());
+        if write_guest(memory, fds_ptr, &out).is_err() {
+            self.files.remove(&rfd);
+            self.files.remove(&wfd);
+            self.pipes.remove(&pipe_id);
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// Registra o wake de um tid lógico com valor de retorno `value` em x0.
+    fn wake_with_x0(&mut self, logical: u64, value: i64) {
+        let real = self
+            .logical_to_real
+            .get(&logical)
+            .copied()
+            .unwrap_or_else(|| GuestThreadId::from_raw(logical));
+        self.wake_requests.push(real);
+        self.pending_x0.insert(logical, value);
+    }
+
+    /// `dup`/`F_DUPFD` de uma ponta de pipe incrementa a contagem de pontas.
+    fn note_dup(&mut self, of: &OpenFile) {
+        if let FileData::Pipe { pipe_id, write } = of.data {
+            if let Some(p) = self.pipes.get_mut(&pipe_id) {
+                if write {
+                    p.writers += 1;
+                } else {
+                    p.readers += 1;
+                }
+            }
+        }
+    }
+
+    /// Atende waiters de leitura enquanto houver dados (ou EOF: writers == 0).
+    fn pipe_serve_readers(&mut self, pipe_id: u64, memory: &mut GuestMemory) {
+        loop {
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return;
+            };
+            if p.read_waiters.is_empty() {
+                return;
+            }
+            if p.buf.is_empty() && p.writers > 0 {
+                return;
+            }
+            let logical = p.read_waiters.remove(0);
+            let Some(PendingPipeOp::Read { buf, count }) = self.pending_pipe_ops.remove(&logical)
+            else {
+                continue;
+            };
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return;
+            };
+            let n = count.min(p.buf.len());
+            let mut tmp = vec![0u8; n];
+            for (i, b) in p.buf.drain(..n).enumerate() {
+                tmp[i] = b;
+            }
+            let rv = if n > 0 && write_guest(memory, buf, &tmp).is_err() {
+                -(EFAULT as i64)
+            } else {
+                n as i64
+            };
+            self.wake_with_x0(logical, rv);
+        }
+    }
+
+    /// Drena escritas bloqueadas conforme há espaço no buffer (FIFO).
+    fn pipe_serve_writers(&mut self, pipe_id: u64) {
+        loop {
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return;
+            };
+            let Some(&logical) = p.write_waiters.first() else {
+                return;
+            };
+            let Some(PendingPipeOp::Write { remaining, done }) =
+                self.pending_pipe_ops.get_mut(&logical)
+            else {
+                p.write_waiters.remove(0);
+                continue;
+            };
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return;
+            };
+            if p.readers == 0 {
+                // Todas as pontas de leitura fecharam: EPIPE.
+                p.write_waiters.remove(0);
+                if let Some(PendingPipeOp::Write { done, .. }) =
+                    self.pending_pipe_ops.remove(&logical)
+                {
+                    let rv = if done > 0 {
+                        done as i64
+                    } else {
+                        -(EPIPE as i64)
+                    };
+                    self.wake_with_x0(logical, rv);
+                }
+                continue;
+            }
+            let space = PIPE_CAP.saturating_sub(p.buf.len());
+            if space == 0 {
+                return;
+            }
+            let take = space.min(remaining.len());
+            for &b in &remaining[..take] {
+                p.buf.push_back(b);
+            }
+            *done += take;
+            let finished = remaining.len() == take;
+            let total = *done;
+            if finished {
+                p.write_waiters.remove(0);
+                self.pending_pipe_ops.remove(&logical);
+                self.wake_with_x0(logical, total as i64);
+            } else {
+                remaining.drain(..take);
+                // Qualquer waiter de leitura pode consumir o que acabamos de
+                // enfileirar; se consumir, o loop continua com o mesmo waiter.
+                return;
+            }
+        }
+    }
+
+    fn pipe_close_end(&mut self, pipe_id: u64, write: bool) {
+        let (writers, readers, has_data) = match self.pipes.get_mut(&pipe_id) {
+            Some(p) => {
+                if write {
+                    p.writers = p.writers.saturating_sub(1);
+                } else {
+                    p.readers = p.readers.saturating_sub(1);
+                }
+                (p.writers, p.readers, !p.buf.is_empty())
+            }
+            None => return,
+        };
+        if write && writers == 0 && !has_data {
+            // EOF imediato para leitores bloqueados (buffer vazio).
+            self.pipe_serve_readers_no_mem();
+        }
+        if !write && readers == 0 {
+            self.pipe_serve_writers(pipe_id);
+        }
+        if writers == 0 && readers == 0 {
+            self.pipes.remove(&pipe_id);
+        }
+    }
+
+    /// EOF para leitores bloqueados (sem buffer de dados): acorda com 0.
+    fn pipe_serve_readers_no_mem(&mut self) {
+        let ids: Vec<u64> = self.pipes.keys().copied().collect();
+        for pipe_id in ids {
+            while let Some(p) = self.pipes.get_mut(&pipe_id) {
+                if p.read_waiters.is_empty() || !p.buf.is_empty() || p.writers > 0 {
+                    break;
+                }
+                let logical = p.read_waiters.remove(0);
+                if matches!(
+                    self.pending_pipe_ops.get(&logical),
+                    Some(PendingPipeOp::Read { .. })
+                ) {
+                    self.pending_pipe_ops.remove(&logical);
+                    self.wake_with_x0(logical, 0);
+                }
+            }
+        }
+    }
+
+    fn pipe_read(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Pipe { pipe_id, write } = of.data else {
+            return err(EBADF);
+        };
+        if write {
+            return err(EBADF);
+        }
+        let nonblock = of.status_flags & O_NONBLOCK != 0;
+        let count = count.min(MAX_IO_BYTES as u64) as usize;
+        let logical = self.logical_tid(thread_id);
+        let Some(p) = self.pipes.get_mut(&pipe_id) else {
+            return err(EBADF);
+        };
+        if p.buf.is_empty() {
+            if p.writers == 0 {
+                return ok(0); // EOF
+            }
+            if nonblock {
+                return err(EAGAIN);
+            }
+            self.pending_pipe_ops
+                .insert(logical, PendingPipeOp::Read { buf, count });
+            p.read_waiters.push(logical);
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
+        }
+        let n = count.min(p.buf.len());
+        let mut tmp = vec![0u8; n];
+        for (i, b) in p.buf.drain(..n).enumerate() {
+            tmp[i] = b;
+        }
+        if write_guest(memory, buf, &tmp).is_err() {
+            return err(EFAULT);
+        }
+        self.pipe_serve_writers(pipe_id);
+        ok(n as u64)
+    }
+
+    fn pipe_write(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        data: Vec<u8>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Pipe { pipe_id, write } = of.data else {
+            return err(EBADF);
+        };
+        if !write {
+            return err(EBADF);
+        }
+        let nonblock = of.status_flags & O_NONBLOCK != 0;
+        let Some(p) = self.pipes.get_mut(&pipe_id) else {
+            return err(EBADF);
+        };
+        if p.readers == 0 {
+            return err(EPIPE);
+        }
+        if data.is_empty() {
+            return ok(0);
+        }
+        let mut written = 0usize;
+        loop {
+            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                return err(EBADF);
+            };
+            let space = PIPE_CAP.saturating_sub(p.buf.len());
+            let take = space.min(data.len() - written);
+            for &b in &data[written..written + take] {
+                p.buf.push_back(b);
+            }
+            written += take;
+            self.pipe_serve_readers(pipe_id, memory);
+            if written == data.len() {
+                return ok(written as u64);
+            }
+            // Sem espaço e sem leitores consumindo: bloqueia (ou EAGAIN).
+            let Some(p) = self.pipes.get(&pipe_id) else {
+                return err(EPIPE);
+            };
+            if p.buf.len() < PIPE_CAP {
+                // Leitores consumiram e abriram espaço: continua o loop.
+                if p.readers == 0 {
+                    return err(EPIPE);
+                }
+                continue;
+            }
+            break;
+        }
+        if written == 0 && nonblock {
+            return err(EAGAIN);
+        }
+        if nonblock {
+            return ok(written as u64);
+        }
+        let logical = self.logical_tid(thread_id);
+        let remaining = data[written..].to_vec();
+        self.pending_pipe_ops.insert(
+            logical,
+            PendingPipeOp::Write {
+                remaining,
+                done: written,
+            },
+        );
+        if let Some(p) = self.pipes.get_mut(&pipe_id) {
+            p.write_waiters.push(logical);
+        }
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
     fn read_common(
         &mut self,
+        thread_id: GuestThreadId,
         fd: u64,
         buf: u64,
         count: u64,
         offset: Option<u64>,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
+        if matches!(
+            self.files.get(&fd).map(|o| &o.data),
+            Some(FileData::Pipe { .. })
+        ) {
+            return self.pipe_read(thread_id, fd, buf, count, memory);
+        }
         let len = count.min(MAX_IO_BYTES as u64) as usize;
         let Some(of) = self.files.get_mut(&fd) else {
             return err(EBADF);
@@ -1839,10 +2277,11 @@ impl MinimalKernel {
             self.call_log.push((request.number, a));
         }
         match request.number {
-            NR_WRITE => self.write(a[0], a[1], a[2], memory),
-            NR_WRITEV => self.writev(a[0], a[1], a[2], memory),
-            NR_READ => self.read_common(a[0], a[1], a[2], None, memory),
-            NR_PREAD64 => self.read_common(a[0], a[1], a[2], Some(a[3]), memory),
+            NR_WRITE => self.write(thread_id, a[0], a[1], a[2], memory),
+            NR_WRITEV => self.writev(thread_id, a[0], a[1], a[2], memory),
+            NR_READ => self.read_common(thread_id, a[0], a[1], a[2], None, memory),
+            NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
+            NR_PIPE2 => self.pipe2(a, memory),
             NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
             NR_GETDENTS64 => self.getdents64(a[0], a[1], a[2], memory),
             NR_CLOSE => self.close(a[0]),
@@ -2657,5 +3096,97 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 1);
         assert_eq!(k.take_wake_requests(), vec![tid(2)]);
         assert_eq!(k.take_pending_x0(tid(2)), Some(0));
+    }
+
+    #[test]
+    fn pipe2_nonblock_blocking_read_write_eof_and_epipe() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x100000, 0x30000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        // pipe2(&fds, 0) em 0x1000: fds [3, 4].
+        let req = SyscallRequest::new(NR_PIPE2, [0x1000, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u32(0x1000).unwrap(), 3);
+        assert_eq!(mem.read_u32(0x1004).unwrap(), 4);
+        // pipe2 nao-bloqueante em 0x1008: fds [5, 6].
+        let req = SyscallRequest::new(NR_PIPE2, [0x1008, O_NONBLOCK, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (r5, w6) = (
+            mem.read_u32(0x1008).unwrap() as u64,
+            mem.read_u32(0x100c).unwrap() as u64,
+        );
+        // F_GETFL reflete O_NONBLOCK na ponta de leitura.
+        let req = SyscallRequest::new(NR_FCNTL, [r5, 3, 0, 0, 0, 0]);
+        let fl = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert_eq!(fl as u64 & O_NONBLOCK, O_NONBLOCK);
+        // read vazio nao-bloqueante -> -EAGAIN.
+        let req = SyscallRequest::new(NR_READ, [r5, 0x1100, 16, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+
+        // Leitura bloqueante da tid 1 no fd 3 -> Block token 1.
+        let req = SyscallRequest::new(NR_READ, [3, 0x1200, 16, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // Escrita da tid 2 no fd 4: atende o leitor e o acorda com x0 = 2.
+        mem.write_bytes(0x1300, b"hi").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [4, 0x1300, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 2);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(2));
+        let mut got = [0u8; 2];
+        mem.read_bytes(0x1200, &mut got).unwrap();
+        assert_eq!(&got, b"hi");
+
+        // Escrita grande bloqueante (70000 > PIPE_CAP 65536): tid 2 bloqueia
+        // com 65536 gravados; a leitura da tid 3 drena e libera o resto.
+        let big = vec![0xABu8; 70000];
+        mem.write_bytes(0x100000, &big).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [4, 0x100000, 70000, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(2), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(2)
+            }
+        );
+        let req = SyscallRequest::new(NR_READ, [3, 0x110000, 70000, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()),
+            PIPE_CAP as i64
+        );
+        // O escritor foi acordado com o total (70000).
+        assert_eq!(k.take_wake_requests(), vec![tid(2)]);
+        assert_eq!(k.take_pending_x0(tid(2)), Some(70000));
+        // O restante (4464) ja esta no buffer: read devolve o resto.
+        let req = SyscallRequest::new(NR_READ, [3, 0x110000, 70000, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()),
+            (70000 - PIPE_CAP) as i64
+        );
+        let mut tail = [0u8; 4];
+        mem.read_bytes(0x110000, &mut tail).unwrap();
+        assert_eq!(tail, [0xAB; 4]);
+
+        // EOF: fecha a escrita (fd 4) -> read devolve 0.
+        let req = SyscallRequest::new(NR_CLOSE, [4, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [3, 0x1200, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // EPIPE: fecha a leitura (fd 3) do outro pipe (fd 5/6) e escreve.
+        let req = SyscallRequest::new(NR_CLOSE, [5, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_WRITE, [w6, 0x1300, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPIPE as i64)
+        );
     }
 }

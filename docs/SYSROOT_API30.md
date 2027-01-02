@@ -231,6 +231,22 @@ leem atributos `id="7"`/`id="9"` via `const char**`); XML malformado devolve
 `Parse == 0` e `ErrorCode != 0` → `"expat ok\n"`, exit 24 (~408 fatias,
 `unsupported: []`).
 
+Décimo sexto teste (`pipe_probe_aarch64.elf`): **`pipe2` com bloqueio real**
+— kernel ganhou pipes anônimos (`FileData::Pipe { pipe_id, write }`,
+`PipeState` com buffer de 64 KiB, contagem de pontas e waiters FIFO,
+`pending_pipe_ops` por tid lógico). Leitura em pipe vazio bloqueia a thread
+(`Block { token = tid }`); o `write` de outra thread atende o leitor
+bloqueado direto no buffer guest e o acorda com `x0 = n` (`pending_x0`).
+Escrita maior que 64 KiB bloqueia e é drenada conforme o leitor consome
+(`pipe_serve_writers`). Fechar a última ponta de escrita → EOF (0); fechar a
+última de leitura → `EPIPE`; `O_NONBLOCK` no `pipe2`/`fcntl F_SETFL` →
+`EAGAIN`; `F_GETFL` reflete `O_NONBLOCK`; `fstat` reporta `S_IFIFO`;
+`dup`/`F_DUPFD` incrementam a contagem de pontas. O probe cobre: básico,
+não-bloqueante/EAGAIN+F_GETFL, leitura bloqueante entre threads, escrita de
+100 000 bytes bloqueante drenada por um worker (padrão byte a byte), EOF e
+EPIPE → `"pipe ok\n"`, exit 25 (~482 fatias, `unsupported: []`). +1 teste
+unitário no kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
