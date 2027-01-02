@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+dynarmic = ["hyperbridge-cpu/dynarmic"]
+
 [dependencies]
 hyperbridge-core = { workspace = true }
 hyperbridge-host-win = { workspace = true }

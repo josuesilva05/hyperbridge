@@ -208,7 +208,7 @@ mod tests {
         use hyperbridge_memory::PageProtection;
 
         let mut runtime = Runtime::new().unwrap();
-        assert!(!runtime.cpu_backend_ready());
+        assert_eq!(runtime.cpu_backend_ready(), cfg!(feature = "dynarmic"));
         assert_eq!(runtime.host().page_size, 4096);
 
         runtime
@@ -440,5 +440,82 @@ mod tests {
             RuntimeError::SliceBudgetExceeded { max_slices: 3 }
         ));
         assert_eq!(runtime2.scheduler.state(tid2).unwrap(), ThreadState::Ready);
+    }
+
+    #[cfg(all(windows, feature = "dynarmic"))]
+    #[test]
+    fn static_elf_runs_on_real_dynarmic_to_exit() {
+        use hyperbridge_core::{GuestThreadId, HostCallRequest, JitInstanceId, SyscallRequest};
+        use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
+        use hyperbridge_dispatcher::{DispatchOutcome, ExitServices, SyscallDisposition};
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_scheduler::ThreadState;
+
+        struct Exit93;
+        impl ExitServices for Exit93 {
+            fn syscall(
+                &mut self,
+                _id: GuestThreadId,
+                request: SyscallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<SyscallDisposition, HostError> {
+                match request.number {
+                    93 => Ok(SyscallDisposition::Exit {
+                        code: request.args[0] as i32,
+                    }),
+                    other => Err(HostError::new(
+                        "test",
+                        "unsupported",
+                        format!("syscall {other}"),
+                    )),
+                }
+            }
+            fn host_call(
+                &mut self,
+                _id: GuestThreadId,
+                _request: HostCallRequest,
+                _ctx: &mut GuestCpuContext,
+            ) -> Result<hyperbridge_dispatcher::HostCallDisposition, HostError> {
+                Err(HostError::new("test", "unsupported", "host call"))
+            }
+        }
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x400000, 4096, PageProtection::ALL)
+            .unwrap();
+        // movz x8,#93 ; movz x0,#7 ; svc #0
+        for (i, w) in [0xD280_0BA8u32, 0xD280_00E0, 0xD400_0001]
+            .iter()
+            .enumerate()
+        {
+            runtime
+                .memory
+                .write_u32(0x400000 + 4 * i as u64, *w)
+                .unwrap();
+        }
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(0x400000));
+        let monitor = DynarmicMonitor::new(2).unwrap();
+        let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
+        let mut services = Exit93;
+        let burst = runtime
+            .run_burst(
+                &mut executor,
+                JitInstanceId::from_raw(1),
+                10_000,
+                8,
+                &mut services,
+            )
+            .unwrap();
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 7
+            })
+        );
+        assert_eq!(runtime.scheduler.state(tid).unwrap(), ThreadState::Exited);
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 7);
     }
 }
