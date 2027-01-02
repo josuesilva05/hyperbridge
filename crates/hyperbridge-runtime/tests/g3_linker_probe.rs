@@ -499,6 +499,40 @@ fn signal_probe_installs_handler_and_receives_sigusr1() {
 }
 
 #[test]
+fn mutex_probe_contends_pthread_mutex_between_two_workers() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // 2 workers x 50x { lock; counter++; sched_yield(); unlock } — contenção
+    // real no futex do pthread_mutex (WAIT_BITSET/WAKE) + join.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/mutex_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 18
+        }),
+        "mutex probe deveria sair com 18 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"mutex ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

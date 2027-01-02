@@ -51,6 +51,7 @@ pub const NR_SET_ROBUST_LIST: u64 = 99;
 pub const NR_CLOCK_GETTIME: u64 = 113;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
+pub const NR_SCHED_YIELD: u64 = 124;
 pub const NR_SIGALTSTACK: u64 = 132;
 pub const NR_TGKILL: u64 = 131;
 pub const NR_RT_SIGACTION: u64 = 134;
@@ -1529,6 +1530,7 @@ impl MinimalKernel {
                 ok(0)
             }
             NR_SCHED_GETSCHEDULER => ok(0), // SCHED_OTHER
+            NR_SCHED_YIELD => ok(0),        // a fatia já termina no svc (cede a vez)
             NR_SCHED_GETAFFINITY => {
                 // Máscara com só a CPU 0 (cpusetsize em a[1], máscara em a[2]).
                 if a[2] != 0 {

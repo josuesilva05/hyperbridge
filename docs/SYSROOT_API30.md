@@ -155,6 +155,13 @@ preenche `sa_restorer` (deixa o kernel suprir o restorer padrão do vDSO);
 o kernel instala um stub `mov x8,#139; svc #0; nop` em `0x7FFF_0000`.
 Saída `"sig ok\n"`, exit 17 (~352 fatias, `unsupported: []`).
 
+Nono teste (`mutex_probe_aarch64.elf`): **contenção de `pthread_mutex`** entre
+2 workers (cada um 50× `lock → counter++ → sched_yield → unlock`; o yield com o
+lock preso força o outro a esperar no futex do mutex e o unlock a acordar —
+`FUTEX_WAIT_BITSET`/`FUTEX_WAKE`), `sched_yield` (124) no kernel, contador
+final 100 e join dos dois → `"mutex ok\n"`, exit 18 (~591 fatias,
+`unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
