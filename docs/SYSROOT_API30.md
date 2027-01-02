@@ -203,6 +203,24 @@ fetch de código do Dynarmic usa a read page table, e o `mprotect(PROT_EXEC)`
 que o BoringSSL/linker faz em código deixava a página X-only → o JIT lia
 zeros e caía em `InterpreterFallback` (opcode `0x00000000`).
 
+Décimo quarto teste (`time_probe_aarch64.elf`): **relógio e timeouts**. O
+kernel ganhou relógio monotônico real (`Instant` desde `new()` + offset
+virtual), `clock_gettime` (MONOTONIC/REALTIME com época base 1,7e9 s),
+`gettimeofday`, `clock_getres` (1 ns), `nanosleep`/`clock_nanosleep`
+(virtuais: não dormem, adiantam o offset do relógio) e **timeout de futex**
+(`FUTEX_WAIT` relativo, `FUTEX_WAIT_BITSET` absoluto com
+`FUTEX_CLOCK_REALTIME`, `FUTEX_WAKE_BITSET` filtrando por bitset; deadline
+vencido → `-ETIMEDOUT`; `wake` grava x0 pendente = 0/-ETIMEDOUT aplicado via
+`Scheduler::set_x0`/`Runtime::set_thread_x0` antes de acordar; o pump da sonda
+dorme até o próximo deadline quando não há thread READY). O probe verifica:
+`nanosleep(50 ms)` adianta `CLOCK_MONOTONIC`; época `CLOCK_REALTIME`/
+`gettimeofday`; `pthread_cond_timedwait` com `CLOCK_MONOTONIC` (via
+`pthread_condattr_setclock`) e com `CLOCK_REALTIME` (default) retornando
+`ETIMEDOUT` (110) — e o tempo real decorrido ≥ deadline; e `timedwait` com
+deadline longo acordado por `pthread_cond_signal` de outra thread (retorna 0)
+→ `"time ok\n"`, exit 23 (~408 fatias, `unsupported: []`). +2 testes
+unitários no kernel (relógios/nanosleep; timeout e bitset de futex).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

@@ -62,6 +62,24 @@ fn sysroot_from_env() -> Option<PathBuf> {
     std::env::var_os("HB_AOSP_SYSROOT").map(PathBuf::from)
 }
 
+/// Pump do kernel: cria as threads pedidas por `clone()`, expira waiters de
+/// futex vencidos (timeout) e acorda os pedidos de wake via `Scheduler`,
+/// aplicando antes o x0 pendente (0 acordado / -ETIMEDOUT no timeout).
+fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
+    let now = kernel.now_ns();
+    kernel.expire_futex_waits(now);
+    for req in kernel.take_pending_clones() {
+        let real = runtime.spawn_thread(req.context);
+        kernel.bind_clone(req.logical_tid, real);
+    }
+    for real in kernel.take_wake_requests() {
+        if let Some(v) = kernel.take_pending_x0(real) {
+            let _ = runtime.set_thread_x0(real, v as u64);
+        }
+        let _ = runtime.scheduler.wake(real);
+    }
+}
+
 /// Monta o runtime (linker64 em LINKER_BIAS, probe PIE em MAIN_BIAS, pilha
 /// com argv/envp/auxv), roda até sair da fatia ou estourar MAX_SLICES e
 /// devolve o resultado + diagnóstico impresso (visível com --nocapture).
@@ -181,15 +199,7 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
         ) {
             Ok(Some(outcome)) => {
                 slices += 1;
-                // Pump do kernel: cria as threads pedidas por clone() e acorda
-                // os futex_waiters (wake_requests) via Scheduler.
-                for req in kernel.take_pending_clones() {
-                    let real = runtime.spawn_thread(req.context);
-                    kernel.bind_clone(req.logical_tid, real);
-                }
-                for real in kernel.take_wake_requests() {
-                    let _ = runtime.scheduler.wake(real);
-                }
+                pump_kernel(&mut runtime, &mut kernel);
                 // Erro terminal para a thread: para a sonda. `Exited`/`Blocked`
                 // continuam enquanto houver outra thread READY (pthread).
                 let terminal = matches!(
@@ -203,8 +213,21 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
                     break;
                 }
             }
-            // Nenhuma thread READY (todas saíram ou bloqueadas num deadlock).
-            Ok(None) => break,
+            // Nenhuma thread READY: pode haver futex com deadline (timeout).
+            // Dorme até o próximo deadline, expira e tenta de novo.
+            Ok(None) => {
+                let Some(deadline) = kernel.next_futex_deadline() else {
+                    break;
+                };
+                let now = kernel.now_ns();
+                if deadline > now {
+                    std::thread::sleep(std::time::Duration::from_nanos(deadline - now));
+                }
+                pump_kernel(&mut runtime, &mut kernel);
+                if runtime.scheduler.ready_len() == 0 {
+                    break;
+                }
+            }
             Err(err) => {
                 eprintln!("run_one_slice => {err:?}");
                 break;
@@ -688,6 +711,41 @@ fn crypto_probe_dlopens_libcrypto_and_computes_sha256() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"crypto ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn time_probe_checks_clocks_nanosleep_and_cond_timedwait() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // clock_gettime/gettimeofday reais, nanosleep virtual (adianta 50 ms),
+    // pthread_cond_timedwait expirando com ETIMEDOUT (deadline MONOTONICO e
+    // REALTIME) e sendo acordado por signal de outra thread.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/time_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 23
+        }),
+        "time probe deveria sair com 23 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"time ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

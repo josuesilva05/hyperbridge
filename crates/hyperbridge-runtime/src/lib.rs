@@ -151,6 +151,17 @@ impl Runtime {
         }
     }
 
+    /// Define `x0` do contexto salvo de uma thread (ex.: retorno de um wake
+    /// de futex: `0` acordado, `-ETIMEDOUT` no timeout). O driver aplica
+    /// antes de chamar `scheduler.wake`.
+    pub fn set_thread_x0(
+        &mut self,
+        thread_id: GuestThreadId,
+        value: u64,
+    ) -> Result<(), RuntimeError> {
+        Ok(self.scheduler.set_x0(thread_id, value)?)
+    }
+
     /// Carrega um ELF estático na memória guest e devolve o entry point.
     pub fn load_static_elf(&mut self, data: &[u8]) -> Result<u64, RuntimeError> {
         Ok(hyperbridge_elf::load_static(&mut self.memory, data)?)

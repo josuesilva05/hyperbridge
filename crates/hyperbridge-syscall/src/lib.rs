@@ -49,7 +49,10 @@ pub const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
 pub const NR_FUTEX: u64 = 98;
 pub const NR_SET_ROBUST_LIST: u64 = 99;
+pub const NR_NANOSLEEP: u64 = 101;
 pub const NR_CLOCK_GETTIME: u64 = 113;
+pub const NR_CLOCK_GETRES: u64 = 114;
+pub const NR_CLOCK_NANOSLEEP: u64 = 115;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 pub const NR_SCHED_YIELD: u64 = 124;
@@ -90,6 +93,7 @@ pub const ENOTDIR: u64 = 20;
 pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
 pub const ENOSYS: u64 = 38;
+pub const ETIMEDOUT: u64 = 110;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const MAX_IO_BYTES: usize = 1 << 20;
@@ -122,6 +126,21 @@ const SIG_FRAME_SIZE: u64 = 0x200;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
+
+/// Época do `CLOCK_REALTIME` (segundos desde 1970): 2023-11-14T22:13:20Z.
+const REALTIME_BASE_SECS: u64 = 1_700_000_000;
+/// `FUTEX_WAIT_BITSET` com `FUTEX_CLOCK_REALTIME` (bit 8 do op).
+const FUTEX_CLOCK_REALTIME: u64 = 0x100;
+/// Bitset do Linux que casa com qualquer bit (`FUTEX_BITSET_MATCH_ANY`).
+const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
+
+/// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
+#[derive(Debug, Clone, Copy)]
+struct FutexWaiter {
+    logical: u64,
+    deadline_ns: Option<u64>,
+    bitset: u32,
+}
 
 #[derive(Debug)]
 enum FileData {
@@ -331,14 +350,23 @@ pub struct MinimalKernel {
     pending_clones: Vec<CloneRequest>,
     logical_to_real: BTreeMap<u64, GuestThreadId>,
     real_to_logical: BTreeMap<GuestThreadId, u64>,
-    /// `FUTEX_WAIT`: endereço (sem tag) -> tids lógicos esperando (FIFO).
-    futex_waiters: BTreeMap<u64, Vec<u64>>,
+    /// `FUTEX_WAIT`: endereço (sem tag) -> waiters (FIFO).
+    futex_waiters: BTreeMap<u64, Vec<FutexWaiter>>,
     /// Tids lógicos a acordar (o driver chama `Scheduler::wake`).
     wake_requests: Vec<GuestThreadId>,
+    /// Valor que o `wake` deve deixar em x0 da thread lógica acordada:
+    /// `0` para futex acordado por `FUTEX_WAKE`/`CLEARTID`, `-ETIMEDOUT` no
+    /// timeout. O driver aplica antes de acordar (ex.: `Runtime::set_thread_x0`).
+    pending_x0: BTreeMap<u64, i64>,
     /// `CLONE_CHILD_CLEARTID`: tid lógico -> endereço a zerar/acordar no exit.
     clear_child_tid: BTreeMap<u64, u64>,
     /// Ações de sinal registradas por `rt_sigaction` (sig -> ação).
     sigactions: BTreeMap<u64, SigAction>,
+    /// Início do relógio monotônico do kernel (tempo real do host).
+    start: std::time::Instant,
+    /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
+    /// verdade: adiantam o offset).
+    virtual_offset_ns: u64,
 }
 
 impl Default for MinimalKernel {
@@ -478,8 +506,11 @@ impl MinimalKernel {
             real_to_logical: BTreeMap::new(),
             futex_waiters: BTreeMap::new(),
             wake_requests: Vec::new(),
+            pending_x0: BTreeMap::new(),
             clear_child_tid: BTreeMap::new(),
             sigactions: BTreeMap::new(),
+            start: std::time::Instant::now(),
+            virtual_offset_ns: 0,
         }
     }
 
@@ -1063,12 +1094,73 @@ impl MinimalKernel {
         std::mem::take(&mut self.wake_requests)
     }
 
-    fn wake_futex(&mut self, key: u64, max: usize) -> usize {
+    /// Relógio monotônico do kernel em nanossegundos: tempo real decorrido
+    /// desde `new()` + avanço virtual (nanosleep).
+    pub fn now_ns(&self) -> u64 {
+        (self.start.elapsed().as_nanos() as u64).wrapping_add(self.virtual_offset_ns)
+    }
+
+    /// Retira o valor pendente de x0 para a thread (ao ser acordada): `Some(0)`
+    /// para futex acordado, `Some(-ETIMEDOUT)` para timeout.
+    pub fn take_pending_x0(&mut self, thread_id: GuestThreadId) -> Option<i64> {
+        let logical = self.logical_tid(thread_id);
+        self.pending_x0.remove(&logical)
+    }
+
+    /// Menor deadline (ns monotônicos) entre os waiters de futex, ou `None`.
+    pub fn next_futex_deadline(&self) -> Option<u64> {
+        self.futex_waiters
+            .values()
+            .flatten()
+            .filter_map(|w| w.deadline_ns)
+            .min()
+    }
+
+    /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
+    /// deixa `-ETIMEDOUT` pendente em x0. Devolve quantos expiraram.
+    pub fn expire_futex_waits(&mut self, now_ns: u64) -> usize {
+        let mut expired: Vec<(u64, u64)> = Vec::new(); // (key, logical)
+        self.futex_waiters.retain(|&key, list| {
+            list.retain(|w| match w.deadline_ns {
+                Some(dl) if dl <= now_ns => {
+                    expired.push((key, w.logical));
+                    false
+                }
+                _ => true,
+            });
+            !list.is_empty()
+        });
+        for (_key, logical) in &expired {
+            let real = self
+                .logical_to_real
+                .get(logical)
+                .copied()
+                .unwrap_or_else(|| GuestThreadId::from_raw(*logical));
+            self.wake_requests.push(real);
+            self.pending_x0.insert(*logical, -(ETIMEDOUT as i64));
+        }
+        expired.len()
+    }
+
+    /// Acorda até `max` waiters do endereço `key` cujo bitset casa com
+    /// `bitset` (FIFO); cada um recebe x0 = 0 ao retomar.
+    fn wake_futex(&mut self, key: u64, max: usize, bitset: u32) -> usize {
         let Some(list) = self.futex_waiters.get_mut(&key) else {
             return 0;
         };
-        let n = list.len().min(max);
-        let woken: Vec<u64> = list.drain(..n).collect();
+        let mut woken: Vec<u64> = Vec::new();
+        list.retain(|w| {
+            if woken.len() < max && (w.bitset & bitset) != 0 {
+                woken.push(w.logical);
+                false
+            } else {
+                true
+            }
+        });
+        if list.is_empty() {
+            self.futex_waiters.remove(&key);
+        }
+        let n = woken.len();
         for logical in woken {
             let real = self
                 .logical_to_real
@@ -1076,6 +1168,7 @@ impl MinimalKernel {
                 .copied()
                 .unwrap_or_else(|| GuestThreadId::from_raw(logical));
             self.wake_requests.push(real);
+            self.pending_x0.insert(logical, 0);
         }
         n
     }
@@ -1086,12 +1179,13 @@ impl MinimalKernel {
         a: [u64; 6],
         memory: &GuestMemory,
     ) -> SyscallDisposition {
-        let (uaddr, op, val) = (a[0], a[1], a[2]);
+        let (uaddr, op, val, timeout_ptr) = (a[0], a[1], a[2], a[3]);
         let key = untag(uaddr);
         let cmd = op & 0x7f;
         match cmd {
             0 | 9 => {
-                // FUTEX_WAIT / FUTEX_WAIT_BITSET (timeout ignorado).
+                // FUTEX_WAIT (timeout relativo) / FUTEX_WAIT_BITSET (absoluto;
+                // FUTEX_CLOCK_REALTIME escolhe o relógio, senão monotônico).
                 let mut cur = [0u8; 4];
                 if read_guest(memory, key, &mut cur).is_err() {
                     return err(EFAULT);
@@ -1099,19 +1193,174 @@ impl MinimalKernel {
                 if u32::from_le_bytes(cur) != val as u32 {
                     return err(EAGAIN);
                 }
+                let bitset = if cmd == 9 {
+                    let b = a[5] as u32;
+                    if b == 0 {
+                        return err(EINVAL);
+                    }
+                    b
+                } else {
+                    FUTEX_BITSET_MATCH_ANY
+                };
+                let now = self.now_ns();
+                let deadline_ns = if timeout_ptr == 0 {
+                    None
+                } else {
+                    let mut ts = [0u8; 16];
+                    if read_guest(memory, untag(timeout_ptr), &mut ts).is_err() {
+                        return err(EFAULT);
+                    }
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        return err(EINVAL);
+                    }
+                    let ns = (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64);
+                    let dl = if cmd == 9 {
+                        if op & FUTEX_CLOCK_REALTIME != 0 {
+                            ns.saturating_sub(REALTIME_BASE_SECS * 1_000_000_000)
+                        } else {
+                            ns
+                        }
+                    } else {
+                        now.saturating_add(ns)
+                    };
+                    if dl <= now {
+                        return err(ETIMEDOUT);
+                    }
+                    Some(dl)
+                };
                 let logical = self.logical_tid(thread_id);
-                self.futex_waiters.entry(key).or_default().push(logical);
+                self.futex_waiters
+                    .entry(key)
+                    .or_default()
+                    .push(FutexWaiter {
+                        logical,
+                        deadline_ns,
+                        bitset,
+                    });
                 SyscallDisposition::Block {
                     token: PendingOpId::from_raw(logical),
                 }
             }
             1 | 10 => {
                 // FUTEX_WAKE / FUTEX_WAKE_BITSET
-                let n = self.wake_futex(key, val.min(4096) as usize);
+                let bitset = if cmd == 10 {
+                    let b = a[5] as u32;
+                    if b == 0 {
+                        FUTEX_BITSET_MATCH_ANY
+                    } else {
+                        b
+                    }
+                } else {
+                    FUTEX_BITSET_MATCH_ANY
+                };
+                let n = self.wake_futex(key, val.min(4096) as usize, bitset);
                 ok(n as u64)
             }
             _ => err(ENOSYS),
         }
+    }
+
+    /// `clock_gettime(clockid, timespec*)`: relógio monotônico do kernel;
+    /// `CLOCK_REALTIME`/`REALTIME_COARSE` somam a época base.
+    fn clock_gettime(
+        &self,
+        clockid: u64,
+        addr: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let now = self.now_ns();
+        let ns = match clockid {
+            0 | 5 => now.saturating_add(REALTIME_BASE_SECS * 1_000_000_000),
+            _ => now,
+        };
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        out[8..16].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+        if write_guest(memory, addr, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn gettimeofday(&self, tv: u64, tz: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let ns = self
+            .now_ns()
+            .saturating_add(REALTIME_BASE_SECS * 1_000_000_000);
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        out[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
+        if tv != 0 && write_guest(memory, tv, &out).is_err() {
+            return err(EFAULT);
+        }
+        if tz != 0 && write_guest(memory, tz, &[0u8; 8]).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// Lê um `timespec` do guest: `(sec, nsec)` em ns.
+    fn read_timespec_ns(memory: &GuestMemory, addr: u64) -> Result<u64, u64> {
+        let mut ts = [0u8; 16];
+        if read_guest(memory, untag(addr), &mut ts).is_err() {
+            return Err(EFAULT);
+        }
+        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return Err(EINVAL);
+        }
+        Ok((sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64))
+    }
+
+    /// `nanosleep(req, rem)`: não dorme de verdade — adianta o relógio virtual.
+    fn nanosleep(&mut self, req: u64, rem: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let ns = match Self::read_timespec_ns(memory, req) {
+            Ok(ns) => ns,
+            Err(e) => return err(e),
+        };
+        self.virtual_offset_ns = self.virtual_offset_ns.saturating_add(ns);
+        if rem != 0 {
+            let _ = write_guest(memory, rem, &[0u8; 16]);
+        }
+        ok(0)
+    }
+
+    /// `clock_nanosleep(clockid, flags, req, rem)`: TIMER_ABSTIME(1) espera
+    /// até o instante absoluto; senão relativo. Adianta o relógio virtual.
+    fn clock_nanosleep(
+        &mut self,
+        clockid: u64,
+        flags: u64,
+        req: u64,
+        rem: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let ns = match Self::read_timespec_ns(memory, req) {
+            Ok(ns) => ns,
+            Err(e) => return err(e),
+        };
+        let target = if flags & 1 != 0 {
+            let now_clock = match clockid {
+                0 | 5 => self
+                    .now_ns()
+                    .saturating_add(REALTIME_BASE_SECS * 1_000_000_000),
+                _ => self.now_ns(),
+            };
+            ns.saturating_sub(now_clock)
+        } else {
+            ns
+        };
+        self.virtual_offset_ns = self.virtual_offset_ns.saturating_add(target);
+        if rem != 0 {
+            let _ = write_guest(memory, rem, &[0u8; 16]);
+        }
+        ok(0)
     }
 
     fn clone_thread(
@@ -1661,30 +1910,26 @@ impl MinimalKernel {
             }
             NR_SOCKET => err(EACCES), // sem netd/logd no G3 inicial
             NR_SET_ROBUST_LIST => ok(0),
-            NR_CLOCK_GETTIME => {
-                let out = [0u8; 16];
-                if write_guest(memory, a[1], &out).is_err() {
+            NR_CLOCK_GETTIME => self.clock_gettime(a[0], a[1], memory),
+            NR_CLOCK_GETRES => {
+                // Resolução: 1 ns.
+                let mut out = [0u8; 16];
+                out[8..16].copy_from_slice(&1u64.to_le_bytes());
+                if a[1] != 0 && write_guest(memory, a[1], &out).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
             }
-            NR_GETTIMEOFDAY => {
-                let out = [0u8; 16];
-                if write_guest(memory, a[0], &out).is_err() {
-                    return err(EFAULT);
-                }
-                if a[1] != 0 {
-                    let _ = write_guest(memory, a[1], &[0u8; 8]);
-                }
-                ok(0)
-            }
+            NR_NANOSLEEP => self.nanosleep(a[0], a[1], memory),
+            NR_CLOCK_NANOSLEEP => self.clock_nanosleep(a[0], a[1], a[2], a[3], memory),
+            NR_GETTIMEOFDAY => self.gettimeofday(a[0], a[1], memory),
             NR_EXIT | NR_EXIT_GROUP => {
                 // CLONE_CHILD_CLEARTID: zera o tid do filho e acorda os
                 // futex_waiters desse endereço (é assim que pthread_join acorda).
                 let logical = self.logical_tid(thread_id);
                 if let Some(addr) = self.clear_child_tid.remove(&logical) {
                     let _ = write_guest(memory, addr, &[0u8; 4]);
-                    self.wake_futex(untag(addr), usize::MAX);
+                    self.wake_futex(untag(addr), usize::MAX, FUTEX_BITSET_MATCH_ANY);
                 }
                 SyscallDisposition::Exit { code: a[0] as i32 }
             }
@@ -2296,5 +2541,121 @@ mod tests {
         let r = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
         assert_eq!(r, -(ENOTDIR as i64));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_ts(mem: &GuestMemory, addr: u64) -> (u64, u64) {
+        let mut b = [0u8; 16];
+        mem.read_bytes(addr, &mut b).unwrap();
+        (
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn clocks_nanosleep_and_clock_nanosleep_drive_virtual_time() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // MONOTONIC inicial perto de zero; REALTIME tem a época base.
+        let req = SyscallRequest::new(NR_CLOCK_GETTIME, [1, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (s0, n0) = read_ts(&mem, 0x1000);
+        let m0 = s0 * 1_000_000_000 + n0;
+        let req = SyscallRequest::new(NR_CLOCK_GETTIME, [0, 0x1010, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (rs, _) = read_ts(&mem, 0x1010);
+        assert!(rs >= REALTIME_BASE_SECS);
+
+        // nanosleep(50 ms) adianta o relógio monotônico (virtual).
+        mem.write_bytes(0x1100, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1108, &50_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_NANOSLEEP, [0x1100, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_CLOCK_GETTIME, [1, 0x1020, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (s1, n1) = read_ts(&mem, 0x1020);
+        let m1 = s1 * 1_000_000_000 + n1;
+        assert!(m1 >= m0 + 50_000_000, "m1={m1} m0={m0}");
+
+        // clock_nanosleep relativo de 20 ms avança o offset de novo.
+        mem.write_bytes(0x1110, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1118, &20_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_CLOCK_NANOSLEEP, [1, 0, 0x1110, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_CLOCK_GETTIME, [1, 0x1030, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (s2, n2) = read_ts(&mem, 0x1030);
+        let m2 = s2 * 1_000_000_000 + n2;
+        assert!(m2 >= m1 + 20_000_000, "m2={m2} m1={m1}");
+
+        // clock_getres devolve resolução 1 ns.
+        let req = SyscallRequest::new(NR_CLOCK_GETRES, [1, 0x1040, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(read_ts(&mem, 0x1040), (0, 1));
+
+        // gettimeofday: época real, microssegundos < 1e6.
+        let req = SyscallRequest::new(NR_GETTIMEOFDAY, [0x1050, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (ts, tu) = read_ts(&mem, 0x1050);
+        assert!(ts >= REALTIME_BASE_SECS && tu < 1_000_000);
+    }
+
+    #[test]
+    fn futex_timeout_wakes_with_etimedout_and_bitset_filters_wake() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // Prepara timespec relativo de 10 ms em 0x1100 e o futex em 0x1200.
+        mem.write_u32(0x1200, 7).unwrap();
+        mem.write_bytes(0x1100, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1108, &10_000_000u64.to_le_bytes())
+            .unwrap();
+        // tid 1 (lógico 1): WAIT relativo de 10 ms.
+        let req = SyscallRequest::new(NR_FUTEX, [0x1200, 0, 7, 0x1100, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        let dl = k.next_futex_deadline().expect("deadline");
+        assert!(dl > k.now_ns());
+        // Antes do deadline nada expira.
+        assert_eq!(k.expire_futex_waits(dl - 1), 0);
+        assert!(k.take_wake_requests().is_empty());
+        // No deadline expira: wake + x0 pendente = -ETIMEDOUT.
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(-(ETIMEDOUT as i64)));
+        assert_eq!(k.next_futex_deadline(), None);
+
+        // WAIT_BITSET absoluto no passado -> ETIMEDOUT imediato.
+        mem.write_bytes(0x1110, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1118, &1u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(
+            NR_FUTEX,
+            [0x1200, 9 | FUTEX_CLOCK_REALTIME, 7, 0x1110, 0, u64::MAX],
+        );
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ETIMEDOUT as i64)
+        );
+
+        // Dois waiters com bitsets diferentes: WAKE_BITSET(1) acorda só o 1.
+        let req = SyscallRequest::new(NR_FUTEX, [0x1200, 9, 7, 0, 0, 1]);
+        let _ = k.syscall(tid(1), req, &mut c, &mut mem).unwrap();
+        let req = SyscallRequest::new(NR_FUTEX, [0x1200, 9, 7, 0, 0, 2]);
+        let _ = k.syscall(tid(2), req, &mut c, &mut mem).unwrap();
+        let req = SyscallRequest::new(NR_FUTEX, [0x1200, 10, 8, 0, 0, 1]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(0));
+        // O segundo waiter (bitset 2) continua esperando.
+        assert_eq!(k.next_futex_deadline(), None);
+        let req = SyscallRequest::new(NR_FUTEX, [0x1200, 10, 8, 0, 0, 2]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(2)]);
+        assert_eq!(k.take_pending_x0(tid(2)), Some(0));
     }
 }

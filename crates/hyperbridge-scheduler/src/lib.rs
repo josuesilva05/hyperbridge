@@ -311,6 +311,18 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Define `x0` do contexto salvo de uma thread (ex.: valor de retorno de
+    /// um futex acordado por `FUTEX_WAKE` = 0 ou por timeout = `-ETIMEDOUT`,
+    /// aplicado pelo driver antes de `wake`). Não altera o estado da thread.
+    pub fn set_x0(&mut self, id: GuestThreadId, value: u64) -> Result<(), SchedulerError> {
+        let thread = self
+            .threads
+            .get_mut(&id)
+            .ok_or(SchedulerError::UnknownThread(id))?;
+        thread.context.set_x0(value);
+        Ok(())
+    }
+
     /// Move uma thread `BLOCKED`/`WAITING` para `READY`, enfileirando-a.
     /// Retorna `false` se a thread não estava esperando (idempotente).
     pub fn wake(&mut self, id: GuestThreadId) -> Result<bool, SchedulerError> {
