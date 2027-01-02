@@ -990,6 +990,20 @@ erros (`EINVAL`/`EBADF`) → `"splice ok\n"`, exit 60 (~404 fatias,
 `unsupported: []`). `vmsplice`/`splice` bloqueante em pipe vazio não são
 modelados (retornam `EAGAIN`); o resto do caminho de cópia é direto.
 
+Quinquagésimo oitavo teste (`netlink_probe_aarch64.elf`): **AF_NETLINK
+virtual (NETLINK_ROUTE)** via `getifaddrs()` real da bionic. O kernel aceita
+`socket(AF_NETLINK=16, SOCK_RAW/SOCK_DGRAM, proto)`, `bind`/`connect`/
+`getsockname` com `sockaddr_nl`, `sendto`/`sendmsg`/`write`, `recvfrom`/
+`recvmsg`/`read` (frames datagram) e responde a dumps `RTM_GETLINK` (18) com
+`RTM_NEWLINK` (`lo`, ifindex 1, `ARPHRD_LOOPBACK`, `IFF_UP|LOOPBACK|RUNNING`,
+attrs IFLA_IFNAME/IFLA_MTU 65536) e `RTM_GETADDR` (22) com `RTM_NEWADDR`
+IPv4 `127.0.0.1/8` e IPv6 `::1/128` (+ `IFA_ADDRESS`/`IFA_LOCAL`/`IFA_LABEL`),
+seguidos de `NLMSG_DONE`; requisições com `NLM_F_ACK` recebem `NLMSG_ERROR`
+0. O probe chama `getifaddrs`/`freeifaddrs` e confere `lo`, flags, endereço e
+netmask das duas famílias → `"netlink ok\n"`, exit 61 (~390 fatias,
+`unsupported: []`). É um NETLINK_ROUTE mínimo (sem rotas/neigh/rtnetlink
+completo).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

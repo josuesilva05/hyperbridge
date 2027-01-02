@@ -483,6 +483,11 @@ struct SocketState {
     /// Filtros de id/pid do cliente stream.
     logdr_lids: Vec<u8>,
     logdr_pid: Option<u32>,
+    /// Socket AF_NETLINK (NETLINK_ROUTE virtual: lo + 127.0.0.1/::1).
+    netlink: bool,
+    nl_proto: u32,
+    nl_pid: u32,
+    nl_groups: u32,
 }
 
 /// Processo filho criado por `clone` fork-like: pai (pid lógico).
@@ -3688,6 +3693,9 @@ impl MinimalKernel {
             }
         }
         let len = data.len();
+        if self.sockets.get(&id).is_some_and(|s| s.netlink) {
+            return self.netlink_send(fd, &data, memory);
+        }
         if datagram && name_ptr != 0 {
             let fam = {
                 let mut fb = [0u8; 2];
@@ -3993,6 +4001,10 @@ impl MinimalKernel {
                 logdr_stream: false,
                 logdr_lids: Vec::new(),
                 logdr_pid: None,
+                netlink: false,
+                nl_proto: 0,
+                nl_pid: 0,
+                nl_groups: 0,
             },
         );
         let fd = self.next_fd;
@@ -4009,7 +4021,7 @@ impl MinimalKernel {
     fn socket_syscall(&mut self, a: [u64; 6]) -> SyscallDisposition {
         let (domain, ty, proto) = (a[0], a[1], a[2]);
         let base = ty & 0xFF;
-        if base != 1 && base != 2 && base != 5 {
+        if base != 1 && base != 2 && base != 3 && base != 5 {
             return err(EINVAL);
         }
         match domain {
@@ -4035,8 +4047,178 @@ impl MinimalKernel {
                     self.blank_socket(base == 2, ty & O_NONBLOCK != 0, ty & O_CLOEXEC != 0, true);
                 ok(fd)
             }
+            16 => {
+                // AF_NETLINK: suportamos NETLINK_ROUTE (0) virtual.
+                if proto > 15 {
+                    return err(EPROTONOSUPPORT);
+                }
+                let (id, fd) =
+                    self.blank_socket(true, ty & O_NONBLOCK != 0, ty & O_CLOEXEC != 0, false);
+                let rx = self.new_channel();
+                if let Some(st) = self.sockets.get_mut(&id) {
+                    st.netlink = true;
+                    st.nl_proto = proto as u32;
+                    st.nl_pid = self.active_pid as u32;
+                    st.rx_pipe = rx;
+                    st.rx_owned = true;
+                }
+                ok(fd)
+            }
             _ => err(EAFNOSUPPORT),
         }
+    }
+
+    fn read_sockaddr_nl(memory: &GuestMemory, addr: u64, len: u64) -> Result<(u32, u32), u64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        if len < 12 {
+            return Err(EINVAL);
+        }
+        let mut b = [0u8; 12];
+        if read_guest(memory, untag(addr), &mut b).is_err() {
+            return Err(EFAULT);
+        }
+        if u16::from_le_bytes([b[0], b[1]]) != 16 {
+            return Err(EAFNOSUPPORT);
+        }
+        let pid = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        let groups = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        Ok((pid, groups))
+    }
+
+    fn write_sockaddr_nl(
+        memory: &mut GuestMemory,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        pid: u32,
+        groups: u32,
+    ) -> Result<(), u64> {
+        if addr_ptr == 0 || addrlen_ptr == 0 {
+            return Err(EFAULT);
+        }
+        let cap = read_guest_u64(memory, addrlen_ptr).unwrap_or(0).min(128) as usize;
+        let n = cap.min(12);
+        let mut b = [0u8; 12];
+        b[0..2].copy_from_slice(&16u16.to_le_bytes());
+        b[4..8].copy_from_slice(&pid.to_le_bytes());
+        b[8..12].copy_from_slice(&groups.to_le_bytes());
+        if write_guest(memory, addr_ptr, &b[..n]).is_err() {
+            return Err(EFAULT);
+        }
+        if write_guest(memory, addrlen_ptr, &(12u32).to_le_bytes()).is_err() {
+            return Err(EFAULT);
+        }
+        Ok(())
+    }
+
+    fn nl_attr(buf: &mut Vec<u8>, ty: u16, payload: &[u8]) {
+        let len = (4 + payload.len()) as u16;
+        buf.extend(len.to_le_bytes());
+        buf.extend(ty.to_le_bytes());
+        buf.extend(payload);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    fn nl_msg(ty: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let len = (16 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend(len.to_le_bytes());
+        out.extend(ty.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend(seq.to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // nlmsg_pid = kernel
+        out.extend(payload);
+        out
+    }
+
+    /// Processa uma requisição netlink (NETLINK_ROUTE) e enfileira a resposta
+    /// no rx_pipe do próprio socket: dump de links (lo) e endereços IPv4/IPv6.
+    fn netlink_send(
+        &mut self,
+        fd: u64,
+        data: &[u8],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let id = match self.socket_check(fd) {
+            Ok((id, _, _)) => id,
+            Err(e) => return err(e),
+        };
+        let (rx, proto) = match self.sockets.get(&id) {
+            Some(st) if st.netlink => (st.rx_pipe, st.nl_proto),
+            Some(_) => return err(EINVAL),
+            None => return err(EBADF),
+        };
+        if rx == 0 {
+            return err(ENOTCONN);
+        }
+        let mut replies: Vec<u8> = Vec::new();
+        let mut off = 0usize;
+        while off + 16 <= data.len() {
+            let mlen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            if mlen < 16 || off + mlen > data.len() {
+                break;
+            }
+            let ty = u16::from_le_bytes([data[off + 4], data[off + 5]]);
+            let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
+            let seq = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
+            if proto == 0 && (ty == 18 || ty == 22 || (flags & 0x300) != 0 && ty <= 26) {
+                if ty == 18 {
+                    let mut body = Vec::new();
+                    body.push(0u8); // family AF_UNSPEC
+                    body.push(0u8);
+                    body.extend(772u16.to_le_bytes()); // ARPHRD_LOOPBACK
+                    body.extend(1i32.to_le_bytes()); // ifindex
+                    body.extend(0x49u32.to_le_bytes()); // UP|LOOPBACK|RUNNING
+                    body.extend(0u32.to_le_bytes()); // change
+                    Self::nl_attr(&mut body, 3, b"lo\0"); // IFLA_IFNAME
+                    Self::nl_attr(&mut body, 4, &65536u32.to_le_bytes()); // IFLA_MTU
+                    replies.extend(Self::nl_msg(16, 2, seq, &body)); // RTM_NEWLINK
+                } else if ty == 22 {
+                    let mut body = vec![2u8, 8, 0, 254]; // AF_INET, /8, flags, scope host
+                    body.extend(1u32.to_le_bytes());
+                    Self::nl_attr(&mut body, 1, &[127, 0, 0, 1]); // IFA_ADDRESS
+                    Self::nl_attr(&mut body, 2, &[127, 0, 0, 1]); // IFA_LOCAL
+                    Self::nl_attr(&mut body, 3, b"lo\0");
+                    replies.extend(Self::nl_msg(20, 2, seq, &body)); // RTM_NEWADDR
+                    let mut b6 = vec![10u8, 128, 0, 254]; // AF_INET6, /128, flags, scope host
+                    b6.extend(1u32.to_le_bytes());
+                    let mut ip6 = [0u8; 16];
+                    ip6[15] = 1;
+                    Self::nl_attr(&mut b6, 1, &ip6);
+                    Self::nl_attr(&mut b6, 2, &ip6);
+                    Self::nl_attr(&mut b6, 3, b"lo\0");
+                    replies.extend(Self::nl_msg(20, 2, seq, &b6));
+                }
+                replies.extend(Self::nl_msg(3, 2, seq, &0u32.to_le_bytes()));
+            } else if (ty == 18 || ty == 22) && proto != 0 {
+                // protocolo não roteado: nada
+            } else if flags & 4 != 0 {
+                // NLM_F_ACK genérico: erro 0.
+                let mut body = 4u32.to_le_bytes().to_vec();
+                body.extend_from_slice(&data[off..off + 16]);
+                replies.extend(Self::nl_msg(2, 0, seq, &body));
+            }
+            off += (mlen + 3) & !3;
+        }
+        let need = 4 + replies.len();
+        if !replies.is_empty() && need <= PIPE_CAP {
+            let can = self
+                .pipes
+                .get(&rx)
+                .is_some_and(|p| p.readers > 0 && need <= PIPE_CAP.saturating_sub(p.buf.len()));
+            if can {
+                if let Some(p) = self.pipes.get_mut(&rx) {
+                    p.buf.extend((replies.len() as u32).to_le_bytes());
+                    p.buf.extend(replies.iter().copied());
+                }
+                self.pipe_serve_readers(rx, self.active_pid, memory);
+                self.notify_pollers(memory);
+            }
+        }
+        ok(data.len() as u64)
     }
 
     /// Lê um `sockaddr_in`: `(ip em ordem de host, porta)`.
@@ -4177,6 +4359,10 @@ impl MinimalKernel {
             logdr_stream: false,
             logdr_lids: Vec::new(),
             logdr_pid: None,
+            netlink: false,
+            nl_proto: 0,
+            nl_pid: 0,
+            nl_groups: 0,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -4294,6 +4480,19 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        if self.sockets.get(&id).is_some_and(|s| s.netlink) {
+            let (pid, groups) = match Self::read_sockaddr_nl(memory, addr, addrlen) {
+                Ok(v) => v,
+                Err(e) => return err(e),
+            };
+            if let Some(st) = self.sockets.get_mut(&id) {
+                if pid != 0 {
+                    st.nl_pid = pid;
+                }
+                st.nl_groups = groups;
+            }
+            return ok(0);
+        }
         let is_inet = self.sockets.get(&id).map(|s| s.inet).unwrap_or(false);
         if is_inet {
             let (ip, mut port) = match Self::read_sockaddr_in(memory, addr, addrlen) {
@@ -4606,6 +4805,10 @@ impl MinimalKernel {
                 logdr_stream: false,
                 logdr_lids: Vec::new(),
                 logdr_pid: None,
+                netlink: false,
+                nl_proto: 0,
+                nl_pid: 0,
+                nl_groups: 0,
             },
         );
         if let Some(st) = self.sockets.get_mut(&id) {
@@ -4633,6 +4836,20 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        if self.sockets.get(&id).is_some_and(|s| s.netlink) {
+            return match Self::read_sockaddr_nl(memory, addr, addrlen) {
+                Ok((pid, groups)) => {
+                    if let Some(st) = self.sockets.get_mut(&id) {
+                        if pid != 0 {
+                            st.nl_pid = pid;
+                        }
+                        st.nl_groups = groups;
+                    }
+                    ok(0)
+                }
+                Err(e) => err(e),
+            };
+        }
         let is_inet = self.sockets.get(&id).map(|s| s.inet).unwrap_or(false);
         if is_inet {
             return match Self::read_sockaddr_in(memory, addr, addrlen) {
@@ -4750,6 +4967,10 @@ impl MinimalKernel {
                 logdr_stream: false,
                 logdr_lids: Vec::new(),
                 logdr_pid: None,
+                netlink: false,
+                nl_proto: 0,
+                nl_pid: 0,
+                nl_groups: 0,
             },
         );
         {
@@ -4777,6 +4998,16 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        if let Some((pid, groups)) = self
+            .sockets
+            .get(&id)
+            .and_then(|st| st.netlink.then_some((st.nl_pid, st.nl_groups)))
+        {
+            return match Self::write_sockaddr_nl(memory, addr_ptr, addrlen_ptr, pid, groups) {
+                Ok(()) => ok(0),
+                Err(e) => err(e),
+            };
+        }
         let inet_info = self
             .sockets
             .get(&id)
@@ -4900,7 +5131,7 @@ impl MinimalKernel {
             self.pipe_close_end(st.tx_pipe, true);
         }
         if st.rx_owned && st.rx_pipe != 0 {
-            if st.logdr_client {
+            if st.logdr_client || st.netlink {
                 if let Some(p) = self.pipes.get_mut(&st.rx_pipe) {
                     p.writers = 0;
                 }
@@ -4978,6 +5209,9 @@ impl MinimalKernel {
             let n = data.len() as u64;
             self.serve_logdr(id, rx, &data);
             return ok(n);
+        }
+        if st.netlink {
+            return self.netlink_send(fd, &data, memory);
         }
         let (tx, write_closed) = (st.tx_pipe, st.write_closed);
         if write_closed {
@@ -5308,7 +5542,7 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (fd, buf, len) = (a[0], a[1], a[2]);
-        let (_, datagram, _nonblock) = match self.socket_check(fd) {
+        let (sid, datagram, _nonblock) = match self.socket_check(fd) {
             Ok(v) => v,
             Err(e) => return err(e),
         };
@@ -5316,6 +5550,9 @@ impl MinimalKernel {
         let mut data = vec![0u8; len];
         if len > 0 && read_guest(memory, buf, &mut data).is_err() {
             return err(EFAULT);
+        }
+        if self.sockets.get(&sid).is_some_and(|s| s.netlink) {
+            return self.netlink_send(fd, &data, memory);
         }
         if datagram && a[4] != 0 {
             let is_inet = self
@@ -5353,6 +5590,19 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        if self.sockets.get(&sid).is_some_and(|s| s.netlink) {
+            let d = self.socket_read(thread_id, fd, buf, len, memory);
+            if let SyscallDisposition::Complete { return_value } = &d {
+                if (*return_value as i64) >= 0
+                    && a[4] != 0
+                    && a[5] != 0
+                    && Self::write_sockaddr_nl(memory, a[4], a[5], 0, 0).is_err()
+                {
+                    return err(EFAULT);
+                }
+            }
+            return d;
+        }
         let inet_rx = if sdatagram {
             self.sockets
                 .get(&sid)
