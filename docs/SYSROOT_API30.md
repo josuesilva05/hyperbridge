@@ -178,6 +178,18 @@ waiter bloquear no futex do condvar), fase 2 `pthread_cond_broadcast` com 2
 waiters; o retorno do `cond_wait` re-adquire o `pthread_mutex`. Saída
 `"cond ok\n"`, exit 20 (~447 fatias, `unsupported: []`).
 
+Décimo segundo teste (`cxx_probe_aarch64.elf`, C++ linkado contra `libc++.so`):
+**exceções C++** — `throw`/`catch` de `int`, `double` e objeto (`Boom`),
+unwind por 3 frames com destrutores de locais (`Tracker`) rodando na ordem
+interna→externa, `throw;` (rethrow) e cópia/destruição do objeto lançado.
+Usa o unwinder LLVM embutido na `libc.so` (`_Unwind_RaiseException`/`*@LIBC_R`)
+e o `__gxx_personality_v0`/`__cxa_throw` da `libc++.so`. Saída `"cxx ok\n"`,
+exit 21 (~345 fatias, `unsupported: []`). **Lição**: o `ld.lld` (ao contrário
+do `ld.bfd`) não gera `PT_GNU_EH_FRAME` por padrão — é preciso linkar com
+`--eh-frame-hdr`, senão o unwinder não acha as FDEs do executável e a exceção
+termina como “uncaught exception”. (O `ld.lld` só passou a emitir o header por
+padrão em versões mais novas.)
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
