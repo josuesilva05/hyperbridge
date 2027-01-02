@@ -495,6 +495,28 @@ absoluto de 20 ms→`ETIMEDOUT`, e morte do dono via robust list
 palavra já da main→`"pi ok\n"`, exit 37 (~523 fatias, `unsupported: []`).
 +1 teste unitário no kernel.
 
+Vigésimo nono teste (`inet_probe_aarch64.elf`): **AF_INET loopback em
+memória** — `socket(AF_INET, SOCK_STREAM|SOCK_DGRAM, IPPROTO_TCP|UDP)`,
+`bind` (porta 0 → efêmera a partir de 49152, só `127.0.0.1`/`0.0.0.0`),
+`listen`/`connect`/`accept` TCP reusando o modelo de canais do AF_UNIX
+(backlog, `pending`, `accept` bloqueante), UDP com `sendto`/`recvfrom`
+(frame `[len][payload]`, remetente registrado por canal rx em
+`udp_senders` e devolvido no `sockaddr_in` do `recvfrom`), `connect` UDP
+(autobind efêmero no primeiro envio/connect), `getsockname`/`getpeername`
+com `sockaddr_in` (porta em ordem de rede; `SO_DOMAIN` no `getsockopt`
+devolve o domínio real — o wrapper de netd do bionic consulta isso antes do
+`connect`). Erros: bind duplicado → `EADDRINUSE`, IP não-local no bind →
+`EADDRNOTAVAIL`, connect sem listener → `ECONNREFUSED`, `AF_INET6` →
+`EAFNOSUPPORT`. O probe cobre TCP completo (bind porta 0 → `getsockname`
+> 0, `getpeername`, `accept` com endereço do cliente, troca bidirecional,
+recusa após fechar o listener), UDP (bind+`getsockname`, bind duplicado,
+`sendto`/`recvfrom` com remetente `127.0.0.1:porta_efêmera` conferido,
+`connect`+`sendto` sem endereço) e os erros → `"inet ok\n"`, exit 38 (~432
+fatias, `unsupported: []`). +1 teste unitário no kernel. **Lições**: porta
+em `sockaddr_in` é big-endian na leitura e na escrita; e o `connect` do
+bionic (via libnetd_client) chama `getsockopt(SO_DOMAIN=39)` antes — com o
+domínio errado (1 p/ um socket INET), o wrapper se comportava mal.
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

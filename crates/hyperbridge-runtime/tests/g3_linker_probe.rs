@@ -1287,6 +1287,40 @@ fn pi_probe_exercises_futex_pi_and_robust_owner_death() {
 }
 
 #[test]
+fn inet_probe_exercises_tcp_and_udp_loopback() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // AF_INET loopback: TCP bind(porta 0)/listen/connect/accept + troca de
+    // dados; UDP bind/sendto/recvfrom com remetente + connect; erros.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/inet_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 38
+        }),
+        "inet probe deveria sair com 38 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"inet ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

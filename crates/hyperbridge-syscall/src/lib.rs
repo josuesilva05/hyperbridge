@@ -143,6 +143,8 @@ pub const EMSGSIZE: u64 = 90;
 pub const EAFNOSUPPORT: u64 = 97;
 pub const EPROTONOSUPPORT: u64 = 93;
 pub const EADDRINUSE: u64 = 98;
+pub const EADDRNOTAVAIL: u64 = 99;
+pub const EHOSTUNREACH: u64 = 113;
 pub const ENOTCONN: u64 = 107;
 pub const ECONNREFUSED: u64 = 111;
 pub const EDESTADDRREQ: u64 = 89;
@@ -360,6 +362,12 @@ struct SocketState {
     pending: VecDeque<u64>,
     /// Tids lógicos bloqueados em `accept`.
     accept_waiters: Vec<u64>,
+    /// Socket criado com `socket(AF_INET, ...)`.
+    inet: bool,
+    /// Endereço `(ip, porta)` vinculado (AF_INET; ip em ordem de host).
+    inet_bound: Option<(u32, u16)>,
+    /// Peer AF_INET conectado (UDP: destino do connect; TCP: extremo aceito).
+    inet_peer: Option<(u32, u16)>,
 }
 
 /// `accept` bloqueado: o que fazer quando uma conexão chega.
@@ -771,6 +779,11 @@ pub struct MinimalKernel {
     next_socket_id: u64,
     /// Bindings AF_UNIX: caminho (pathname ou "\0"+abstrato) -> id do socket.
     unix_bindings: BTreeMap<String, u64>,
+    /// Bindings AF_INET: (ip, porta) -> id do socket.
+    inet_bindings: BTreeMap<(u32, u16), u64>,
+    /// Remetentes UDP por canal rx (para preencher o endereço no recvfrom).
+    udp_senders: BTreeMap<u64, VecDeque<(u32, u16)>>,
+    next_ephemeral_port: u16,
     /// `accept` bloqueados, por tid lógico.
     pending_accept_ops: BTreeMap<u64, PendingAccept>,
     /// Nome de thread (`prctl(PR_SET_NAME)`), por tid lógico; padrão "probe".
@@ -951,6 +964,9 @@ impl MinimalKernel {
             sockets: BTreeMap::new(),
             next_socket_id: 1,
             unix_bindings: BTreeMap::new(),
+            inet_bindings: BTreeMap::new(),
+            udp_senders: BTreeMap::new(),
+            next_ephemeral_port: 49152,
             pending_accept_ops: BTreeMap::new(),
             thread_names: BTreeMap::new(),
             ancillary: BTreeMap::new(),
@@ -2032,6 +2048,20 @@ impl MinimalKernel {
         }
         let len = data.len();
         if datagram && name_ptr != 0 {
+            let fam = {
+                let mut fb = [0u8; 2];
+                if read_guest(memory, untag(name_ptr), &mut fb).is_ok() {
+                    u16::from_le_bytes(fb)
+                } else {
+                    1
+                }
+            };
+            if fam == 2 {
+                return match Self::read_sockaddr_in(memory, name_ptr, namelen) {
+                    Ok(dest) => self.inet_sendto_key(fd, dest, &data, memory),
+                    Err(e) => err(e),
+                };
+            }
             match Self::read_sockaddr_key(memory, name_ptr, namelen) {
                 Ok(Some(key)) => {
                     let Some(&tid) = self.unix_bindings.get(&key) else {
@@ -2279,7 +2309,7 @@ impl MinimalKernel {
     /// SOCK_DGRAM(2), com SOCK_NONBLOCK/SOCK_CLOEXEC. Cada endpoint usa dois
     /// canais internos (rx/tx) — o mesmo modelo de bloqueio e readiness dos
     /// pipes (poll/epoll enxergam o socket).
-    fn blank_socket(&mut self, datagram: bool, nonblock: bool) -> (u64, u64) {
+    fn blank_socket(&mut self, datagram: bool, nonblock: bool, inet: bool) -> (u64, u64) {
         let id = self.next_socket_id;
         self.next_socket_id += 1;
         self.sockets.insert(
@@ -2298,6 +2328,9 @@ impl MinimalKernel {
                 backlog: 0,
                 pending: VecDeque::new(),
                 accept_waiters: Vec::new(),
+                inet,
+                inet_bound: None,
+                inet_peer: None,
             },
         );
         let fd = self.next_fd;
@@ -2311,18 +2344,121 @@ impl MinimalKernel {
     /// com SOCK_NONBLOCK/SOCK_CLOEXEC. Socket inicialmente não conectado.
     fn socket_syscall(&mut self, a: [u64; 6]) -> SyscallDisposition {
         let (domain, ty, proto) = (a[0], a[1], a[2]);
-        if domain != 1 {
-            return err(EAFNOSUPPORT);
-        }
         let base = ty & 0xFF;
         if base != 1 && base != 2 {
             return err(EINVAL);
         }
-        if proto != 0 {
-            return err(EPROTONOSUPPORT);
+        match domain {
+            1 => {
+                if proto != 0 {
+                    return err(EPROTONOSUPPORT);
+                }
+                let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0, false);
+                ok(fd)
+            }
+            2 => {
+                let ok_proto = (base == 1 && (proto == 0 || proto == 6))
+                    || (base == 2 && (proto == 0 || proto == 17));
+                if !ok_proto {
+                    return err(EPROTONOSUPPORT);
+                }
+                let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0, true);
+                ok(fd)
+            }
+            _ => err(EAFNOSUPPORT),
         }
-        let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0);
-        ok(fd)
+    }
+
+    /// Lê um `sockaddr_in`: `(ip em ordem de host, porta)`.
+    fn read_sockaddr_in(memory: &GuestMemory, addr: u64, addrlen: u64) -> Result<(u32, u16), u64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        if (addrlen as usize) < 8 {
+            return Err(EINVAL);
+        }
+        let mut b = [0u8; 8];
+        if read_guest(memory, untag(addr), &mut b).is_err() {
+            return Err(EFAULT);
+        }
+        let fam = u16::from_le_bytes([b[0], b[1]]);
+        if fam != 2 {
+            return Err(EAFNOSUPPORT);
+        }
+        let port = u16::from_be_bytes([b[2], b[3]]); // ordem de rede
+        let ip = ((b[4] as u32) << 24) | ((b[5] as u32) << 16) | ((b[6] as u32) << 8) | b[7] as u32;
+        Ok((ip, port))
+    }
+
+    /// Escreve `sockaddr_in` (respeitando/atualizando `*addrlen`).
+    fn write_sockaddr_in(
+        memory: &mut GuestMemory,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        ip: u32,
+        port: u16,
+    ) -> Result<(), u64> {
+        let mut lb = [0u8; 4];
+        if read_guest(memory, untag(addrlen_ptr), &mut lb).is_err() {
+            return Err(EFAULT);
+        }
+        let cap = u32::from_le_bytes(lb) as usize;
+        let mut buf = [0u8; 16];
+        buf[0..2].copy_from_slice(&2u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&port.to_be_bytes());
+        buf[4..8].copy_from_slice(&ip.to_be_bytes());
+        let n = cap.min(16);
+        if n > 0 && write_guest(memory, untag(addr_ptr), &buf[..n]).is_err() {
+            return Err(EFAULT);
+        }
+        if write_guest(memory, untag(addrlen_ptr), &16u32.to_le_bytes()).is_err() {
+            return Err(EFAULT);
+        }
+        Ok(())
+    }
+
+    /// Socket AF_INET vinculado a `(ip, porta)` (exato ou wildcard 0.0.0.0).
+    fn find_inet_target(&self, ip: u32, port: u16) -> Option<u64> {
+        if let Some(id) = self.inet_bindings.get(&(ip, port)) {
+            return Some(*id);
+        }
+        self.inet_bindings.get(&(0, port)).copied()
+    }
+
+    /// Próxima porta efêmera livre (autobind de UDP/TCP cliente).
+    fn alloc_ephemeral(&mut self) -> u16 {
+        loop {
+            let p = self.next_ephemeral_port;
+            self.next_ephemeral_port = self.next_ephemeral_port.wrapping_add(1).max(49152);
+            if self.find_inet_target(0x7F00_0001, p).is_none() {
+                return p;
+            }
+        }
+    }
+
+    /// Autobind efêmero para socket AF_INET (UDP no 1º envio/connect, TCP no
+    /// connect): registra `(0.0.0.0, porta)` e cria o canal rx se dgram.
+    /// Devolve o endereço remetente `(127.0.0.1, porta)`.
+    fn inet_autobind(&mut self, id: u64) -> (u32, u16) {
+        let (bound, datagram, rx) = match self.sockets.get(&id) {
+            Some(st) => (st.inet_bound, st.datagram, st.rx_pipe),
+            None => return (0x7F00_0001, 0),
+        };
+        if let Some((ip, port)) = bound {
+            return (if ip == 0 { 0x7F00_0001 } else { ip }, port);
+        }
+        let port = self.alloc_ephemeral();
+        let need_rx = datagram && rx == 0;
+        let new_rx = if need_rx { self.new_channel() } else { 0 };
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.inet_bound = Some((0, port));
+            if need_rx {
+                st.rx_pipe = new_rx;
+                st.rx_owned = true;
+            }
+        }
+        self.inet_bindings.insert((0, port), id);
+        (0x7F00_0001, port)
     }
 
     /// `socketpair(domain, type, protocol, sv)`: AF_UNIX, SOCK_STREAM(1) ou
@@ -2363,6 +2499,9 @@ impl MinimalKernel {
             backlog: 0,
             pending: VecDeque::new(),
             accept_waiters: Vec::new(),
+            inet: false,
+            inet_bound: None,
+            inet_peer: None,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -2475,6 +2614,45 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        let is_inet = self.sockets.get(&id).map(|s| s.inet).unwrap_or(false);
+        if is_inet {
+            let (ip, mut port) = match Self::read_sockaddr_in(memory, addr, addrlen) {
+                Ok(v) => v,
+                Err(e) => return err(e),
+            };
+            const LOOPBACK: u32 = 0x7F00_0001;
+            if ip != 0 && ip != LOOPBACK {
+                return err(EADDRNOTAVAIL);
+            }
+            if port == 0 {
+                port = self.alloc_ephemeral();
+            }
+            let taken = self.inet_bindings.contains_key(&(ip, port))
+                || (ip == 0 && self.inet_bindings.keys().any(|&(_, p)| p == port))
+                || self.inet_bindings.contains_key(&(0, port));
+            if taken {
+                return err(EADDRINUSE);
+            }
+            let need_rx = {
+                let Some(st) = self.sockets.get(&id) else {
+                    return err(EBADF);
+                };
+                if st.inet_bound.is_some() || st.bound_path.is_some() {
+                    return err(EINVAL);
+                }
+                datagram && st.rx_pipe == 0
+            };
+            let rx = if need_rx { self.new_channel() } else { 0 };
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.inet_bound = Some((ip, port));
+                if need_rx {
+                    st.rx_pipe = rx;
+                    st.rx_owned = true;
+                }
+            }
+            self.inet_bindings.insert((ip, port), id);
+            return ok(0);
+        }
         let key = match Self::read_sockaddr_key(memory, addr, addrlen) {
             Ok(Some(k)) => k,
             Ok(None) => format!("\0auto-{id}"),
@@ -2517,7 +2695,7 @@ impl MinimalKernel {
         let Some(st) = self.sockets.get_mut(&id) else {
             return err(EBADF);
         };
-        if st.bound_path.is_none() {
+        if st.bound_path.is_none() && st.inet_bound.is_none() {
             return err(EINVAL);
         }
         st.listening = true;
@@ -2562,7 +2740,7 @@ impl MinimalKernel {
             };
             self.files.insert(fd, OpenFile::socket(sid, status));
             if op.addr_ptr != 0 && op.addrlen_ptr != 0 {
-                let _ = Self::write_sockaddr_un(memory, op.addr_ptr, op.addrlen_ptr, "");
+                self.write_accept_addr(sid, op.addr_ptr, op.addrlen_ptr, memory);
             }
             self.wake_with_x0(logical, fd as i64);
         }
@@ -2600,7 +2778,7 @@ impl MinimalKernel {
             };
             self.files.insert(new_fd, OpenFile::socket(sid, status));
             if addr_ptr != 0 && addrlen_ptr != 0 {
-                let _ = Self::write_sockaddr_un(memory, addr_ptr, addrlen_ptr, "");
+                self.write_accept_addr(sid, addr_ptr, addrlen_ptr, memory);
             }
             self.notify_pollers(memory);
             return ok(new_fd);
@@ -2625,6 +2803,134 @@ impl MinimalKernel {
         }
     }
 
+    /// Escreve o endereço do peer no buffer de `accept` (AF_INET ou AF_UNIX).
+    fn write_accept_addr(
+        &mut self,
+        sid: u64,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        memory: &mut GuestMemory,
+    ) {
+        let info = self.sockets.get(&sid).map(|st| (st.inet, st.inet_peer));
+        match info {
+            Some((true, Some((ip, port)))) => {
+                let _ = Self::write_sockaddr_in(memory, addr_ptr, addrlen_ptr, ip, port);
+            }
+            Some((true, None)) => {
+                let _ = Self::write_sockaddr_in(memory, addr_ptr, addrlen_ptr, 0x7F00_0001, 0);
+            }
+            _ => {
+                let _ = Self::write_sockaddr_un(memory, addr_ptr, addrlen_ptr, "");
+            }
+        }
+    }
+
+    /// `connect` para AF_INET: STREAM enfileira endpoint no listener;
+    /// DGRAM define o peer (autobind efêmero).
+    fn connect_inet(
+        &mut self,
+        id: u64,
+        datagram: bool,
+        ip_port: (u32, u16),
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        const LOOPBACK: u32 = 0x7F00_0001;
+        let (ip, port) = ip_port;
+        if datagram {
+            let need_rx = self
+                .sockets
+                .get(&id)
+                .map(|s| s.rx_pipe == 0)
+                .unwrap_or(false);
+            let rx = if need_rx { self.new_channel() } else { 0 };
+            if let Some(st) = self.sockets.get_mut(&id) {
+                if need_rx {
+                    st.rx_pipe = rx;
+                    st.rx_owned = true;
+                }
+                st.tx_pipe = 0;
+                st.tx_owned = false;
+                st.inet_peer = Some((ip, port));
+                st.write_closed = false;
+            }
+            // tx efetivo do dgram conectado é resolvido no envio via peer.
+            return ok(0);
+        }
+        if ip != 0 && ip != LOOPBACK {
+            return err(EHOSTUNREACH);
+        }
+        let Some(target_id) = self.find_inet_target(ip, port) else {
+            return err(ECONNREFUSED);
+        };
+        let (t_dgram, t_listening, t_pending, t_backlog, t_bound) =
+            match self.sockets.get(&target_id) {
+                Some(st) => (
+                    st.datagram,
+                    st.listening,
+                    st.pending.len(),
+                    st.backlog,
+                    st.inet_bound,
+                ),
+                None => return err(ECONNREFUSED),
+            };
+        if t_dgram || !t_listening {
+            return err(ECONNREFUSED);
+        }
+        if t_pending >= t_backlog {
+            return err(ECONNREFUSED);
+        }
+        if self
+            .sockets
+            .get(&id)
+            .map(|s| s.rx_pipe != 0)
+            .unwrap_or(false)
+        {
+            return err(EISCONN);
+        }
+        let client_addr = self.inet_autobind(id);
+        let listener_addr = t_bound.unwrap_or((ip, port));
+        let p_cs = self.new_channel();
+        let p_sc = self.new_channel();
+        let sid = self.next_socket_id;
+        self.next_socket_id += 1;
+        self.sockets.insert(
+            sid,
+            SocketState {
+                rx_pipe: p_cs,
+                tx_pipe: p_sc,
+                rx_owned: true,
+                tx_owned: true,
+                datagram: false,
+                refs: 1,
+                read_closed: false,
+                write_closed: false,
+                bound_path: None,
+                listening: false,
+                backlog: 0,
+                pending: VecDeque::new(),
+                accept_waiters: Vec::new(),
+                inet: true,
+                inet_bound: Some(listener_addr),
+                inet_peer: Some(client_addr),
+            },
+        );
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.rx_pipe = p_sc;
+            st.tx_pipe = p_cs;
+            st.rx_owned = true;
+            st.tx_owned = true;
+            st.read_closed = false;
+            st.write_closed = false;
+            st.inet_peer = Some((if ip == 0 { LOOPBACK } else { ip }, port));
+        }
+        if let Some(lst) = self.sockets.get_mut(&target_id) {
+            lst.pending.push_back(sid);
+        }
+        self.serve_accept(target_id, memory);
+        self.notify_pollers(memory);
+        ok(0)
+    }
+
     /// `connect(fd, addr, addrlen)`: stream → enfileira endpoint no listener
     /// (acordando `accept`); dgram → define o peer (tx aponta p/ o rx do alvo).
     fn connect(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
@@ -2633,6 +2939,13 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        let is_inet = self.sockets.get(&id).map(|s| s.inet).unwrap_or(false);
+        if is_inet {
+            return match Self::read_sockaddr_in(memory, addr, addrlen) {
+                Ok(ip_port) => self.connect_inet(id, datagram, ip_port, memory),
+                Err(e) => err(e),
+            };
+        }
         let key = match Self::read_sockaddr_key(memory, addr, addrlen) {
             Ok(Some(k)) => k,
             Ok(None) => return err(EINVAL),
@@ -2708,6 +3021,9 @@ impl MinimalKernel {
                 backlog: 0,
                 pending: VecDeque::new(),
                 accept_waiters: Vec::new(),
+                inet: false,
+                inet_bound: None,
+                inet_peer: None,
             },
         );
         {
@@ -2735,6 +3051,21 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        let inet_info = self
+            .sockets
+            .get(&id)
+            .map(|st| (st.inet, st.inet_bound))
+            .unwrap_or((false, None));
+        if inet_info.0 {
+            if addr_ptr == 0 || addrlen_ptr == 0 {
+                return err(EFAULT);
+            }
+            let (ip, port) = inet_info.1.unwrap_or((0, 0));
+            return match Self::write_sockaddr_in(memory, addr_ptr, addrlen_ptr, ip, port) {
+                Ok(()) => ok(0),
+                Err(e) => err(e),
+            };
+        }
         let key = self
             .sockets
             .get(&id)
@@ -2755,6 +3086,23 @@ impl MinimalKernel {
             Ok(v) => v,
             Err(e) => return err(e),
         };
+        let inet_info = self
+            .sockets
+            .get(&id)
+            .map(|st| (st.inet, st.inet_peer))
+            .unwrap_or((false, None));
+        if inet_info.0 {
+            let Some((ip, port)) = inet_info.1 else {
+                return err(ENOTCONN);
+            };
+            if addr_ptr == 0 || addrlen_ptr == 0 {
+                return err(EFAULT);
+            }
+            return match Self::write_sockaddr_in(memory, addr_ptr, addrlen_ptr, ip, port) {
+                Ok(()) => ok(0),
+                Err(e) => err(e),
+            };
+        }
         let connected = self
             .sockets
             .get(&id)
@@ -2802,6 +3150,8 @@ impl MinimalKernel {
         }
         let st = self.sockets.remove(&id).unwrap();
         self.unix_bindings.retain(|_, v| *v != id);
+        self.inet_bindings.retain(|_, v| *v != id);
+        self.udp_senders.remove(&st.rx_pipe);
         // Acorda accepts bloqueados deste listener com EBADF.
         if st.listening {
             for logical in &st.accept_waiters {
@@ -2889,6 +3239,23 @@ impl MinimalKernel {
         if write_closed {
             return err(EPIPE);
         }
+        // Dgram AF_INET conectado: o destino é o peer; resolve o rx dele.
+        let tx = if tx == 0 && datagram && st.inet {
+            match st.inet_peer {
+                Some((ip, port)) => match self.find_inet_target(ip, port) {
+                    Some(tid) => self
+                        .sockets
+                        .get(&tid)
+                        .map(|t| t.rx_pipe)
+                        .filter(|&r| r != 0)
+                        .unwrap_or(0),
+                    None => 0,
+                },
+                None => 0,
+            }
+        } else {
+            tx
+        };
         if tx == 0 {
             return err(if datagram { EDESTADDRREQ } else { ENOTCONN });
         }
@@ -2897,6 +3264,12 @@ impl MinimalKernel {
             if data.len() + 4 > PIPE_CAP {
                 return err(EMSGSIZE);
             }
+            let is_inet = self.sockets.get(&id).map(|s| s.inet).unwrap_or(false);
+            let sender = if is_inet {
+                Some(self.inet_autobind(id))
+            } else {
+                None
+            };
             let Some(p) = self.pipes.get_mut(&tx) else {
                 return err(EPIPE);
             };
@@ -2914,10 +3287,66 @@ impl MinimalKernel {
             for &b in &data {
                 p.buf.push_back(b);
             }
+            if let Some(sender) = sender {
+                self.udp_senders.entry(tx).or_default().push_back(sender);
+            }
             self.pipe_serve_readers(tx, memory);
             return ok(data.len() as u64);
         }
         self.pipe_write_pipe(thread_id, tx, nonblock, data, memory)
+    }
+
+    /// Entrega um datagrama UDP ao socket vinculado a `(ip, porta)`.
+    fn inet_sendto_key(
+        &mut self,
+        fd: u64,
+        dest: (u32, u16),
+        data: &[u8],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let sender = {
+            let (id, _, _) = match self.socket_check(fd) {
+                Ok(v) => v,
+                Err(e) => return err(e),
+            };
+            self.inet_autobind(id)
+        };
+        if data.len() + 4 > PIPE_CAP {
+            return err(EMSGSIZE);
+        }
+        let (ip, port) = dest;
+        if ip != 0 && ip != 0x7F00_0001 {
+            return err(EHOSTUNREACH);
+        }
+        let Some(tid) = self.find_inet_target(ip, port) else {
+            return err(ECONNREFUSED);
+        };
+        let Some(tst) = self.sockets.get(&tid) else {
+            return err(ECONNREFUSED);
+        };
+        if !tst.datagram || tst.rx_pipe == 0 {
+            return err(ECONNREFUSED);
+        }
+        let rx = tst.rx_pipe;
+        let Some(p) = self.pipes.get_mut(&rx) else {
+            return err(ECONNREFUSED);
+        };
+        if p.readers == 0 {
+            return err(ECONNREFUSED);
+        }
+        if data.len() + 4 > PIPE_CAP.saturating_sub(p.buf.len()) {
+            return err(EAGAIN);
+        }
+        for b in (data.len() as u32).to_le_bytes() {
+            p.buf.push_back(b);
+        }
+        for &b in data {
+            p.buf.push_back(b);
+        }
+        self.udp_senders.entry(rx).or_default().push_back(sender);
+        self.pipe_serve_readers(rx, memory);
+        self.notify_pollers(memory);
+        ok(data.len() as u64)
     }
 
     /// Entrega um datagrama ao socket dgram vinculado a `key`.
@@ -2982,6 +3411,18 @@ impl MinimalKernel {
             return err(EFAULT);
         }
         if datagram && a[4] != 0 {
+            let is_inet = self
+                .sockets
+                .get(&self.socket_check(fd).map(|v| v.0).unwrap_or(0))
+                .map(|s| s.inet)
+                .unwrap_or(false);
+            if is_inet {
+                let dest = match Self::read_sockaddr_in(memory, a[4], a[5]) {
+                    Ok(v) => v,
+                    Err(e) => return err(e),
+                };
+                return self.inet_sendto_key(fd, dest, &data, memory);
+            }
             match Self::read_sockaddr_key(memory, a[4], a[5]) {
                 Ok(Some(key)) => return self.dgram_send_key(fd, &key, &data, memory),
                 Ok(None) => {}
@@ -3001,10 +3442,35 @@ impl MinimalKernel {
         if let Err(e) = self.socket_check(fd) {
             return err(e);
         }
-        if a[4] != 0 && a[5] != 0 {
+        let (sid, sdatagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let inet_rx = if sdatagram {
+            self.sockets
+                .get(&sid)
+                .and_then(|st| if st.inet { Some(st.rx_pipe) } else { None })
+        } else {
+            None
+        };
+        let sender =
+            inet_rx.and_then(|rx| self.udp_senders.get(&rx).and_then(|q| q.front().copied()));
+        let d = self.socket_read(thread_id, fd, buf, len, memory);
+        if let (Some((ip, port)), SyscallDisposition::Complete { return_value }) = (sender, &d) {
+            if (*return_value as i64) >= 0 && a[4] != 0 && a[5] != 0 {
+                if let Some(rx) = inet_rx {
+                    if let Some(q) = self.udp_senders.get_mut(&rx) {
+                        q.pop_front();
+                    }
+                }
+                if Self::write_sockaddr_in(memory, a[4], a[5], ip, port).is_err() {
+                    return err(EFAULT);
+                }
+            }
+        } else if a[4] != 0 && a[5] != 0 {
             let _ = write_guest(memory, a[5], &0u32.to_le_bytes());
         }
-        self.socket_read(thread_id, fd, buf, len, memory)
+        d
     }
 
     fn shutdown(&mut self, fd: u64, how: u64, memory: &mut GuestMemory) -> SyscallDisposition {
@@ -3046,13 +3512,14 @@ impl MinimalKernel {
 
     fn getsockopt(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
         let (fd, level, optname, optval, optlen_ptr) = (a[0], a[1], a[2], a[3], a[4]);
-        let (_, datagram, _) = match self.socket_check(fd) {
+        let (id, datagram, _) = match self.socket_check(fd) {
             Ok(v) => v,
             Err(e) => return err(e),
         };
         if level != 1 || optval == 0 || optlen_ptr == 0 {
             return ok(0);
         }
+        let is_inet = self.sockets.get(&id).map(|st| st.inet).unwrap_or(false);
         let value: i32 = match optname {
             3 => {
                 if datagram {
@@ -3061,8 +3528,14 @@ impl MinimalKernel {
                     1
                 }
             }
-            39 => 1, // SO_DOMAIN = AF_UNIX
-            _ => 0,  // SO_ERROR, SO_ACCEPTCONN, SO_PROTOCOL, ...
+            39 => {
+                if is_inet {
+                    2 // SO_DOMAIN = AF_INET
+                } else {
+                    1 // SO_DOMAIN = AF_UNIX
+                }
+            }
+            _ => 0, // SO_ERROR, SO_ACCEPTCONN, SO_PROTOCOL, ...
         };
         let mut lb = [0u8; 4];
         if read_guest(memory, optlen_ptr, &mut lb).is_err() {
@@ -7630,5 +8103,78 @@ mod tests {
             -(EOWNERDEAD as i64)
         );
         assert_eq!(mem.read_u32(entry + 8).unwrap(), 1000);
+    }
+    #[test]
+    fn inet_stream_and_udp_loopback_bind_connect_accept() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // sockaddr_in em 0x1000: familia 2, porta BE, ip BE.
+        let put_in = |mem: &mut GuestMemory, at: u64, ip: u32, port: u16| {
+            let mut b = [0u8; 16];
+            b[0..2].copy_from_slice(&2u16.to_le_bytes());
+            b[2..4].copy_from_slice(&port.to_be_bytes());
+            b[4..8].copy_from_slice(&ip.to_be_bytes());
+            mem.write_bytes(at, &b).unwrap();
+        };
+        // socket(AF_INET, SOCK_STREAM, 6) -> fd 3; bind 127.0.0.1:0; listen.
+        let req = SyscallRequest::new(NR_SOCKET, [2, 1, 6, 0, 0, 0]);
+        let srv = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        put_in(&mut mem, 0x1000, 0x7F00_0001, 0);
+        let req = SyscallRequest::new(NR_BIND, [srv, 0x1000, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_LISTEN, [srv, 4, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1020, &16u32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_GETSOCKNAME, [srv, 0x1040, 0x1020, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut sb = [0u8; 16];
+        mem.read_bytes(0x1040, &mut sb).unwrap();
+        let sport = u16::from_be_bytes([sb[2], sb[3]]);
+        assert!(sport >= 49152);
+        assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
+        // cliente connect; accept bloqueante nao necessario (backlog).
+        let req = SyscallRequest::new(NR_SOCKET, [2, 1, 6, 0, 0, 0]);
+        let cli = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        put_in(&mut mem, 0x1000, 0x7F00_0001, sport);
+        let req = SyscallRequest::new(NR_CONNECT, [cli, 0x1000, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_ACCEPT, [srv, 0, 0, 0, 0, 0]);
+        let acc = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(acc >= 5);
+        mem.write_bytes(0x1100, b"hi").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [cli, 0x1100, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_READ, [acc, 0x1110, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        // bind duplicado (mesma porta) -> EADDRINUSE; connect sem listener -> ECONNREFUSED.
+        let req = SyscallRequest::new(NR_SOCKET, [2, 2, 17, 0, 0, 0]);
+        let u = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_BIND, [u, 0x1000, 16, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EADDRINUSE as i64)
+        );
+        // UDP: u autobind no sendto; srv2 bound recebe com remetente.
+        let req = SyscallRequest::new(NR_SOCKET, [2, 2, 17, 0, 0, 0]);
+        let u2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        put_in(&mut mem, 0x1000, 0x7F00_0001, 0);
+        let req = SyscallRequest::new(NR_BIND, [u2, 0x1000, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1020, &16u32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_GETSOCKNAME, [u2, 0x1040, 0x1020, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.read_bytes(0x1040, &mut sb).unwrap();
+        let uport = u16::from_be_bytes([sb[2], sb[3]]);
+        put_in(&mut mem, 0x1000, 0x7F00_0001, uport);
+        mem.write_bytes(0x1100, b"xy").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [u, 0x1100, 2, 0, 0x1000, 16]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        mem.write_bytes(0x1020, &16u32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RECVFROM, [u2, 0x1120, 8, 0, 0x1060, 0x1020]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        mem.read_bytes(0x1060, &mut sb).unwrap();
+        assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
+        let sport2 = u16::from_be_bytes([sb[2], sb[3]]);
+        assert!(sport2 >= 49152 && sport2 != uport);
     }
 }
