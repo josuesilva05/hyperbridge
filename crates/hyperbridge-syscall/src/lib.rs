@@ -5984,6 +5984,102 @@ impl MinimalKernel {
 
     /// `sendfile(out_fd, in_fd, offset, count)`: copia de arquivo/memfd/zero
     /// para arquivo/memfd/pipe/socket/console, respeitando offset opcional.
+    /// `vmsplice(fd, iov, nr_segs, flags)`: transfere entre iovecs do guest
+    /// e uma ponta de pipe (escrita: iovecs → pipe; leitura: pipe → iovecs).
+    fn vmsplice(&mut self, fd: u64, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (iov_ptr, nr_segs, flags) = (a[1], a[2], a[3]);
+        if flags & !0x7 != 0 {
+            return err(EINVAL);
+        }
+        let pipe = match self.files.get(&fd).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => (*pipe_id, *write),
+            _ => return err(EBADF),
+        };
+        let (pipe_id, write) = pipe;
+        let segs = (nr_segs as usize).min(256);
+        let mut iovecs: Vec<(u64, usize)> = Vec::with_capacity(segs);
+        for i in 0..segs {
+            let base = iov_ptr + (i as u64) * 16;
+            let Some(ptr) = read_guest_u64(memory, base).ok() else {
+                return err(EFAULT);
+            };
+            let Some(len) = read_guest_u64(memory, base + 8).ok() else {
+                return err(EFAULT);
+            };
+            let len = len.min(MAX_IO_BYTES as u64) as usize;
+            iovecs.push((ptr, len));
+        }
+        if write {
+            let avail = self
+                .pipes
+                .get(&pipe_id)
+                .map(|p| PIPE_CAP.saturating_sub(p.buf.len()))
+                .unwrap_or(0);
+            if avail == 0 {
+                return err(EAGAIN);
+            }
+            let mut budget = avail;
+            let mut total = 0usize;
+            for (ptr, len) in iovecs {
+                if budget == 0 || len == 0 {
+                    continue;
+                }
+                let take = len.min(budget);
+                let mut buf = vec![0u8; take];
+                if read_guest(memory, ptr, &mut buf).is_err() {
+                    if total == 0 {
+                        return err(EFAULT);
+                    }
+                    break;
+                }
+                if let Some(p) = self.pipes.get_mut(&pipe_id) {
+                    p.buf.extend(buf);
+                }
+                total += take;
+                budget -= take;
+            }
+            if total > 0 {
+                self.pipe_serve_readers(pipe_id, self.active_pid, memory);
+                self.notify_pollers(memory);
+            }
+            ok(total as u64)
+        } else {
+            let Some(p) = self.pipes.get(&pipe_id) else {
+                return err(EBADF);
+            };
+            if p.buf.is_empty() {
+                return if p.writers == 0 { ok(0) } else { err(EAGAIN) };
+            }
+            let mut total = 0usize;
+            for (ptr, len) in iovecs {
+                if len == 0 {
+                    continue;
+                }
+                let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                    return err(EBADF);
+                };
+                if p.buf.is_empty() {
+                    break;
+                }
+                let take = len.min(p.buf.len());
+                let mut buf = vec![0u8; take];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = p.buf[i];
+                }
+                p.buf.drain(..take);
+                if write_guest(memory, ptr, &buf).is_err() {
+                    return err(EFAULT);
+                }
+                total += take;
+            }
+            if total > 0 {
+                self.pipe_serve_writers(pipe_id);
+                self.notify_pollers(memory);
+            }
+            ok(total as u64)
+        }
+    }
+
     /// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: move bytes
     /// entre pipe/arquivo/memfd/console/socket (flags SPLICE_F_MOVE/NONBLOCK/
     /// MORE; `tee` duplica de pipe para pipe sem consumir). Suporta offsets
@@ -11043,6 +11139,7 @@ impl MinimalKernel {
             NR_PWRITE64 => self.pwrite64(a, memory),
             NR_SENDFILE => self.sendfile(thread_id, a, context, memory),
             NR_SPLICE => self.splice(thread_id, a, context, memory),
+            NR_VMSPLICE => self.vmsplice(a[0], a, memory),
             NR_TEE => self.tee(thread_id, a, memory),
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),

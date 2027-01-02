@@ -987,8 +987,10 @@ duplica bytes de pipe leitura para pipe escrita sem consumir a origem (respeita
 `SPLICE_F_NONBLOCK`). O probe cobre memfd→pipe→memfd, `tee` repetido,
 offsets explícitos (`off_in=1`→3, `off_out=3`→5), `EAGAIN` em pipe vazio e
 erros (`EINVAL`/`EBADF`) → `"splice ok\n"`, exit 60 (~404 fatias,
-`unsupported: []`). `vmsplice`/`splice` bloqueante em pipe vazio não são
-modelados (retornam `EAGAIN`); o resto do caminho de cópia é direto.
+`unsupported: []`). `vmsplice` (arm64 75) também foi implementado no mesmo
+passo: iovecs do guest → pipe (escrita) e pipe → iovecs (leitura), com
+`EAGAIN` quando vazio e `EBADF` fora de pipe; `splice` bloqueante em pipe
+vazio não é modelado (retorna `EAGAIN`).
 
 Quinquagésimo oitavo teste (`netlink_probe_aarch64.elf`): **AF_NETLINK
 virtual (NETLINK_ROUTE)** via `getifaddrs()` real da bionic. O kernel aceita

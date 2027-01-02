@@ -1,5 +1,5 @@
-// Fixture G3 "splice": splice/tee entre memfd e pipes, offsets explícitos,
-// capacidade de pipe, EAGAIN em pipe vazio e SPLICE_F_NONBLOCK.
+// Fixture G3 "splice": splice/tee/vmsplice entre memfd, iovecs e pipes,
+// offsets explícitos, capacidade de pipe, EAGAIN e SPLICE_F_NONBLOCK.
 // Saida esperada: "splice ok\n"; exit(60). Falhas: 601..608.
 // Compilado/linkado com:
 //   clang --target=aarch64-linux-gnu -nostdlib -ffreestanding -O2 \
@@ -16,6 +16,7 @@ extern void exit(int code) __attribute__((noreturn));
 #define SYS_pread64 67
 #define SYS_lseek 62
 #define SYS_pipe2 59
+#define SYS_vmsplice 75
 #define SYS_splice 76
 #define SYS_tee 77
 #define SYS_read 63
@@ -98,6 +99,23 @@ void _start(void) {
     int p4[2];
     if (sc(SYS_pipe2, (long)p4, O_NONBLOCK, 0, 0) != 0) exit(607);
     if (sc6(SYS_splice, p4[0], 0, dst, 0, 4, SPLICE_F_NONBLOCK) != -11) exit(607);
+    // vmsplice: iovec -> pipe e pipe -> iovec; vazio -> EAGAIN.
+    struct iovec {
+        void* base;
+        unsigned long len;
+    } iov;
+    char vbuf[8];
+    vbuf[0] = 'V'; vbuf[1] = 'M'; vbuf[2] = '!';
+    iov.base = vbuf;
+    iov.len = 3;
+    if (sc(SYS_vmsplice, p4[1], (long)&iov, 1, 0) != 3) exit(607);
+    char rbuf[8];
+    iov.base = rbuf;
+    iov.len = 8;
+    if (sc(SYS_vmsplice, p4[0], (long)&iov, 1, 0) != 3) exit(607);
+    if (!eq(rbuf, "VM!", 3)) exit(607);
+    if (sc(SYS_vmsplice, p4[0], (long)&iov, 1, 0) != -11) exit(607);
+    if (sc(SYS_vmsplice, src, (long)&iov, 1, 0) != -9) exit(607);
     // destino pipe cheio? pipe de leitura como origem invalida em tee -> EINVAL.
     if (sc(SYS_tee, p4[0], p4[0], 1, 0) != -22) exit(608);
     // fd invalido -> EBADF.
