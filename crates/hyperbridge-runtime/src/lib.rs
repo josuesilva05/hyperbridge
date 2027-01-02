@@ -452,6 +452,138 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn stress_block_and_wake_across_instances() {
+        use hyperbridge_core::{JitInstanceId, PendingOpId, SyscallRequest};
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_dispatcher::{HostCallDisposition, SyscallDisposition};
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_scheduler::ThreadState;
+
+        const NR_WAIT: u64 = 200;
+        const NR_WAKE_ALL: u64 = 201;
+
+        #[derive(Default)]
+        struct FakeFutexKernel {
+            next_token: u64,
+            blocked: Vec<GuestThreadId>,
+            wake_requests: u64,
+        }
+
+        impl ExitServices for FakeFutexKernel {
+            fn syscall(
+                &mut self,
+                thread_id: GuestThreadId,
+                request: SyscallRequest,
+                _ctx: &mut GuestCpuContext,
+                _memory: &mut GuestMemory,
+            ) -> Result<SyscallDisposition, HostError> {
+                match request.number {
+                    NR_WAIT => {
+                        self.next_token += 1;
+                        self.blocked.push(thread_id);
+                        Ok(SyscallDisposition::Block {
+                            token: PendingOpId::from_raw(self.next_token),
+                        })
+                    }
+                    NR_WAKE_ALL => {
+                        self.wake_requests += 1;
+                        Ok(SyscallDisposition::Complete { return_value: 0 })
+                    }
+                    93 => Ok(SyscallDisposition::Exit {
+                        code: request.args[0] as i32,
+                    }),
+                    other => Err(HostError::new(
+                        "test",
+                        "unsupported",
+                        format!("syscall {other}"),
+                    )),
+                }
+            }
+
+            fn host_call(
+                &mut self,
+                _thread_id: GuestThreadId,
+                _request: hyperbridge_core::HostCallRequest,
+                _ctx: &mut GuestCpuContext,
+                _memory: &mut GuestMemory,
+            ) -> Result<HostCallDisposition, HostError> {
+                Err(HostError::new("test", "unsupported", "host call"))
+            }
+        }
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x1000, 8192, PageProtection::ALL)
+            .unwrap();
+        // worker (0x1000): movz x8,#200 ; svc #0 ; movz x8,#93 ; svc #0
+        // waker  (0x1040): movz x8,#201 ; svc #0 ; movz x8,#93 ; movz x0,#1000 ; svc #0
+        for (addr, w) in [
+            (0x1000u64, 0xD280_1908u32),
+            (0x1004, 0xD400_0001),
+            (0x1008, 0xD280_0BA8),
+            (0x100C, 0xD400_0001),
+            (0x1040, 0xD280_1928),
+            (0x1044, 0xD400_0001),
+            (0x1048, 0xD280_0BA8),
+            (0x104C, 0xD280_7D00),
+            (0x1050, 0xD400_0001),
+        ] {
+            runtime.memory.write_u32(addr, w).unwrap();
+        }
+        let workers = 16u64;
+        for i in 0..workers {
+            let mut ctx = GuestCpuContext::with_pc(0x1000);
+            ctx.set_x0(i); // código de saída depois do wakeup
+            runtime.spawn_thread(ctx);
+        }
+        let waker = runtime.spawn_thread(GuestCpuContext::with_pc(0x1040));
+
+        let mut kernel = FakeFutexKernel::default();
+        let mut executor = MiniStepExecutor;
+        let mut exited: Vec<(GuestThreadId, i32)> = Vec::new();
+        let mut waker_exited = false;
+        let mut rounds = 0u32;
+        while exited.len() < workers as usize || !waker_exited {
+            for slot in 1..=4u32 {
+                let inst = JitInstanceId::from_raw(slot);
+                let outcome = runtime
+                    .run_one_slice(&mut executor, inst, 8, &mut kernel)
+                    .unwrap();
+                if let Some(DispatchOutcome::Exited { thread_id, code }) = outcome {
+                    if thread_id == waker {
+                        assert_eq!(code, 1000);
+                        waker_exited = true;
+                    } else {
+                        exited.push((thread_id, code));
+                    }
+                }
+            }
+            // O driver "acorda" quem estava bloqueado quando o waker pediu.
+            if kernel.wake_requests > 0 && !kernel.blocked.is_empty() {
+                let blocked = std::mem::take(&mut kernel.blocked);
+                for tid in blocked {
+                    assert_eq!(runtime.scheduler.state(tid).unwrap(), ThreadState::Blocked);
+                    assert!(runtime.scheduler.wake(tid).unwrap());
+                }
+            }
+            rounds += 1;
+            assert!(rounds < 2000, "bloqueio/wakeup não convergiu");
+        }
+        assert_eq!(kernel.wake_requests, 1);
+        assert_eq!(exited.len(), workers as usize);
+        let mut codes: Vec<i32> = exited.iter().map(|(_, c)| *c).collect();
+        codes.sort_unstable();
+        assert_eq!(codes, (0..workers as i32).collect::<Vec<_>>());
+        for (tid, code) in &exited {
+            assert_eq!(runtime.scheduler.reap(*tid).unwrap(), *code);
+        }
+        assert_eq!(runtime.scheduler.reap(waker).unwrap(), 1000);
+        assert_eq!(runtime.scheduler.ready_len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn minimal_kernel_write_and_exit_through_runtime() {
         use hyperbridge_core::JitInstanceId;
         use hyperbridge_cpu::MiniStepExecutor;
@@ -597,6 +729,52 @@ mod tests {
         assert_eq!(kernel.stdout, b"hello aarch64\n");
         assert!(kernel.unsupported.is_empty());
         assert_eq!(runtime.scheduler.reap(tid).unwrap(), 42);
+    }
+
+    #[cfg(all(windows, feature = "dynarmic"))]
+    #[test]
+    fn compiled_rw_memory_fixture_runs_on_dynarmic() {
+        use hyperbridge_core::JitInstanceId;
+        use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_syscall::MinimalKernel;
+
+        // Fixture com segmento .data RW (array volatile) e pilha: exercita
+        // ldr/str pela page table (tabela de escrita) e o callback de
+        // leitura no buffer da pilha. Fonte em tests/fixtures/src/mem_aarch64.c.
+        let elf = include_bytes!("../../../tests/fixtures/mem_aarch64.elf");
+        let mut runtime = Runtime::new().unwrap();
+        let entry = runtime.load_static_elf(elf).unwrap();
+        // Pilha dentro do espaço de 1 GiB coberto pela page table do executor.
+        runtime
+            .memory
+            .map_zeroed(0x3FFF_0000, 4096, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut ctx = GuestCpuContext::with_pc(entry);
+        ctx.sp = 0x3FFF_0F00;
+        let tid = runtime.spawn_thread(ctx);
+        let monitor = DynarmicMonitor::new(2).unwrap();
+        let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
+        let mut kernel = MinimalKernel::new();
+        let burst = runtime
+            .run_burst(
+                &mut executor,
+                JitInstanceId::from_raw(1),
+                1_000_000,
+                16,
+                &mut kernel,
+            )
+            .unwrap();
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 16
+            })
+        );
+        assert_eq!(kernel.stdout, b"ok\n");
+        assert!(kernel.unsupported.is_empty());
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 16);
     }
 
     #[cfg(all(windows, feature = "dynarmic"))]
