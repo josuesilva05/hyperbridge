@@ -8,12 +8,17 @@
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
-// Callbacks sobre um buffer guest plano. Na integração final o buffer
-// passa a ser a região fastmem/`GuestMemory` (ver proposta §3.1); o
-// contrato (callbacks + contexto) não muda.
+// Callbacks de memória. Dois modos:
+//  1) page_table (fastmem por página): as entradas (leitura/escrita)
+//     apontam direto paras as páginas host (4 KB); o JIT acessa sem
+//     callback. Callbacks só rodam em miss/misalinhamento e então
+//     consultam a mesma page table (byte a byte, p/ atravessar páginas).
+//  2) buffer plano [mem, mem+mem_size) (spike sem page table).
 struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint8_t* mem = nullptr;
     size_t mem_size = 0;
+    uint8_t* const* page_table = nullptr; // [0..entries) leitura; [entries..2*entries) escrita
+    size_t page_table_entries = 0;
     uint64_t tpidr_el0 = 0;
 
     uint64_t ticks_budget = 0;
@@ -25,53 +30,83 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint8_t* ptr(uint64_t vaddr) { return mem + vaddr; }
     bool in_range(uint64_t vaddr, size_t n) const { return vaddr + n <= mem_size && vaddr + n >= vaddr; }
 
+    uint8_t read_byte(uint64_t vaddr) const {
+        if (page_table != nullptr) {
+            const uint64_t idx = vaddr >> 12;
+            if (idx < page_table_entries) {
+                const uint8_t* page = page_table[idx];
+                if (page != nullptr) return page[vaddr & 0xFFF];
+            }
+        }
+        return in_range(vaddr, 1) ? mem[vaddr] : 0;
+    }
+
+    void write_byte(uint64_t vaddr, uint8_t value) {
+        if (page_table != nullptr) {
+            const uint64_t idx = vaddr >> 12;
+            if (idx < page_table_entries) {
+                uint8_t* page = const_cast<uint8_t*>(page_table[page_table_entries + idx]);
+                if (page != nullptr) {
+                    page[vaddr & 0xFFF] = value;
+                    return;
+                }
+            }
+        }
+        if (in_range(vaddr, 1)) mem[vaddr] = value;
+    }
+
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
         return MemoryRead32(vaddr);
     }
     std::uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
-        return in_range(vaddr, 1) ? mem[vaddr] : 0;
+        return read_byte(vaddr);
     }
     std::uint16_t MemoryRead16(Dynarmic::A64::VAddr vaddr) override {
         uint16_t v = 0;
-        if (in_range(vaddr, 2)) std::memcpy(&v, mem + vaddr, 2);
+        for (size_t i = 0; i < 2; ++i) v |= uint16_t(read_byte(vaddr + i)) << (8 * i);
         return v;
     }
     std::uint32_t MemoryRead32(Dynarmic::A64::VAddr vaddr) override {
         uint32_t v = 0;
-        if (in_range(vaddr, 4)) std::memcpy(&v, mem + vaddr, 4);
+        for (size_t i = 0; i < 4; ++i) v |= uint32_t(read_byte(vaddr + i)) << (8 * i);
         return v;
     }
     std::uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override {
         uint64_t v = 0;
-        if (in_range(vaddr, 8)) std::memcpy(&v, mem + vaddr, 8);
+        for (size_t i = 0; i < 8; ++i) v |= uint64_t(read_byte(vaddr + i)) << (8 * i);
         return v;
     }
     Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
         Dynarmic::A64::Vector v{};
-        if (in_range(vaddr, 16)) std::memcpy(v.data(), mem + vaddr, 16);
+        for (size_t i = 0; i < 16; ++i) {
+            const uint8_t b = read_byte(vaddr + i);
+            v[i / 8] |= uint64_t(b) << (8 * (i % 8));
+        }
         return v;
     }
     void MemoryWrite8(Dynarmic::A64::VAddr vaddr, std::uint8_t value) override {
-        if (in_range(vaddr, 1)) mem[vaddr] = value;
+        write_byte(vaddr, value);
     }
     void MemoryWrite16(Dynarmic::A64::VAddr vaddr, std::uint16_t value) override {
-        if (in_range(vaddr, 2)) std::memcpy(mem + vaddr, &value, 2);
+        for (size_t i = 0; i < 2; ++i) write_byte(vaddr + i, uint8_t(value >> (8 * i)));
     }
     void MemoryWrite32(Dynarmic::A64::VAddr vaddr, std::uint32_t value) override {
-        if (in_range(vaddr, 4)) std::memcpy(mem + vaddr, &value, 4);
+        for (size_t i = 0; i < 4; ++i) write_byte(vaddr + i, uint8_t(value >> (8 * i)));
     }
     void MemoryWrite64(Dynarmic::A64::VAddr vaddr, std::uint64_t value) override {
-        if (in_range(vaddr, 8)) std::memcpy(mem + vaddr, &value, 8);
+        for (size_t i = 0; i < 8; ++i) write_byte(vaddr + i, uint8_t(value >> (8 * i)));
     }
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
-        if (in_range(vaddr, 16)) std::memcpy(mem + vaddr, value.data(), 16);
+        for (size_t i = 0; i < 16; ++i) {
+            write_byte(vaddr + i, uint8_t(value[i / 8] >> (8 * (i % 8))));
+        }
     }
     // STXR/LDXR via callbacks: o default do Dynarmic retorna sempre
     // false; aqui gravamos somente se o valor atual == esperado
     // (reservação do monitor já validou granule/processador).
     bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, std::uint8_t value, std::uint8_t expected) override {
-        if (!in_range(vaddr, 1) || mem[vaddr] != expected) return false;
-        mem[vaddr] = value;
+        if (read_byte(vaddr) != expected) return false;
+        write_byte(vaddr, value);
         return true;
     }
     bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, std::uint16_t value, std::uint16_t expected) override {
@@ -138,6 +173,10 @@ HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monito
     auto hb = std::make_unique<HbJit>();
     hb->callbacks.mem = static_cast<uint8_t*>(mem_base);
     hb->callbacks.mem_size = mem_size;
+    if (page_table != nullptr && page_table_bits >= 12) {
+        hb->callbacks.page_table = reinterpret_cast<uint8_t* const*>(page_table);
+        hb->callbacks.page_table_entries = size_t{1} << (page_table_bits - 12);
+    }
 
     Dynarmic::A64::UserConfig conf{};
     conf.callbacks = &hb->callbacks;

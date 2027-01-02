@@ -1,19 +1,18 @@
 //! FFI do backend Dynarmic (feature `dynarmic`): liga a bridge C++
 //! (`native/dynarmic-bridge`) ao contrato `CpuExecutor`.
 //!
-//! Modelo de memória do spike: a bridge opera sobre um buffer plano
-//! alinhado a 4 KB indexado pelo endereço virtual, com uma page table
-//! de 2 níveis (leitura + escrita) que o JIT consulta para acesso
-//! direto (`[página_host + offset]`); entrada nula/misalinhada cai nos
-//! callbacks da bridge. Antes/depois de cada fatia sincronizamos as
-//! páginas mapeadas de `GuestMemory` ↔ buffer (a page table é derivada
-//! da `GuestMemory` na criação). A integração final troca o buffer pela
-//! região fastmem/`sync_in`/`sync_out` do `hyperbridge-host-win`
-//! (§3.1), sem mudar este contrato. Teto do buffer: vaddr até 256 MiB.
+//! Modelo de memória do spike: page table leitura/escrita (2^30 de
+//! espaço virtual, `silently_mirror=false`) apontando **diretamente**
+//! para as páginas de 4 KB do `GuestMemory` — o JIT acessa
+//! `[página_host + offset]` sem cópia por fatia. Entrada nula, acesso
+//! misalinhado ou fora do espaço cai nos callbacks da bridge, que
+//! consultam a mesma page table. A integração final (fastmem/VEH da
+//! `hyperbridge-host-win`, §3.1) troca a origem das entradas pela
+//! região VA reservada, sem mudar este contrato. `unmap`/remapeamento
+//! com o executor vivo exige recriá-lo (limitação do spike G1).
 
 #![allow(unsafe_code)]
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
@@ -25,7 +24,6 @@ use hyperbridge_memory::{GuestMemory, PAGE_SIZE};
 
 use crate::{CpuError, CpuExecutor, TimeSlice};
 
-const MAX_FLAT_BUFFER: u64 = 256 << 20;
 /// Espaço de endereçamento coberto pela page table (2^30 = 1 GiB).
 const PAGE_TABLE_BITS: usize = 30;
 const PAGE_TABLE_ENTRIES: usize = 1 << (PAGE_TABLE_BITS - 12);
@@ -130,69 +128,36 @@ impl Drop for DynarmicMonitor {
     }
 }
 
-/// Buffer host de 4 KB-alinhado (as entradas da page table apontam para
-/// páginas de 4 KB — `Vec<u8>` não garante alinhamento).
-struct AlignedBuffer {
-    ptr: *mut u8,
-    len: usize,
-    layout: Layout,
-}
-
-impl AlignedBuffer {
-    fn zeroed(len: usize) -> Result<Self, CpuError> {
-        let len = len.max(PAGE_SIZE as usize);
-        let layout = Layout::from_size_align(len, PAGE_SIZE as usize)
-            .map_err(|_| CpuError::BackendUnavailable)?;
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return Err(CpuError::BackendUnavailable);
-        }
-        Ok(Self { ptr, len, layout })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-}
-
-impl Drop for AlignedBuffer {
-    fn drop(&mut self) {
-        unsafe { dealloc(self.ptr, self.layout) };
-    }
-}
-
 pub struct DynarmicExecutor<'m> {
     jit: *mut c_void,
-    buffer: AlignedBuffer,
     page_table: Vec<usize>,
     _monitor: PhantomData<Option<&'m DynarmicMonitor>>,
 }
 
 impl<'m> DynarmicExecutor<'m> {
-    /// Cria a instância JIT sobre um buffer plano alinhado dimensionado
-    /// ao maior endereço mapeado (teto `MAX_FLAT_BUFFER` — limitação do
-    /// spike) e uma page table leitura/escrita derivada da `GuestMemory`.
+    /// Cria a instância JIT com page table leitura/escrita apontando
+    /// **diretamente** para as páginas do `GuestMemory` (acesso zero-copy:
+    /// sem buffer plano nem cópia por fatia). O JIT lê/escreve os bytes
+    /// das páginas host; entradas nulas/misalinhadas caem nos callbacks
+    /// da bridge, que consultam a mesma page table.
+    ///
+    /// O ponteiro de cada página é capturado na criação: `unmap` +
+    /// `map_zeroed` no mesmo endereço com o executor vivo exige recriá-lo
+    /// (limitação do spike G1; o mapa é estático após o load).
     pub fn new(
         memory: &GuestMemory,
         monitor: Option<&'m DynarmicMonitor>,
     ) -> Result<Self, CpuError> {
-        let (_, end) = memory.mapped_range().ok_or(CpuError::BackendUnavailable)?;
-        if end > MAX_FLAT_BUFFER {
+        if memory.mapped_range().is_none() {
             return Err(CpuError::BackendUnavailable);
         }
-        let mut buffer = AlignedBuffer::zeroed(end as usize)?;
-        sync_buffer_from_memory(memory, buffer.as_mut_slice());
         let mut page_table = vec![0usize; PAGE_TABLE_ENTRIES * 2];
-        fill_page_table(memory, &buffer, &mut page_table);
+        fill_page_table(memory, &mut page_table);
         let monitor_ptr = monitor.map_or(std::ptr::null_mut(), |m| m.ptr);
         let jit = unsafe {
             hb_jit_create(
-                buffer.ptr,
-                buffer.len,
+                std::ptr::null_mut(),
+                0,
                 monitor_ptr,
                 0,
                 page_table.as_mut_ptr(),
@@ -204,7 +169,6 @@ impl<'m> DynarmicExecutor<'m> {
         }
         Ok(Self {
             jit,
-            buffer,
             page_table,
             _monitor: PhantomData,
         })
@@ -222,27 +186,27 @@ impl Drop for DynarmicExecutor<'_> {
 impl fmt::Debug for DynarmicExecutor<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DynarmicExecutor")
-            .field("buffer_len", &self.buffer.len)
             .field("page_table_entries", &self.page_table.len())
             .finish_non_exhaustive()
     }
 }
 
 /// Preenche as duas tabelas (leitura depois escrita): entrada `i` =
-/// ponteiro da página host correspondente ao vaddr `i << 12`, ou 0
+/// ponteiro host da página `GuestMemory` do vaddr `i << 12`, ou 0
 /// (fallback p/ callbacks). Páginas sem permissão de leitura/escrita
 /// ficam nulas na tabela respectiva.
-fn fill_page_table(memory: &GuestMemory, buffer: &AlignedBuffer, page_table: &mut [usize]) {
+fn fill_page_table(memory: &GuestMemory, page_table: &mut [usize]) {
     let Some((start, end)) = memory.mapped_range() else {
         return;
     };
-    let limit = (1u64 << PAGE_TABLE_BITS).min(buffer.len as u64);
+    let limit = 1u64 << PAGE_TABLE_BITS;
     let mut addr = start;
     while addr < end && addr < limit {
         let index = (addr >> 12) as usize;
         if index < PAGE_TABLE_ENTRIES {
-            if let Some(prot) = memory.protection(addr) {
-                let host = unsafe { buffer.ptr.add(addr as usize) } as usize;
+            if let (Some(host), Some(prot)) = (memory.page_host_ptr(addr), memory.protection(addr))
+            {
+                let host = host as usize;
                 if prot.read {
                     page_table[index] = host;
                 }
@@ -255,56 +219,16 @@ fn fill_page_table(memory: &GuestMemory, buffer: &AlignedBuffer, page_table: &mu
     }
 }
 
-fn sync_buffer_from_memory(memory: &GuestMemory, buffer: &mut [u8]) {
-    let Some((start, end)) = memory.mapped_range() else {
-        return;
-    };
-    let mut addr = start;
-    while addr < end {
-        if memory.is_mapped(addr) {
-            let off = addr as usize;
-            if off >= buffer.len() {
-                break;
-            }
-            let chunk = (PAGE_SIZE as usize).min(buffer.len() - off);
-            let _ = memory.read_bytes(addr, &mut buffer[off..off + chunk]);
-        }
-        addr += PAGE_SIZE;
-    }
-}
-
-fn sync_buffer_to_memory(buffer: &[u8], memory: &mut GuestMemory) {
-    let Some((start, end)) = memory.mapped_range() else {
-        return;
-    };
-    let mut addr = start;
-    while addr < end {
-        if memory.is_mapped(addr) {
-            let off = addr as usize;
-            if off >= buffer.len() {
-                break;
-            }
-            let chunk = (PAGE_SIZE as usize).min(buffer.len() - off);
-            // Página somente-leitura/execução nega a escrita: o spike
-            // ignora o erro (código guest não se altera nesta fase);
-            // dados gravados pelo JIT caem em páginas RW graváveis.
-            let _ = memory.write_bytes(addr, &buffer[off..off + chunk]);
-        }
-        addr += PAGE_SIZE;
-    }
-}
-
 impl CpuExecutor for DynarmicExecutor<'_> {
     fn run_slice(
         &mut self,
         execution: &mut GuestExecution,
-        memory: &mut GuestMemory,
+        _memory: &mut GuestMemory,
         slice: TimeSlice,
     ) -> Result<ExitReason, CpuError> {
         if slice.ticks == 0 {
             return Err(CpuError::InvalidTimeSlice);
         }
-        sync_buffer_from_memory(memory, self.buffer.as_mut_slice());
         let hb_ctx = to_hb(&execution.context);
         unsafe { hb_jit_load_context(self.jit, &hb_ctx) };
         let halt = unsafe { hb_jit_run(self.jit, slice.ticks) };
@@ -321,7 +245,6 @@ impl CpuExecutor for DynarmicExecutor<'_> {
         unsafe { hb_jit_save_context(self.jit, &mut saved) };
         let saved_ctx = from_hb(&saved);
         execution.context = saved_ctx.clone();
-        sync_buffer_to_memory(self.buffer.as_slice(), memory);
 
         let reason = if halt & HALT_USER1 != 0 {
             let imm = unsafe { hb_jit_last_svc(self.jit) };

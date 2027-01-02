@@ -195,6 +195,19 @@ impl GuestMemory {
         Some((first, last + PAGE_SIZE))
     }
 
+    /// Ponteiro host para os 4 KB da página mapeada que contém `addr`,
+    /// ou `None` se a página não está mapeada.
+    ///
+    /// O ponteiro permanece válido enquanto a página existir no mapa
+    /// (não é invalidado por `write_bytes`/`protect`; é invalidado por
+    /// `unmap` e por remapeamento via `map_zeroed` no mesmo endereço).
+    /// Serve p/ montar `page_table` de JIT (fastmem por página).
+    pub fn page_host_ptr(&self, addr: u64) -> Option<*const u8> {
+        self.pages
+            .get(&(addr & !PAGE_MASK))
+            .map(|page| page.data.as_ptr())
+    }
+
     pub fn mapped_pages(&self) -> usize {
         self.pages.len()
     }
