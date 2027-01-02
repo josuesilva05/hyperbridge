@@ -782,6 +782,31 @@ erro negativo em `-1`+`errno`) usa `/data/local/tmp/hb_vfs_dir` no sysroot
 conhecida: a tabela de fds segue global entre processos forkados (sem
 tabela por processo/CLOEXEC ainda).
 
+Quadragésimo primeiro teste (`fd_probe_aarch64.elf` + helper estático
+`fd_exec_helper_aarch64.elf` instalado como `/system/bin/hb_fd_exec_test.elf`):
+**tabela de fds por processo + `FD_CLOEXEC`**. O kernel agora mantém uma
+`FdTable` (fds + `next_fd`) por pid; a tabela ativa é trocada no início de
+cada syscall (`activate_process`), e `with_process` troca/a restore para
+completar operações de outro processo (aceitar em `serve_accept`,
+`SCM_RIGHTS` em `deliver_recvmsg`, que também guarda o `sender_pid` junto
+dos fds enviados). `clone` fork duplica a tabela (`OpenFile::try_clone`,
+incrementando refs de pipe/socket/epoll e preservando `cloexec`); `dup`/
+`dup3`/`F_DUPFD(_CLOEXEC)` criam novos fds com o `CLOEXEC` pedido; `fcntl`
+`F_GETFD`/`F_SETFD` gerenciam o bit; `openat`, `pipe2`, `socket`,
+`socketpair`, `accept4`, `eventfd2` e `epoll_create1` honram `O_CLOEXEC`;
+`execve` fecha os fds marcados; a saída/morte de um líder de processo fecha
+todos os fds dele (EOF em pipes compartilhados). O probe cobre:
+`F_GETFD`/`F_SETFD`, `F_DUPFD`/`F_DUPFD_CLOEXEC`, `dup3` com/sem
+`O_CLOEXEC`, offset de arquivo host compartilhado entre fork (filho lê 4 B,
+pai lê os 4 seguintes), `close` no filho não afeta o pai, pipe com filho
+escritor e EOF após o exit do filho, e execve de helper estático que
+verifica que fd 20 (sem CLOEXEC) permanece aberto enquanto 21 (`dup3
+O_CLOEXEC`) e 22 (`F_SETFD`) são fechados → `"fd ok\n"`, exit 50 (~411
+fatias, `unsupported: []`; +1 teste unitário no kernel, 36 no total).
+Limitação restante: `SCM_RIGHTS` ainda não protela refs de mensagens não
+recebidas em socket fechado; malloc/outros estados continuam globais (só
+mm e fds são por processo).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

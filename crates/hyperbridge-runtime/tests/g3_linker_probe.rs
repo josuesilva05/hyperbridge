@@ -61,6 +61,8 @@ struct ProbeOutput {
     logs: Vec<AndroidLog>,
 }
 
+static DATA_TMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sysroot_from_env() -> Option<PathBuf> {
     std::env::var_os("HB_AOSP_SYSROOT").map(PathBuf::from)
 }
@@ -1843,6 +1845,7 @@ fn vfs_probe_write_ops_on_writable_sysroot_tmp() {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
         return;
     };
+    let _tmp_guard = DATA_TMP_LOCK.lock().unwrap();
     let data_dir = root.join("data");
     let data_existed = data_dir.exists();
     std::fs::create_dir_all(root.join("data").join("local").join("tmp"))
@@ -1878,6 +1881,58 @@ fn vfs_probe_write_ops_on_writable_sysroot_tmp() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"vfs ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn fd_probe_per_process_fd_tables_and_cloexec() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // Instala o helper estático que verifica FD_CLOEXEC após execve.
+    let helper: &[u8] = include_bytes!("../../../tests/fixtures/fd_exec_helper_aarch64.elf");
+    let dest = root.join("system").join("bin").join("hb_fd_exec_test.elf");
+    std::fs::write(&dest, helper).expect("instalar hb_fd_exec_test.elf no sysroot");
+
+    let _tmp_guard = DATA_TMP_LOCK.lock().unwrap();
+    let data_dir = root.join("data");
+    let data_existed = data_dir.exists();
+    std::fs::create_dir_all(root.join("data").join("local").join("tmp"))
+        .expect("criar /data/local/tmp do sysroot");
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/fd_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let _ = std::fs::remove_file(
+        root.join("data")
+            .join("local")
+            .join("tmp")
+            .join("hb_fd_test"),
+    );
+    if !data_existed {
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 50
+        }),
+        "fd probe deveria sair com 50 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"fd ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

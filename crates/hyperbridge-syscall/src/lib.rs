@@ -227,6 +227,7 @@ const PAGE_MASK: u64 = PAGE_SIZE - 1;
 const PIPE_CAP: usize = 65536;
 /// `O_NONBLOCK` do Linux (arm64).
 const O_NONBLOCK: u64 = 0o4000;
+const O_CLOEXEC: u64 = 0o2000000;
 /// Eventos de poll (Linux).
 const POLLIN: u16 = 0x1;
 const POLLOUT: u16 = 0x4;
@@ -365,6 +366,10 @@ struct PollWaiter {
 struct EpollState {
     items: BTreeMap<u64, (u32, u64)>,
     waiters: Vec<EpollWaiter>,
+    /// Referências (dup/fork) à instância; zero remove.
+    refs: usize,
+    /// Processo dono dos números de fd em `items`.
+    owner_pid: u64,
 }
 
 #[derive(Debug)]
@@ -496,6 +501,22 @@ enum FileData {
     },
 }
 
+/// Tabela de fds de um processo (fd -> descrição aberta) + próximo fd.
+#[derive(Debug)]
+struct FdTable {
+    files: BTreeMap<u64, OpenFile>,
+    next_fd: u64,
+}
+
+impl Default for FdTable {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            next_fd: 3,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OpenFile {
     data: FileData,
@@ -503,6 +524,8 @@ struct OpenFile {
     path: PathBuf,
     /// Flags de status (`O_NONBLOCK` etc.; modo de acesso nos 2 bits baixos).
     status_flags: u64,
+    /// `FD_CLOEXEC`: fechado num `execve` bem-sucedido (por fd).
+    cloexec: bool,
 }
 
 impl OpenFile {
@@ -511,6 +534,7 @@ impl OpenFile {
             data: FileData::Host(file),
             path,
             status_flags: 0,
+            cloexec: false,
         }
     }
 
@@ -519,6 +543,7 @@ impl OpenFile {
             data: FileData::Mem { data, pos: 0 },
             path,
             status_flags: 0,
+            cloexec: false,
         }
     }
 
@@ -527,6 +552,7 @@ impl OpenFile {
             data: FileData::Dir { entries, pos: 0 },
             path,
             status_flags: 0,
+            cloexec: false,
         }
     }
 
@@ -535,6 +561,7 @@ impl OpenFile {
             data: FileData::Zero,
             path: PathBuf::from("/dev/zero"),
             status_flags: 2,
+            cloexec: false,
         }
     }
 
@@ -543,6 +570,7 @@ impl OpenFile {
             data: FileData::Pipe { pipe_id, write },
             path: PathBuf::from(if write { "pipe:[w]" } else { "pipe:[r]" }),
             status_flags,
+            cloexec: false,
         }
     }
 
@@ -551,6 +579,7 @@ impl OpenFile {
             data: FileData::Eventfd { id },
             path: PathBuf::from("anon_inode:[eventfd]"),
             status_flags,
+            cloexec: false,
         }
     }
 
@@ -559,6 +588,7 @@ impl OpenFile {
             data: FileData::Epoll { id },
             path: PathBuf::from("anon_inode:[eventpoll]"),
             status_flags: 2,
+            cloexec: false,
         }
     }
 
@@ -567,6 +597,7 @@ impl OpenFile {
             data: FileData::Socket { id },
             path: PathBuf::from("socket:[unix]"),
             status_flags,
+            cloexec: false,
         }
     }
 
@@ -746,6 +777,7 @@ impl OpenFile {
             data,
             path: self.path.clone(),
             status_flags: self.status_flags,
+            cloexec: self.cloexec,
         })
     }
 
@@ -892,8 +924,13 @@ pub struct MinimalKernel {
     pub trace_calls: bool,
     rng_state: u64,
     sysroot: Option<PathBuf>,
+    /// Tabela de fds do processo ativo (`active_pid`).
     files: BTreeMap<u64, OpenFile>,
     next_fd: u64,
+    /// Processo cuja tabela está em `files`/`next_fd`.
+    active_pid: u64,
+    /// Tabelas de fds de processos inativos.
+    proc_fd_tables: BTreeMap<u64, FdTable>,
     /// Estado de mm (arenas/reservas) por pid de processo.
     proc_mm: BTreeMap<u64, ProcMm>,
     /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
@@ -985,7 +1022,7 @@ pub struct MinimalKernel {
     /// Nome de thread (`prctl(PR_SET_NAME)`), por tid lógico; padrão "probe".
     thread_names: BTreeMap<u64, String>,
     /// Controle pendente por canal (fds enviados via `SCM_RIGHTS` em sendmsg).
-    ancillary: BTreeMap<u64, VecDeque<Vec<i32>>>,
+    ancillary: BTreeMap<u64, VecDeque<(u64, Vec<i32>)>>,
     /// Máscara de criação de arquivos (`umask`).
     umask: u32,
     /// Diretório de trabalho atual (virtual).
@@ -1318,6 +1355,8 @@ impl MinimalKernel {
             sysroot: None,
             files: BTreeMap::new(),
             next_fd: 3,
+            active_pid: 1000,
+            proc_fd_tables: BTreeMap::new(),
             proc_mm: BTreeMap::new(),
             next_tid: 1001,
             pending_clones: Vec::new(),
@@ -1376,6 +1415,34 @@ impl MinimalKernel {
 
     /// Define o diretório host que representa `/` para `openat`/`fstat`/
     /// `readlinkat` (ex.: `<...>/aosp-30/sysroot`).
+    /// Troca a tabela de fds ativa para o processo `pid` (guardando a atual
+    /// em `proc_fd_tables`).
+    fn activate_process(&mut self, pid: u64) {
+        if self.active_pid == pid {
+            return;
+        }
+        let prev = FdTable {
+            files: std::mem::take(&mut self.files),
+            next_fd: self.next_fd,
+        };
+        let old = self.active_pid;
+        self.proc_fd_tables.insert(old, prev);
+        let next = self.proc_fd_tables.remove(&pid).unwrap_or_default();
+        self.files = next.files;
+        self.next_fd = next.next_fd;
+        self.active_pid = pid;
+    }
+
+    /// Executa `f` com a tabela de fds do processo `pid` ativa e restaura a
+    /// anterior ao terminar.
+    fn with_process<R>(&mut self, pid: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.active_pid;
+        self.activate_process(pid);
+        let r = f(self);
+        self.activate_process(prev);
+        r
+    }
+
     pub fn with_sysroot(mut self, root: impl Into<PathBuf>) -> Self {
         self.sysroot = Some(root.into());
         self
@@ -1750,27 +1817,32 @@ impl MinimalKernel {
         let create = flags & 0o100 != 0;
         let excl = flags & 0o200 != 0; // O_EXCL
         let trunc = flags & 0o1000 != 0; // O_TRUNC
+        let cloexec = flags & O_CLOEXEC != 0;
         let status = (flags & (O_NONBLOCK | 0o2000)) | accmode; // NONBLOCK|APPEND|accmode
                                                                 // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
         if let Some(data) = self.synthetic_proc_file(&path, memory) {
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files
-                .insert(fd, OpenFile::mem(data, PathBuf::from(&path)));
+            let mut of = OpenFile::mem(data, PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         if path == "/dev/zero" {
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files.insert(fd, OpenFile::zero());
+            let mut of = OpenFile::zero();
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         if path == "/dev/urandom" || path == "/dev/random" {
             let data = self.next_random_bytes(65536);
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files
-                .insert(fd, OpenFile::mem(data, PathBuf::from(&path)));
+            let mut of = OpenFile::mem(data, PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         // Dispositivo nulo: o linker abre /dev/null (ou o alias selinux) O_RDWR.
@@ -1781,8 +1853,9 @@ impl MinimalKernel {
             };
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files
-                .insert(fd, OpenFile::host(file, PathBuf::from(&path)));
+            let mut of = OpenFile::host(file, PathBuf::from(&path));
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
@@ -1809,7 +1882,9 @@ impl MinimalKernel {
             entries.extend(names);
             let fd = self.next_fd;
             self.next_fd += 1;
-            self.files.insert(fd, OpenFile::dir(entries, host_path));
+            let mut of = OpenFile::dir(entries, host_path);
+            of.cloexec = cloexec;
+            self.files.insert(fd, of);
             return ok(fd);
         }
         if flags & O_DIRECTORY != 0 {
@@ -1843,6 +1918,7 @@ impl MinimalKernel {
         self.next_fd += 1;
         let mut of = OpenFile::host(file, host_path);
         of.status_flags = status;
+        of.cloexec = cloexec;
         self.files.insert(fd, of);
         ok(fd)
     }
@@ -1857,17 +1933,35 @@ impl MinimalKernel {
                 // F_DUPFD / F_DUPFD_CLOEXEC
                 let new_fd = self.next_fd.max(arg);
                 if let Some(of) = self.files.get(&fd) {
-                    let Ok(clone) = of.try_clone() else {
+                    let Ok(mut clone) = of.try_clone() else {
                         return err(EIO);
                     };
+                    clone.cloexec = cmd == 1030;
                     self.note_dup(&clone);
                     self.files.insert(new_fd, clone);
                 }
                 self.next_fd = new_fd + 1;
                 ok(new_fd)
             }
-            1 => ok(0), // F_GETFD
-            2 => ok(0), // F_SETFD
+            1 => {
+                // F_GETFD
+                if fd <= 2 && !self.files.contains_key(&fd) {
+                    ok(0)
+                } else {
+                    ok(self
+                        .files
+                        .get(&fd)
+                        .map(|o| u64::from(o.cloexec))
+                        .unwrap_or(0))
+                }
+            }
+            2 => {
+                // F_SETFD: só FD_CLOEXEC (bit 0) é armazenável.
+                if let Some(of) = self.files.get_mut(&fd) {
+                    of.cloexec = arg & 1 != 0;
+                }
+                ok(0)
+            }
             3 => {
                 // F_GETFL: std fds em O_RDWR; arquivos abertos como O_RDONLY;
                 // pipes devolvem status_flags (modo de acesso + O_NONBLOCK).
@@ -1892,14 +1986,15 @@ impl MinimalKernel {
         }
     }
 
-    fn dup3(&mut self, oldfd: u64, newfd: u64, _flags: u64) -> SyscallDisposition {
+    fn dup3(&mut self, oldfd: u64, newfd: u64, flags: u64) -> SyscallDisposition {
         if oldfd == newfd {
             return err(EINVAL);
         }
         if let Some(of) = self.files.get(&oldfd) {
-            let Ok(clone) = of.try_clone() else {
+            let Ok(mut clone) = of.try_clone() else {
                 return err(EIO);
             };
+            clone.cloexec = flags & O_CLOEXEC != 0;
             self.note_dup(&clone);
             self.files.insert(newfd, clone);
             return ok(newfd);
@@ -1912,20 +2007,10 @@ impl MinimalKernel {
     }
 
     fn close(&mut self, fd: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let owner = self.active_pid;
         match self.files.remove(&fd) {
             Some(of) => {
-                match of.data {
-                    FileData::Pipe { pipe_id, write } => self.pipe_close_end(pipe_id, write),
-                    FileData::Epoll { id } => {
-                        self.epolls.remove(&id);
-                    }
-                    FileData::Socket { id } => self.socket_close(id),
-                    _ => {}
-                }
-                // Fechar um fd o remove dos interesses de qualquer epoll.
-                for e in self.epolls.values_mut() {
-                    e.items.remove(&fd);
-                }
+                self.release_open_file(fd, of, owner);
                 self.notify_pollers(memory);
                 ok(0)
             }
@@ -2069,7 +2154,10 @@ impl MinimalKernel {
 
     /// `pipe2(fds, flags)`: cria um pipe anônimo; devolve `[read_fd, write_fd]`.
     fn pipe2(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
-        let (fds_ptr, flags) = (a[0], a[1] & O_NONBLOCK);
+        let fds_ptr = a[0];
+        let full_flags = a[1];
+        let flags = full_flags & O_NONBLOCK;
+        let cloexec = full_flags & O_CLOEXEC != 0;
         if fds_ptr == 0 {
             return err(EFAULT);
         }
@@ -2084,10 +2172,12 @@ impl MinimalKernel {
         let rfd = self.next_fd;
         let wfd = rfd + 1;
         self.next_fd += 2;
-        self.files
-            .insert(rfd, OpenFile::pipe(pipe_id, false, flags));
-        self.files
-            .insert(wfd, OpenFile::pipe(pipe_id, true, 1 | flags));
+        let mut rfile = OpenFile::pipe(pipe_id, false, flags);
+        rfile.cloexec = cloexec;
+        self.files.insert(rfd, rfile);
+        let mut wfile = OpenFile::pipe(pipe_id, true, 1 | flags);
+        wfile.cloexec = cloexec;
+        self.files.insert(wfd, wfile);
         let mut out = [0u8; 8];
         out[0..4].copy_from_slice(&(rfd as u32).to_le_bytes());
         out[4..8].copy_from_slice(&(wfd as u32).to_le_bytes());
@@ -2123,6 +2213,68 @@ impl MinimalKernel {
                     p.readers += 1;
                 }
             }
+            return;
+        }
+        if let FileData::Epoll { id } = of.data {
+            if let Some(e) = self.epolls.get_mut(&id) {
+                e.refs += 1;
+            }
+        }
+    }
+
+    /// Libera a descrição `of` associada ao fd `fd` do processo `owner_pid`
+    /// (decrementa refs de pipe/socket/epoll e tira o fd dos epolls do dono).
+    fn release_open_file(&mut self, fd: u64, of: OpenFile, owner_pid: u64) {
+        match of.data {
+            FileData::Pipe { pipe_id, write } => self.pipe_close_end(pipe_id, write),
+            FileData::Epoll { id } => {
+                let remove = if let Some(e) = self.epolls.get_mut(&id) {
+                    e.refs = e.refs.saturating_sub(1);
+                    e.refs == 0
+                } else {
+                    false
+                };
+                if remove {
+                    self.epolls.remove(&id);
+                }
+            }
+            FileData::Socket { id } => self.socket_close(id),
+            _ => {}
+        }
+        for e in self.epolls.values_mut() {
+            if e.owner_pid == owner_pid {
+                e.items.remove(&fd);
+            }
+        }
+    }
+
+    /// Fecha todos os fds de um processo (saída ou morte por sinal).
+    fn close_all_process_fds(&mut self, pid: u64, memory: &mut GuestMemory) {
+        let table = if self.active_pid == pid {
+            for e in self.epolls.values_mut() {
+                if e.owner_pid == pid {
+                    e.items.clear();
+                }
+            }
+            self.next_fd = 3;
+            std::mem::take(&mut self.files)
+        } else {
+            self.proc_fd_tables
+                .remove(&pid)
+                .map(|t| t.files)
+                .unwrap_or_default()
+        };
+        for (fd, of) in table {
+            self.release_open_file(fd, of, pid);
+        }
+        self.notify_pollers(memory);
+    }
+
+    /// Fecha fds de um processo (líder) morto, mantendo o estado consistente.
+    fn close_fds_on_process_death(&mut self, logical: u64, memory: &mut GuestMemory) {
+        let pid = self.pid_of(logical);
+        if logical == pid {
+            self.close_all_process_fds(pid, memory);
         }
     }
 
@@ -2488,19 +2640,26 @@ impl MinimalKernel {
             .ancillary
             .get_mut(&target.chan)
             .and_then(|q| q.pop_front());
-        if let Some(fds) = sent {
+        if let Some((sender_pid, fds)) = sent {
+            let recv_pid = self.pid_of(target.logical);
             let mut newfds: Vec<i32> = Vec::new();
             for sent_fd in fds {
-                let Some(of) = self.files.get(&(sent_fd as u64)) else {
+                let clone = self.with_process(sender_pid, |k| {
+                    let of = k.files.get(&(sent_fd as u64))?;
+                    let c = of.try_clone().ok()?;
+                    k.note_dup(&c);
+                    Some(c)
+                });
+                let Some(mut clone) = clone else {
                     continue;
                 };
-                let Ok(clone) = of.try_clone() else {
-                    continue;
-                };
-                self.note_dup(&clone);
-                let nfd = self.next_fd;
-                self.next_fd += 1;
-                self.files.insert(nfd, clone);
+                let nfd = self.with_process(recv_pid, move |k| {
+                    let nfd = k.next_fd;
+                    k.next_fd += 1;
+                    clone.cloexec = false;
+                    k.files.insert(nfd, clone);
+                    nfd
+                });
                 newfds.push(nfd as i32);
             }
             let need = 16 + 4 * newfds.len();
@@ -2652,7 +2811,11 @@ impl MinimalKernel {
                         p.buf.push_back(b);
                     }
                     if !sent_fds.is_empty() {
-                        self.ancillary.entry(rx).or_default().push_back(sent_fds);
+                        let sender = self.active_pid;
+                        self.ancillary
+                            .entry(rx)
+                            .or_default()
+                            .push_back((sender, sent_fds));
                     }
                     self.pipe_serve_readers(rx, self.logical_tid(thread_id), memory);
                     self.notify_pollers(memory);
@@ -2664,10 +2827,11 @@ impl MinimalKernel {
         }
         let tx = self.sockets.get(&id).map(|s| s.tx_pipe).unwrap_or(0);
         let pushed = if !sent_fds.is_empty() && tx != 0 {
+            let sender = self.active_pid;
             self.ancillary
                 .entry(tx)
                 .or_default()
-                .push_back(sent_fds.clone());
+                .push_back((sender, sent_fds.clone()));
             true
         } else {
             false
@@ -2873,7 +3037,13 @@ impl MinimalKernel {
     /// SOCK_DGRAM(2), com SOCK_NONBLOCK/SOCK_CLOEXEC. Cada endpoint usa dois
     /// canais internos (rx/tx) — o mesmo modelo de bloqueio e readiness dos
     /// pipes (poll/epoll enxergam o socket).
-    fn blank_socket(&mut self, datagram: bool, nonblock: bool, inet: bool) -> (u64, u64) {
+    fn blank_socket(
+        &mut self,
+        datagram: bool,
+        nonblock: bool,
+        cloexec: bool,
+        inet: bool,
+    ) -> (u64, u64) {
         let id = self.next_socket_id;
         self.next_socket_id += 1;
         self.sockets.insert(
@@ -2901,7 +3071,9 @@ impl MinimalKernel {
         let fd = self.next_fd;
         self.next_fd += 1;
         let status = 2 | if nonblock { O_NONBLOCK } else { 0 };
-        self.files.insert(fd, OpenFile::socket(id, status));
+        let mut of = OpenFile::socket(id, status);
+        of.cloexec = cloexec;
+        self.files.insert(fd, of);
         (id, fd)
     }
 
@@ -2918,7 +3090,8 @@ impl MinimalKernel {
                 if proto != 0 {
                     return err(EPROTONOSUPPORT);
                 }
-                let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0, false);
+                let (_, fd) =
+                    self.blank_socket(base == 2, ty & O_NONBLOCK != 0, ty & O_CLOEXEC != 0, false);
                 ok(fd)
             }
             2 => {
@@ -2927,7 +3100,8 @@ impl MinimalKernel {
                 if !ok_proto {
                     return err(EPROTONOSUPPORT);
                 }
-                let (_, fd) = self.blank_socket(base == 2, ty & O_NONBLOCK != 0, true);
+                let (_, fd) =
+                    self.blank_socket(base == 2, ty & O_NONBLOCK != 0, ty & O_CLOEXEC != 0, true);
                 ok(fd)
             }
             _ => err(EAFNOSUPPORT),
@@ -3075,8 +3249,13 @@ impl MinimalKernel {
         let f1 = f0 + 1;
         self.next_fd += 2;
         let status = 2 | if nonblock { O_NONBLOCK } else { 0 };
-        self.files.insert(f0, OpenFile::socket(sa, status));
-        self.files.insert(f1, OpenFile::socket(sb, status));
+        let cloexec = ty & O_CLOEXEC != 0;
+        let mut of0 = OpenFile::socket(sa, status);
+        of0.cloexec = cloexec;
+        let mut of1 = OpenFile::socket(sb, status);
+        of1.cloexec = cloexec;
+        self.files.insert(f0, of0);
+        self.files.insert(f1, of1);
         let mut out = [0u8; 8];
         out[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
         out[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
@@ -3297,14 +3476,21 @@ impl MinimalKernel {
                 Some(sid) => sid,
                 None => return,
             };
-            let fd = self.next_fd;
-            self.next_fd += 1;
             let status = 2 | if op.flags & O_NONBLOCK != 0 {
                 O_NONBLOCK
             } else {
                 0
             };
-            self.files.insert(fd, OpenFile::socket(sid, status));
+            let cloexec = op.flags & O_CLOEXEC != 0;
+            let target_pid = self.pid_of(logical);
+            let fd = self.with_process(target_pid, |k| {
+                let fd = k.next_fd;
+                k.next_fd += 1;
+                let mut of = OpenFile::socket(sid, status);
+                of.cloexec = cloexec;
+                k.files.insert(fd, of);
+                fd
+            });
             if op.addr_ptr != 0 && op.addrlen_ptr != 0 {
                 self.write_accept_addr(sid, op.addr_ptr, op.addrlen_ptr, memory);
             }
@@ -3342,7 +3528,9 @@ impl MinimalKernel {
             } else {
                 0
             };
-            self.files.insert(new_fd, OpenFile::socket(sid, status));
+            let mut of = OpenFile::socket(sid, status);
+            of.cloexec = flags & O_CLOEXEC != 0;
+            self.files.insert(new_fd, of);
             if addr_ptr != 0 && addrlen_ptr != 0 {
                 self.write_accept_addr(sid, addr_ptr, addrlen_ptr, memory);
             }
@@ -4181,7 +4369,9 @@ impl MinimalKernel {
         } else {
             0
         };
-        self.files.insert(fd, OpenFile::eventfd(id, status));
+        let mut of = OpenFile::eventfd(id, status);
+        of.cloexec = flags & O_CLOEXEC != 0;
+        self.files.insert(fd, of);
         ok(fd)
     }
 
@@ -4541,10 +4731,20 @@ impl MinimalKernel {
         }
         let id = self.next_epoll_id;
         self.next_epoll_id += 1;
-        self.epolls.insert(id, EpollState::default());
+        let owner_pid = self.active_pid;
+        self.epolls.insert(
+            id,
+            EpollState {
+                refs: 1,
+                owner_pid,
+                ..Default::default()
+            },
+        );
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.files.insert(fd, OpenFile::epoll(id));
+        let mut of = OpenFile::epoll(id);
+        of.cloexec = flags & O_CLOEXEC != 0;
+        self.files.insert(fd, of);
         ok(fd)
     }
 
@@ -5220,6 +5420,7 @@ impl MinimalKernel {
             self.terminated_by_signal = Some((logical, sig));
         }
         self.handle_thread_exit_robust(logical, memory);
+        self.close_fds_on_process_death(logical, memory);
         self.record_process_exit_signaled(logical, sig, memory);
         if let Some(addr) = self.clear_child_tid.remove(&logical) {
             let _ = write_guest(memory, addr, &[0u8; 4]);
@@ -5253,6 +5454,7 @@ impl MinimalKernel {
                 self.terminated_by_signal = Some((logical, 11));
             }
             self.handle_thread_exit_robust(logical, memory);
+            self.close_fds_on_process_death(logical, memory);
             self.record_process_exit_signaled(logical, 11, memory);
             if let Some(tid_addr) = self.clear_child_tid.remove(&logical) {
                 let _ = write_guest(memory, tid_addr, &[0u8; 4]);
@@ -5528,6 +5730,19 @@ impl MinimalKernel {
                 return err(EFAULT);
             }
         }
+        // exec bem-sucedido: fecha fds FD_CLOEXEC do processo.
+        let owner = self.active_pid;
+        let cloexec_fds: Vec<u64> = self
+            .files
+            .iter()
+            .filter_map(|(&fd, of)| of.cloexec.then_some(fd))
+            .collect();
+        for fd in cloexec_fds {
+            if let Some(of) = self.files.remove(&fd) {
+                self.release_open_file(fd, of, owner);
+            }
+        }
+        self.notify_pollers(memory);
         for r in context.x.iter_mut() {
             *r = 0;
         }
@@ -6270,6 +6485,26 @@ impl MinimalKernel {
         if !is_thread {
             // Snapshot COW do espaco do pai neste instante (copia por pagina).
             self.fork_snapshots.insert(logical, memory.snapshot());
+            // Tabela de fds do filho: duplica cada fd (mesmas descrições
+            // abertas: offset compartilhado de arquivo host, refs de
+            // pipe/socket incremented) preservando FD_CLOEXEC.
+            let mut cloned: Vec<(u64, OpenFile)> = Vec::new();
+            for (&fd, of) in &self.files {
+                if let Ok(c) = of.try_clone() {
+                    cloned.push((fd, c));
+                }
+            }
+            for (_, of) in &cloned {
+                self.note_dup(of);
+            }
+            let child_files: BTreeMap<u64, OpenFile> = cloned.into_iter().collect();
+            self.proc_fd_tables.insert(
+                logical,
+                FdTable {
+                    files: child_files,
+                    next_fd: self.next_fd,
+                },
+            );
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
             // Filho herda o layout de VA do pai, com arenas/reservas próprias.
             let parent_mm = self.proc_mm.entry(parent_pid).or_default().clone();
@@ -6401,6 +6636,7 @@ impl MinimalKernel {
                 if self.terminated_by_signal.is_none() {
                     self.terminated_by_signal = Some((logical, sig));
                 }
+                self.close_fds_on_process_death(logical, memory);
                 self.record_process_exit_signaled(logical, sig, memory);
                 return SigDelivery::Terminate(sig);
             }
@@ -7652,6 +7888,18 @@ impl MinimalKernel {
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
+        let pid = self.pid_of(self.logical_tid(thread_id));
+        self.activate_process(pid);
+        self.handle_inner(thread_id, request, context, memory)
+    }
+
+    fn handle_inner(
+        &mut self,
+        thread_id: GuestThreadId,
+        request: SyscallRequest,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         let a = request.args;
         // Processo dono da thread: arenas de mm são por processo.
         let pid = self.pid_of(self.logical_tid(thread_id));
@@ -7789,6 +8037,9 @@ impl MinimalKernel {
                 // Robust futexes da thread que sai (FUTEX_OWNER_DIED / hand-off).
                 self.handle_thread_exit_robust(logical, memory);
                 // Saída de líder de processo filho (acorda wait4 do pai).
+                if request.number == NR_EXIT_GROUP || self.is_process_leader(logical) {
+                    self.close_all_process_fds(self.pid_of(logical), memory);
+                }
                 self.record_process_exit(logical, a[0] as i32, memory);
                 if let Some(addr) = self.clear_child_tid.remove(&logical) {
                     let _ = write_guest(memory, addr, &[0u8; 4]);
@@ -9934,6 +10185,87 @@ mod tests {
         let req = SyscallRequest::new(NR_UNLINKAT, [at_fdcwd, 0x1100, 0x200, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         assert!(!root.join("dir").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fd_tables_per_process_cloexec_fork_isolation_and_exit_close() {
+        let root = temp_sysroot("fdtable");
+        std::fs::write(root.join("f"), b"abcdefgh").unwrap();
+        let (k, mut mem) = setup();
+        let mut k = k.with_sysroot(&root);
+        let mut c = ctx();
+        mem.write_bytes(0x1100, b"/f\0").unwrap();
+        let at = (-100i64) as u64;
+        // openat O_CLOEXEC -> fd 3; F_GETFD=1, F_SETFD 0, F_GETFD=0.
+        let req = SyscallRequest::new(NR_OPENAT, [at, 0x1100, O_CLOEXEC, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(fd, 3);
+        let getfd =
+            |k: &mut MinimalKernel, c: &mut GuestCpuContext, mem: &mut GuestMemory, fd: u64| {
+                let req = SyscallRequest::new(NR_FCNTL, [fd, 1, 0, 0, 0, 0]);
+                ret(k.syscall(tid(1), req, c, mem).unwrap())
+            };
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, fd), 1);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, 2, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, fd), 0);
+        // dup3 O_CLOEXEC liga; dup3 sem flags limpa; F_DUPFD_CLOEXEC liga.
+        let req = SyscallRequest::new(NR_DUP3, [fd, 8, O_CLOEXEC, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, 8), 1);
+        let req = SyscallRequest::new(NR_DUP3, [fd, 9, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 9);
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, 9), 0);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, 1030, 0, 0, 0, 0]);
+        let dfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, dfd), 1);
+        // pipe2 -> fds vizinhos; fork + filho fecha/le/escreve/sai.
+        let req = SyscallRequest::new(NR_PIPE2, [0x1120, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let rfd = mem.read_u32(0x1120).unwrap() as u64;
+        let wfd = mem.read_u32(0x1124).unwrap() as u64;
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut cc = ctx();
+        let mut cm = mem.snapshot();
+        // Filho fecha o fd 3 herdado e o leitor do pipe: não afeta o pai.
+        let req = SyscallRequest::new(NR_CLOSE, [3, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        let req = SyscallRequest::new(NR_CLOSE, [rfd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
+        // Ler fd fechado no filho dá EBADF (tabela própria do filho).
+        let req = SyscallRequest::new(NR_READ, [rfd, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()),
+            -(EBADF as i64)
+        );
+        cm.write_bytes(0x1300, b"z").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x1300, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 1);
+        // Febre o write end herdado antes: o exit do filho derruba o último.
+        let req = SyscallRequest::new(NR_CLOSE, [wfd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_EXIT_GROUP, [7, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(2), req, &mut cc, &mut cm).unwrap(),
+            SyscallDisposition::Exit { code: 7 }
+        ));
+        // Pai ainda tem o fd 3 (CLOEXEC) e lê "z" + EOF do pipe.
+        assert_eq!(getfd(&mut k, &mut c, &mut mem, 3), 0);
+        let req = SyscallRequest::new(NR_READ, [rfd, 0x1200, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let mut b = [0u8; 1];
+        mem.read_bytes(0x1200, &mut b).unwrap();
+        assert_eq!(&b, b"z");
+        let req = SyscallRequest::new(NR_READ, [rfd, 0x1200, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // wait4 coleta o filho (WNOHANG).
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1240, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        assert_eq!(mem.read_u32(0x1240).unwrap(), 7 << 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
