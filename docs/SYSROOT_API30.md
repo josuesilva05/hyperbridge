@@ -833,8 +833,10 @@ retentativa escrevia em `0xe2` → SIGSEGV. A bridge agora liga também
 Quadragésimo terceiro teste (`proc5_probe_aarch64.elf` +
 `proc_exe_helper_aarch64.elf`): **`/proc/self/{exe,cmdline,status,stat}` por
 processo**. O kernel guarda `proc_cmdline` (argv separado por NUL) e
-`proc_exe` por pid; o fork herda os dois, `execve` bem-sucedido grava o
-caminho executado e o argv novo, e `wait4` limpa ao coletar o filho.
+`proc_exe`/`proc_environ` por pid; o fork herda os três, `execve`
+bem-sucedido grava o caminho executado, o argv e o envp novos, e `wait4`
+limpa ao coletar o filho. Diretórios sintéticos `/proc`, `/proc/self`,
+`/proc/self/fd` e `/proc/self/task` respondem a `opendir`/`getdents64`.
 `/proc/self/exe` (`newfstatat`/`readlinkat`) e `/proc/self/cmdline` usam o
 processo ativo; `status`/`stat` agora derivam pid/ppid/threads do pid da
 thread (antes fixavam o pid 1000 e os nomes globais). O probe confere o
