@@ -842,7 +842,7 @@ processo principal (exe `linker64`, cmdline padrão, Pid/Tgid/stat =
 getpid), um fork (herda cmdline/exe, mas status/stat têm o pid do filho) e
 um `execve` de helper estático que valida `/proc/self/exe` e
 `/proc/self/cmdline` (`helper\0hello\0world\0`) já no processo exec'd,
-enquanto o pai permanece inalterado → `"proc5 ok\n"`, exit 52 (~401
+enquanto o pai permanece inalterado → `"proc5 ok\n"`, exit 52 (~404
 fatias, `unsupported: []`; +1 teste unitário no kernel, 37 no total).
 
 Quadragésimo quarto teste (`proc6_probe_aarch64.elf` +
