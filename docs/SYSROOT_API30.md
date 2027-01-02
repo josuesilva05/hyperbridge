@@ -137,6 +137,11 @@ o crt0 chamar `__libc_init(..., &structors)` (`libc_init_dynamic.cpp`); nossos
 probes têm `_start` freestanding, então o destructor é registrado via
 `__cxa_atexit` (que é o mesmo mecanismo do `__cxa_finalize` do exit).
 
+Sétimo teste (`libc_io_probe_aarch64.elf`): `snprintf` (formatação), **stdio
+de arquivo** (`fopen`/`fread`/`fclose` lendo `/system/build.prop` do sysroot)
+e `qsort` com função de comparação chamada de volta pela libc — saída
+`"io ok\n"`, exit 16 (~355 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
