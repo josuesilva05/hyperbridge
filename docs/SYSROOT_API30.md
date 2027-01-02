@@ -221,6 +221,16 @@ deadline longo acordado por `pthread_cond_signal` de outra thread (retorna 0)
 → `"time ok\n"`, exit 23 (~408 fatias, `unsupported: []`). +2 testes
 unitários no kernel (relógios/nanosleep; timeout e bitset de futex).
 
+Décimo quinto teste (`expat_probe_aarch64.elf`): **callbacks de biblioteca
+chamando código do probe** — `dlopen("libexpat.so")` (parser XML do sysroot)
++ `dlsym("XML_ParserCreate"/"XML_SetUserData"/"XML_SetElementHandler"/
+"XML_Parse"/"XML_GetErrorCode"/"XML_ParserFree"/"XML_ExpatVersion")`. O XML é
+parseado em 2 pedaços (`isFinal` 0/1); os handlers `start`/`end` passados pelo
+probe são invocados de dentro do código JIT da biblioteca (contam elementos e
+leem atributos `id="7"`/`id="9"` via `const char**`); XML malformado devolve
+`Parse == 0` e `ErrorCode != 0` → `"expat ok\n"`, exit 24 (~408 fatias,
+`unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

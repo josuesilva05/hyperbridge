@@ -754,6 +754,40 @@ fn time_probe_checks_clocks_nanosleep_and_cond_timedwait() {
 }
 
 #[test]
+fn expat_probe_parses_xml_with_callbacks_into_probe_code() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // dlopen("libexpat.so") + callbacks do probe chamados pela biblioteca
+    // (start/end element), atributos, parse em 2 pedaços e XML malformado.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/expat_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 24
+        }),
+        "expat probe deveria sair com 24 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"expat ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
