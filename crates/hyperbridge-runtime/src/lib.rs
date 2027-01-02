@@ -584,6 +584,61 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn svc1_hle_log_through_runtime() {
+        use hyperbridge_core::JitInstanceId;
+        use hyperbridge_cpu::MiniStepExecutor;
+        use hyperbridge_memory::PageProtection;
+        use hyperbridge_syscall::MinimalKernel;
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .memory
+            .map_zeroed(0x1000, 8192, PageProtection::ALL)
+            .unwrap();
+        runtime.memory.write_bytes(0x2000, b"hle!").unwrap();
+        // movz x16,#1 ; movz x0,#0x2000 ; movz x1,#4 ; svc #1
+        // movz x8,#93 ; movz x0,#0 ; svc #0
+        for (i, w) in [
+            0xD280_0030u32,
+            0xD284_0000,
+            0xD280_0081,
+            0xD400_0021,
+            0xD280_0BA8,
+            0xD280_0000,
+            0xD400_0001,
+        ]
+        .iter()
+        .enumerate()
+        {
+            runtime.memory.write_u32(0x1000 + 4 * i as u64, *w).unwrap();
+        }
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(0x1000));
+        let mut kernel = MinimalKernel::new();
+        let mut executor = MiniStepExecutor;
+        let burst = runtime
+            .run_burst(
+                &mut executor,
+                JitInstanceId::from_raw(1),
+                64,
+                16,
+                &mut kernel,
+            )
+            .unwrap();
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 0
+            })
+        );
+        assert_eq!(kernel.hle_logs, vec![b"hle!".to_vec()]);
+        assert!(kernel.unsupported_host_calls.is_empty());
+        // svc #1 devolveu o comprimento em x0 antes do exit(0).
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn minimal_kernel_write_and_exit_through_runtime() {
         use hyperbridge_core::JitInstanceId;
         use hyperbridge_cpu::MiniStepExecutor;

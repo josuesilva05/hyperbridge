@@ -13,6 +13,10 @@ use hyperbridge_core::{
     GuestCpuContext, GuestThreadId, HostCallRequest, HostError, SyscallRequest,
 };
 use hyperbridge_dispatcher::{ExitServices, HostCallDisposition, SyscallDisposition};
+
+/// `svc #1` — HLE de libs de vendor (proposta §3.5). Id 1: `log(ptr, len)`
+/// lê `len` bytes da memória guest e anexa a `MinimalKernel::hle_logs`.
+pub const HLE_HOST_LOG: u32 = 1;
 use hyperbridge_memory::GuestMemory;
 
 // Números da ABI Linux aarch64 (asm-generic/unistd.h).
@@ -52,6 +56,10 @@ pub struct MinimalKernel {
     pub brk: u64,
     /// Números de syscall não implementados, na ordem em que chegaram.
     pub unsupported: Vec<u64>,
+    /// Mensagens capturadas via HLE `svc #1` (id [`HLE_HOST_LOG`]).
+    pub hle_logs: Vec<Vec<u8>>,
+    /// Ids de host call (`svc #1`) não implementados.
+    pub unsupported_host_calls: Vec<u32>,
     rng_state: u64,
 }
 
@@ -81,6 +89,8 @@ impl MinimalKernel {
             stderr: Vec::new(),
             brk: 0,
             unsupported: Vec::new(),
+            hle_logs: Vec::new(),
+            unsupported_host_calls: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -185,15 +195,30 @@ impl ExitServices for MinimalKernel {
         _thread_id: GuestThreadId,
         request: HostCallRequest,
         _context: &mut GuestCpuContext,
-        _memory: &mut GuestMemory,
+        memory: &mut GuestMemory,
     ) -> Result<HostCallDisposition, HostError> {
-        // HLE de libs de vendor (svc #1) entra no G3/G4.
-        let _ = request;
-        Err(HostError::new(
-            "kernel",
-            "unsupported_host_call",
-            format!("host call {} has no HLE handler yet", request.id),
-        ))
+        match request.id {
+            HLE_HOST_LOG => {
+                let len = request.args[1].min(MAX_IO_BYTES as u64) as usize;
+                let mut data = vec![0u8; len];
+                if memory.read_bytes(request.args[0], &mut data).is_err() {
+                    return Ok(HostCallDisposition::Complete {
+                        return_value: EFAULT.wrapping_neg(),
+                    });
+                }
+                self.hle_logs.push(data);
+                Ok(HostCallDisposition::Complete {
+                    return_value: len as u64,
+                })
+            }
+            other => {
+                // HLE desconhecido devolve -ENOSYS em x0 (não derruba a thread).
+                self.unsupported_host_calls.push(other);
+                Ok(HostCallDisposition::Complete {
+                    return_value: ENOSYS.wrapping_neg(),
+                })
+            }
+        }
     }
 }
 
@@ -246,6 +271,29 @@ mod tests {
         let req = SyscallRequest::new(NR_WRITE, [9, 0x1000, 2, 0, 0, 0]);
         let d = k.syscall(tid(1), req, &mut c, &mut mem).unwrap();
         assert_eq!(ret(d), -(EBADF as i64));
+    }
+
+    #[test]
+    fn hle_host_log_reads_guest_memory_and_unknown_returns_enosys() {
+        use hyperbridge_core::HostCallRequest;
+
+        let (mut k, mut mem) = setup();
+        mem.write_bytes(0x1000, b"hle-msg").unwrap();
+        let mut c = ctx();
+        let req = HostCallRequest::new(HLE_HOST_LOG, [0x1000, 7, 0, 0, 0, 0]);
+        let d = k.host_call(tid(1), req, &mut c, &mut mem).unwrap();
+        assert_eq!(d, HostCallDisposition::Complete { return_value: 7 });
+        assert_eq!(k.hle_logs, vec![b"hle-msg".to_vec()]);
+
+        let req = HostCallRequest::new(99, [0; 6]);
+        let d = k.host_call(tid(1), req, &mut c, &mut mem).unwrap();
+        assert_eq!(
+            d,
+            HostCallDisposition::Complete {
+                return_value: ENOSYS.wrapping_neg()
+            }
+        );
+        assert_eq!(k.unsupported_host_calls, vec![99]);
     }
 
     #[test]
