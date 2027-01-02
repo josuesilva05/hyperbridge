@@ -1037,6 +1037,40 @@ fn unix_probe_binds_listens_accepts_and_connects_by_path_and_abstract() {
 }
 
 #[test]
+fn proc_probe_reads_synthetic_proc_files_and_thread_names() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // /proc/self/{stat,statm,limits,status,comm}, /proc/self/task/<tid>/comm,
+    // pthread_setname_np/getname_np, prctl PR_SET/GET_NAME, sysinfo/getrusage.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/proc_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 31
+        }),
+        "proc probe deveria sair com 31 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"proc ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");

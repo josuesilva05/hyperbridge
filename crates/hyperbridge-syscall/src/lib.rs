@@ -83,6 +83,8 @@ pub const NR_GETPEERNAME: u64 = 205;
 pub const NR_ACCEPT4: u64 = 242;
 pub const NR_UNAME: u64 = 160;
 pub const NR_PRCTL: u64 = 167;
+pub const NR_GETRUSAGE: u64 = 165;
+pub const NR_SYSINFO: u64 = 179;
 pub const NR_GETTIMEOFDAY: u64 = 169;
 pub const NR_GETPID: u64 = 172;
 pub const NR_GETPPID: u64 = 173;
@@ -145,6 +147,26 @@ const RESERVE_LIMIT: u64 = 0x4_0000_0000;
 /// própria de 64 MiB a partir de 2 GiB.
 const HUGE_START: u64 = 0x8000_0000;
 const HUGE_STRIDE: u64 = 0x0400_0000;
+
+/// Conteúdo sintético de `/proc/self/limits`.
+const PROC_LIMITS: &str =
+    "Limit                     Soft Limit           Hard Limit           Units     \n\
+Max cpu time              unlimited            unlimited            seconds   \n\
+Max file size             unlimited            unlimited            bytes     \n\
+Max data size             unlimited            unlimited            bytes     \n\
+Max stack size            8388608              unlimited            bytes     \n\
+Max core file size        0                    unlimited            bytes     \n\
+Max resident set          unlimited            unlimited            bytes     \n\
+Max processes             unlimited            unlimited            processes \n\
+Max open files            32768                32768                files     \n\
+Max locked memory         67108864             67108864             bytes     \n\
+Max address space         unlimited            unlimited            bytes     \n\
+Max file locks            unlimited            unlimited            locks     \n\
+Max pending signals       15447                15447                signals   \n\
+Max msgqueue size         819200               819200               bytes     \n\
+Max nice priority         40                   40                             \n\
+Max realtime priority     0                    0                              \n\
+Max realtime timeout      unlimited            unlimited            us        \n";
 const STAT_SIZE: usize = 128;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 /// Capacidade do buffer de um pipe (estilo Linux: 64 KiB).
@@ -645,6 +667,8 @@ pub struct MinimalKernel {
     unix_bindings: BTreeMap<String, u64>,
     /// `accept` bloqueados, por tid lógico.
     pending_accept_ops: BTreeMap<u64, PendingAccept>,
+    /// Nome de thread (`prctl(PR_SET_NAME)`), por tid lógico; padrão "probe".
+    thread_names: BTreeMap<u64, String>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -806,6 +830,7 @@ impl MinimalKernel {
             next_socket_id: 1,
             unix_bindings: BTreeMap::new(),
             pending_accept_ops: BTreeMap::new(),
+            thread_names: BTreeMap::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -1009,34 +1034,12 @@ impl MinimalKernel {
         let accmode = flags & 3; // 0=RDONLY, 1=WRONLY, 2=RDWR
         let is_path = flags & 0o10000000 != 0; // O_PATH
         let create = flags & 0o100 != 0;
-        // /proc/self/maps sintético: VMAs derivadas do GuestMemory atual.
-        if path == "/proc/self/maps" {
-            let data = build_proc_maps(memory);
+        // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
+        if let Some(data) = self.synthetic_proc_file(&path, memory) {
             let fd = self.next_fd;
             self.next_fd += 1;
             self.files
-                .insert(fd, OpenFile::mem(data.into_bytes(), PathBuf::from(&path)));
-            return ok(fd);
-        }
-        // /proc/self/cmdline e /proc/self/status sintéticos (G3).
-        if path == "/proc/self/cmdline" {
-            let fd = self.next_fd;
-            self.next_fd += 1;
-            self.files.insert(
-                fd,
-                OpenFile::mem(b"/system/bin/probe\0".to_vec(), PathBuf::from(&path)),
-            );
-            return ok(fd);
-        }
-        if path == "/proc/self/status" {
-            let threads = self.logical_to_real.len() + 1;
-            let data = format!(
-                "Name:\tprobe\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{threads}\n"
-            );
-            let fd = self.next_fd;
-            self.next_fd += 1;
-            self.files
-                .insert(fd, OpenFile::mem(data.into_bytes(), PathBuf::from(&path)));
+                .insert(fd, OpenFile::mem(data, PathBuf::from(&path)));
             return ok(fd);
         }
         // Dispositivo nulo: o linker abre /dev/null (ou o alias selinux) O_RDWR.
@@ -3743,6 +3746,128 @@ impl MinimalKernel {
         ok(context.x[0])
     }
 
+    fn thread_name(&self, logical: u64) -> String {
+        self.thread_names
+            .get(&logical)
+            .cloned()
+            .unwrap_or_else(|| "probe".to_string())
+    }
+
+    /// Arquivos sintéticos de `/proc/self` (e `/proc/self/task/<tid>`).
+    fn synthetic_proc_file(&self, path: &str, memory: &GuestMemory) -> Option<Vec<u8>> {
+        match path {
+            "/proc/self/maps" => Some(build_proc_maps(memory).into_bytes()),
+            "/proc/self/cmdline" => Some(b"/system/bin/probe\0".to_vec()),
+            "/proc/self/status" => Some(self.build_proc_status(memory).into_bytes()),
+            "/proc/self/stat" => Some(self.build_proc_stat(1, memory).into_bytes()),
+            "/proc/self/statm" => Some(self.build_proc_statm(memory).into_bytes()),
+            "/proc/self/limits" => Some(PROC_LIMITS.as_bytes().to_vec()),
+            "/proc/self/comm" | "/proc/thread-self/comm" => {
+                Some(format!("{}\n", self.thread_name(1)).into_bytes())
+            }
+            _ => {
+                let rest = path.strip_prefix("/proc/self/task/")?;
+                let mut it = rest.splitn(2, '/');
+                let tid: u64 = it.next()?.parse().ok()?;
+                match it.next()? {
+                    "comm" => Some(format!("{}\n", self.thread_name(tid)).into_bytes()),
+                    "stat" => Some(self.build_proc_stat(tid, memory).into_bytes()),
+                    "status" => Some(self.build_proc_status(memory).into_bytes()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn build_proc_status(&self, memory: &GuestMemory) -> String {
+        let threads = self.logical_to_real.len() + 1;
+        let bytes = memory.mapped_bytes();
+        let vsize_kb = bytes / 1024;
+        let rss_kb = bytes / 1024;
+        let data_kb = bytes / 2048;
+        format!(
+            "Name:\t{name}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t1\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \nVmSize:\t{vsize_kb} kB\nVmRSS:\t{rss_kb} kB\nVmData:\t{data_kb} kB\nVmStk:\t132 kB\nVmExe:\t{vsize_kb} kB\nVmLib:\t0 kB\nVmPTE:\t64 kB\nThreads:\t{threads}\nSigQ:\t0/15447\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t00000000000003ff\nCapEff:\t00000000000003ff\nCapBnd:\t00000000000003ff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n",
+            name = self.thread_name(1),
+            pid = self.pid,
+        )
+    }
+
+    /// `/proc/<pid>/stat` com os 52 campos do formato Linux.
+    fn build_proc_stat(&self, tid: u64, memory: &GuestMemory) -> String {
+        let threads = self.logical_to_real.len() + 1;
+        let vsize = memory.mapped_bytes();
+        let rss = memory.mapped_pages();
+        let pid = self.pid as u64;
+        let name = self.thread_name(tid);
+        let mut f: Vec<String> = vec![
+            format!("{pid}"),
+            format!("({name})"),
+            "R".to_string(),
+            "1".to_string(),  // ppid
+            format!("{pid}"), // pgrp
+            format!("{pid}"), // session
+            "0".to_string(),  // tty_nr
+            "-1".to_string(), // tpgid
+            "4194304".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "20".to_string(), // priority
+            "0".to_string(),  // nice
+            format!("{threads}"),
+            "0".to_string(), // itrealvalue
+            "1".to_string(), // starttime
+            format!("{vsize}"),
+            format!("{rss}"),
+            u64::MAX.to_string(), // rsslim
+        ];
+        // Campos 25..36 (startcode..cnswap) e 37..51 (exit_signal..exit_code).
+        f.resize(36, "0".to_string());
+        f.push("17".to_string()); // exit_signal (SIGCHLD)
+        f.resize(52, "0".to_string());
+        let mut out = f.join(" ");
+        out.push('\n');
+        out
+    }
+
+    fn build_proc_statm(&self, memory: &GuestMemory) -> String {
+        let total = memory.mapped_bytes() / PAGE_SIZE;
+        let rss = memory.mapped_pages();
+        format!("{total} {rss} 0 0 0 0 0\n")
+    }
+
+    fn sysinfo(&self, addr: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        // layout arm64 (112 bytes): uptime i64, loads[3], totalram..freeswap
+        // (6 u64), procs u16 (+pad), totalhigh, freehigh, mem_unit u32.
+        let mut out = [0u8; 112];
+        let uptime = (self.now_ns() / 1_000_000_000) as i64;
+        out[0..8].copy_from_slice(&uptime.to_le_bytes());
+        out[32..40].copy_from_slice(&(4u64 << 30).to_le_bytes()); // totalram
+        out[40..48].copy_from_slice(&(2u64 << 30).to_le_bytes()); // freeram
+        let procs = (self.logical_to_real.len() + 1) as u16;
+        out[80..82].copy_from_slice(&procs.to_le_bytes());
+        out[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+        if write_guest(memory, addr, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn getrusage(&self, addr: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        if addr == 0 {
+            return err(EFAULT);
+        }
+        if write_guest(memory, addr, &[0u8; 144]).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
     fn is_reserved(&self, page: u64) -> bool {
         self.reservations
             .iter()
@@ -4037,13 +4162,34 @@ impl MinimalKernel {
         ok(dest)
     }
 
-    fn prctl(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+    fn prctl(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
         match a[0] {
-            15 => ok(0), // PR_SET_NAME
+            15 => {
+                // PR_SET_NAME: nome de thread (até 15 bytes).
+                if let Some(mut name) = read_c_string(memory, a[1], 16) {
+                    if !name.is_empty() {
+                        while !name.is_char_boundary(name.len().min(15)) {
+                            name.pop();
+                        }
+                        name.truncate(15);
+                        self.thread_names.insert(logical, name);
+                    }
+                }
+                ok(0)
+            }
             16 => {
-                let mut name = [0u8; 16];
-                name[..9].copy_from_slice(b"linker64\0");
-                if write_guest(memory, a[1], &name).is_err() {
+                // PR_GET_NAME: nome da thread atual em buffer de 16 bytes.
+                let name = self.thread_name(logical);
+                let mut buf = [0u8; 16];
+                let n = name.len().min(15);
+                buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+                if write_guest(memory, a[1], &buf).is_err() {
                     return err(EFAULT);
                 }
                 ok(0)
@@ -4120,7 +4266,9 @@ impl MinimalKernel {
             NR_MUNMAP => self.munmap(a[0], a[1], memory),
             NR_MREMAP => self.mremap(a, memory),
             NR_MPROTECT => self.mprotect(a[0], a[1], a[2], memory),
-            NR_PRCTL => self.prctl(a, memory),
+            NR_PRCTL => self.prctl(thread_id, a, memory),
+            NR_SYSINFO => self.sysinfo(a[0], memory),
+            NR_GETRUSAGE => self.getrusage(a[1], memory),
             NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
             NR_RT_SIGACTION => self.rt_sigaction(a, memory),
             NR_TGKILL => self.tgkill(thread_id, a, context, memory),
@@ -5375,5 +5523,80 @@ mod tests {
         assert_eq!(&b, b"SHADOW");
         assert_eq!(mem.protection(base + 0x4000), Some(PageProtection::READ));
         assert!(mem.protection(0x2000).is_none());
+    }
+
+    fn read_proc(
+        k: &mut MinimalKernel,
+        c: &mut GuestCpuContext,
+        mem: &mut GuestMemory,
+        path: &str,
+    ) -> Vec<u8> {
+        let mut p = path.as_bytes().to_vec();
+        p.push(0);
+        mem.write_bytes(0x1020, &p).unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1020, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, c, mem).unwrap()) as u64;
+        assert!(fd >= 3, "open {path}");
+        let req = SyscallRequest::new(NR_READ, [fd, 0x1200, 2048, 0, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, c, mem).unwrap()) as usize;
+        let req = SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, c, mem).unwrap()), 0);
+        let mut b = vec![0u8; n];
+        mem.read_bytes(0x1200, &mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn proc_stat_statm_limits_status_comm_prctl_and_sysinfo() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        let stat =
+            String::from_utf8(read_proc(&mut k, &mut c, &mut mem, "/proc/self/stat")).unwrap();
+        assert!(stat.starts_with("1000 (probe) R "), "{stat}");
+        assert_eq!(stat.trim_end().split(' ').count(), 52);
+        let statm =
+            String::from_utf8(read_proc(&mut k, &mut c, &mut mem, "/proc/self/statm")).unwrap();
+        let size: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+        assert!(size > 0);
+        let limits =
+            String::from_utf8(read_proc(&mut k, &mut c, &mut mem, "/proc/self/limits")).unwrap();
+        assert!(limits.contains("Max open files") && limits.contains("Max stack size"));
+        let status =
+            String::from_utf8(read_proc(&mut k, &mut c, &mut mem, "/proc/self/status")).unwrap();
+        assert!(status.contains("Name:\tprobe\n"));
+        assert!(status.contains("Threads:\t1\n"));
+        assert!(status.contains("VmSize:\t") && status.contains("CapEff:"));
+        let comm = read_proc(&mut k, &mut c, &mut mem, "/proc/self/comm");
+        assert_eq!(comm, b"probe\n");
+
+        // prctl(PR_SET_NAME) na tid lógica 7 -> PR_GET_NAME e task/7/comm.
+        mem.write_bytes(0x1100, b"worker1\0").unwrap();
+        let req = SyscallRequest::new(NR_PRCTL, [15, 0x1100, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(7), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1110, &[0u8; 16]).unwrap();
+        let req = SyscallRequest::new(NR_PRCTL, [16, 0x1110, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(7), req, &mut c, &mut mem).unwrap()), 0);
+        let mut nb = [0u8; 16];
+        mem.read_bytes(0x1110, &mut nb).unwrap();
+        assert_eq!(&nb[..7], b"worker1");
+        assert_eq!(nb[7], 0);
+        let tcomm = read_proc(&mut k, &mut c, &mut mem, "/proc/self/task/7/comm");
+        assert_eq!(tcomm, b"worker1\n");
+
+        // sysinfo: mem_unit=1, totalram/freeram > 0, procs >= 1.
+        let req = SyscallRequest::new(NR_SYSINFO, [0x1700, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u32(0x1700 + 104).unwrap(), 1);
+        assert!(mem.read_u64(0x1700 + 32).unwrap() > 0);
+        assert!(mem.read_u64(0x1700 + 40).unwrap() > 0);
+        let mut pb = [0u8; 2];
+        mem.read_bytes(0x1700 + 80, &mut pb).unwrap();
+        assert!(u16::from_le_bytes(pb) >= 1);
+        // getrusage: zera a estrutura de 144 bytes.
+        mem.write_bytes(0x1700, &[0xFFu8; 144]).unwrap();
+        let req = SyscallRequest::new(NR_GETRUSAGE, [0, 0x1700, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1700).unwrap(), 0);
+        assert_eq!(mem.read_u64(0x1700 + 136).unwrap(), 0);
     }
 }

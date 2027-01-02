@@ -343,6 +343,24 @@ libs em 12 GiB) cai dentro dos 16 GiB da page table do JIT. Com isso o CFI
 shadow é populado corretamente (`0x1` unchecked para libs sem `__cfi_check`,
 `0x1d` para libnetd_client) e `socket()`/`connect()` chegam ao kernel.
 
+Vigésimo segundo teste (`proc_probe_aarch64.elf`): **`/proc` sintético
+completo, nomes de thread, `sysinfo` e `getrusage`**. Kernel ganhou:
+`/proc/self/stat` (52 campos no formato Linux: pid, `(comm)`, estado `R`,
+ppid, pgrp, sessão, threads, vsize/rss de `GuestMemory`), `/proc/self/statm`,
+`/proc/self/limits` (16 limites padrão), `/proc/self/status` ampliado
+(Umask/State/Tgid/Ngid/Pid/PPid/FDSize/Groups/VmSize/VmRSS/VmData/VmStk/VmExe/
+VmPTE/Threads/SigQ/SigPnd/…/CapInh..CapAmb/NoNewPrivs/Seccomp),
+`/proc/self/comm`, `/proc/thread-self/comm`, `/proc/self/task/<tid>/comm|stat|status`
+e `prctl(PR_SET_NAME/PR_GET_NAME)` por tid lógico (`thread_names`, padrão
+"probe") — é o que `pthread_setname_np`/`pthread_getname_np` do bionic usam
+(o get lê `/proc/self/task/<gettid>/comm`). Também `sysinfo` (layout arm64 de
+112 bytes: uptime, totalram/freeram, procs, `mem_unit=1`) e `getrusage`
+(zera 144 bytes). O probe verifica stat (pid 1000, `(probe)`, `R`, ≥52
+campos), statm, limits, status, comm, worker com `pthread_setname_np("hbworker")`
+lido por `pthread_getname_np` e por `/proc/self/task/<tid>/comm`, `prctl` na
+main (`mainx`), `sysinfo` e `getrusage` → `"proc ok\n"`, exit 31 (~463
+fatias, `unsupported: []`). +1 teste unitário no kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
