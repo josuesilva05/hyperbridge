@@ -542,6 +542,31 @@ suportado no kernel (o driver executa dinâmicos via `linker64`), e `execve`
 a partir de um filho também troca a imagem do pai neste modelo — uso
 suportado é na thread principal ou no fim da vida do filho.
 
+Trigésimo primeiro teste (`sig4_probe_aarch64.elf`): **SIGPIPE real e
+disposições `SIG_DFL` terminais**. `sig_deliver` agora devolve um enum
+`SigDelivery { Frame(sig), Terminate(sig), Ignored }` com `resume_x0`
+personalizável no frame salvo: sinais fatais por default no Linux
+(1/2/3/4/6/7/8/11/13/15/24/25/31) sem handler **encerram** a thread —
+self-delivery vira `Exit{128+sig}`, filho fork-like registra
+`ChildExit::Signaled` para o `wait4` do pai, e cross-thread o pump do driver
+entrega via `try_deliver_pending` → `Terminate(sig)` +
+`MinimalKernel::handle_signal_termination` (robust death + saída do processo
++ `CLEARTID`, que acorda o `pthread_join`) + `Scheduler::force_exit`.
+SIGKILL/SIGSTOP ignoram a máscara. **SIGPIPE**: escrita em pipe/stream sem
+leitores levanta SIGPIPE antes de devolver `-EPIPE` — com handler, o frame
+salva `x0 = -EPIPE` e o `write` retorna `-1` após o `rt_sigreturn`; com
+`SIG_IGN`, só `-EPIPE`; com `SIG_DFL`, o processo morre por SIGPIPE.
+Escritores bloqueados acordados por `pipe_serve_writers` com `-EPIPE` também
+recebem o bit 13 pendente. Consequência: fixtures antigos que esperavam
+`-EPIPE` puro (`pipe_probe`, `socket_probe`) passaram a instalar
+`signal(SIGPIPE, SIG_IGN)` antes dessas fases. O probe cobre: handler de
+SIGPIPE (conta 1, `write` → `-1/EPIPE`), `SIG_IGN` (sem handler), filho que
+morre por `kill(self, SIGTERM)` (pai coleta `WIFSIGNALED` com status 15),
+worker bloqueado em `read` morto por `tkill(worker, SIGTERM)` cross-thread
+(`pthread_join` retorna) e, por fim, SIGPIPE default na main → processo
+morre com exit 141 → `"p1\np2\np3\np4\n"`, exit 141 (~419 fatias,
+`unsupported: []`). +1 teste unitário no kernel.
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

@@ -7,7 +7,8 @@
 //      65536); main escreve 100000 de uma vez -> bloqueia e retoma quando o
 //      leitor consome; confere padrao byte a byte.
 //   5) EOF: fecha a ponta de escrita -> read devolve 0.
-//   6) EPIPE: escreve com a ponta de leitura fechada -> -1 EPIPE.
+//   6) EPIPE: escreve com a ponta de leitura fechada -> -1 EPIPE
+//      (com SIGPIPE ignorado; o default encerraria o processo).
 // Saida esperada: "pipe ok\n"; exit(25). Falhas: 161..169.
 // Compilado/linkado com:
 //   clang --target=aarch64-linux-gnu -nostdlib -ffreestanding -O2 \
@@ -149,7 +150,10 @@ void _start(void) {
     if (r != 0) exit(169);
     close(fds[0]);
 
-    // 6) EPIPE: escrever sem leitor.
+    // 6) EPIPE: escrever sem leitor (SIGPIPE ignorado p/ nao morrer).
+    typedef void (*sighandler_t)(int);
+    extern sighandler_t signal(int sig, sighandler_t handler);
+    signal(13, (sighandler_t)1);
     if (pipe2(fds, 0) != 0) exit(161);
     close(fds[0]);
     *__errno() = 0;

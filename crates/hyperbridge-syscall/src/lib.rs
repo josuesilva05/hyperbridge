@@ -790,6 +790,8 @@ pub struct MinimalKernel {
     child_exits: BTreeMap<u64, ChildExit>,
     /// Threads bloqueadas em `wait4`.
     wait_waiters: Vec<WaitWaiter>,
+    /// Primeiro sinal fatal entregue (tid lógico, sinal) — diagnóstico.
+    terminated_by_signal: Option<(u64, u64)>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
     sig_suspend_old: BTreeMap<u64, u64>,
     /// `siginfo_t` enfileirado por `rt_sigqueueinfo`/`rt_tgsigqueueinfo`:
@@ -951,6 +953,22 @@ fn fill_stat_raw(size: u64, is_dir: bool, out: &mut [u8; STAT_SIZE]) {
     out[104..112].copy_from_slice(&MTIME.to_le_bytes()); // st_ctime
 }
 
+/// Resultado de uma tentativa de entrega de sinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigDelivery {
+    /// Frame montado: o handler roda (x0 = sig para ele).
+    Frame(u64),
+    /// Disposição padrão terminal: a thread/processo morre pelo sinal.
+    Terminate(u64),
+    /// Ignorado (SIG_IGN/DFL não-terminal) ou apenas pendente (bloqueado).
+    Ignored,
+}
+
+/// Disposição padrão (SIG_DFL) de terminação no Linux.
+fn default_terminates(sig: u64) -> bool {
+    matches!(sig, 1 | 2 | 3 | 4 | 6 | 7 | 8 | 11 | 13 | 15 | 24 | 25 | 31)
+}
+
 impl MinimalKernel {
     pub fn new() -> Self {
         Self {
@@ -990,6 +1008,7 @@ impl MinimalKernel {
             processes: BTreeMap::new(),
             child_exits: BTreeMap::new(),
             wait_waiters: Vec::new(),
+            terminated_by_signal: None,
             sig_suspend_old: BTreeMap::new(),
             sig_queued: BTreeMap::new(),
             pipes: BTreeMap::new(),
@@ -1093,6 +1112,7 @@ impl MinimalKernel {
         fd: u64,
         buf: u64,
         count: u64,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         if count == 0 {
@@ -1108,13 +1128,13 @@ impl MinimalKernel {
         }
         match self.files.get(&fd).map(|o| &o.data) {
             Some(FileData::Pipe { .. }) => {
-                return self.pipe_write(thread_id, fd, data, memory);
+                return self.pipe_write(thread_id, fd, data, context, memory);
             }
             Some(FileData::Eventfd { .. }) => {
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
             }
             Some(FileData::Socket { .. }) => {
-                return self.socket_write(thread_id, fd, data, memory);
+                return self.socket_write(thread_id, fd, data, context, memory);
             }
             _ => {}
         }
@@ -1127,6 +1147,7 @@ impl MinimalKernel {
         fd: u64,
         iov: u64,
         iovcnt: u64,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let cnt = iovcnt.min(64) as usize;
@@ -1151,14 +1172,14 @@ impl MinimalKernel {
         }
         match self.files.get(&fd).map(|o| &o.data) {
             Some(FileData::Pipe { .. }) => {
-                return self.pipe_write(thread_id, fd, data, memory);
+                return self.pipe_write(thread_id, fd, data, context, memory);
             }
             Some(FileData::Eventfd { .. }) => {
                 let count = data.len() as u64;
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
             }
             Some(FileData::Socket { .. }) => {
-                return self.socket_write(thread_id, fd, data, memory);
+                return self.socket_write(thread_id, fd, data, context, memory);
             }
             _ => {}
         }
@@ -1728,7 +1749,7 @@ impl MinimalKernel {
                 return;
             };
             if p.readers == 0 {
-                // Todas as pontas de leitura fecharam: EPIPE.
+                // Todas as pontas de leitura fecharam: EPIPE + SIGPIPE pendente.
                 p.write_waiters.remove(0);
                 if let Some(PendingPipeOp::Write { done, .. }) =
                     self.pending_pipe_ops.remove(&logical)
@@ -1740,6 +1761,8 @@ impl MinimalKernel {
                     };
                     self.wake_with_x0(logical, rv);
                 }
+                let e = self.sig_pending.entry(logical).or_insert(0);
+                *e |= 1u64 << (13 - 1);
                 continue;
             }
             let space = PIPE_CAP.saturating_sub(p.buf.len());
@@ -2025,6 +2048,7 @@ impl MinimalKernel {
         &mut self,
         thread_id: GuestThreadId,
         a: [u64; 6],
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (fd, msg_ptr) = (a[0], a[1]);
@@ -2153,7 +2177,7 @@ impl MinimalKernel {
         } else {
             false
         };
-        let d = self.socket_write(thread_id, fd, data, memory);
+        let d = self.socket_write(thread_id, fd, data, context, memory);
         if pushed {
             if let SyscallDisposition::Complete { return_value } = &d {
                 if (*return_value as i64) < 0 {
@@ -2234,9 +2258,10 @@ impl MinimalKernel {
         thread_id: GuestThreadId,
         fd: u64,
         data: Vec<u8>,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
-        let d = self.pipe_write_inner(thread_id, fd, data, memory);
+        let d = self.pipe_write_inner(thread_id, fd, data, context, memory);
         self.notify_pollers(memory);
         d
     }
@@ -2246,6 +2271,7 @@ impl MinimalKernel {
         thread_id: GuestThreadId,
         fd: u64,
         data: Vec<u8>,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let Some(of) = self.files.get(&fd) else {
@@ -2258,7 +2284,7 @@ impl MinimalKernel {
             return err(EBADF);
         }
         let nonblock = of.status_flags & O_NONBLOCK != 0;
-        self.pipe_write_pipe(thread_id, pipe_id, nonblock, data, memory)
+        self.pipe_write_pipe(thread_id, pipe_id, nonblock, data, context, memory)
     }
 
     /// Escrita em um pipe por id (compartilhada entre `pipe2` e sockets).
@@ -2268,13 +2294,14 @@ impl MinimalKernel {
         pipe_id: u64,
         nonblock: bool,
         data: Vec<u8>,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let Some(p) = self.pipes.get_mut(&pipe_id) else {
             return err(EBADF);
         };
         if p.readers == 0 {
-            return err(EPIPE);
+            return self.sigpipe_or_epipe(thread_id, context, memory);
         }
         if data.is_empty() {
             return ok(0);
@@ -2301,7 +2328,7 @@ impl MinimalKernel {
             if p.buf.len() < PIPE_CAP {
                 // Leitores consumiram e abriram espaço: continua o loop.
                 if p.readers == 0 {
-                    return err(EPIPE);
+                    return self.sigpipe_or_epipe(thread_id, context, memory);
                 }
                 continue;
             }
@@ -3254,9 +3281,10 @@ impl MinimalKernel {
         thread_id: GuestThreadId,
         fd: u64,
         data: Vec<u8>,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
-        let d = self.socket_write_inner(thread_id, fd, data, memory);
+        let d = self.socket_write_inner(thread_id, fd, data, context, memory);
         self.notify_pollers(memory);
         d
     }
@@ -3266,6 +3294,7 @@ impl MinimalKernel {
         thread_id: GuestThreadId,
         fd: u64,
         data: Vec<u8>,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (id, datagram, nonblock) = match self.socket_check(fd) {
@@ -3333,7 +3362,7 @@ impl MinimalKernel {
             self.pipe_serve_readers(tx, memory);
             return ok(data.len() as u64);
         }
-        self.pipe_write_pipe(thread_id, tx, nonblock, data, memory)
+        self.pipe_write_pipe(thread_id, tx, nonblock, data, context, memory)
     }
 
     /// Entrega um datagrama UDP ao socket vinculado a `(ip, porta)`.
@@ -3438,6 +3467,7 @@ impl MinimalKernel {
         &mut self,
         thread_id: GuestThreadId,
         a: [u64; 6],
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let (fd, buf, len) = (a[0], a[1], a[2]);
@@ -3469,7 +3499,7 @@ impl MinimalKernel {
                 Err(e) => return err(e),
             }
         }
-        self.socket_write(thread_id, fd, data, memory)
+        self.socket_write(thread_id, fd, data, context, memory)
     }
 
     fn recvfrom(
@@ -4460,6 +4490,19 @@ impl MinimalKernel {
 
     /// Registra a saída de um líder de processo e acorda um `wait4` do pai.
     fn record_process_exit(&mut self, logical: u64, code: i32, memory: &mut GuestMemory) {
+        self.record_process_exit_kind(logical, ChildExit::Exited(code), memory);
+    }
+
+    fn record_process_exit_signaled(&mut self, logical: u64, sig: u64, memory: &mut GuestMemory) {
+        self.record_process_exit_kind(logical, ChildExit::Signaled(sig), memory);
+    }
+
+    fn record_process_exit_kind(
+        &mut self,
+        logical: u64,
+        exit: ChildExit,
+        memory: &mut GuestMemory,
+    ) {
         if !self.is_process_leader(logical) {
             return;
         }
@@ -4467,7 +4510,7 @@ impl MinimalKernel {
         let Some(info) = self.processes.get(&pid).copied() else {
             return;
         };
-        self.child_exits.insert(pid, ChildExit::Exited(code));
+        self.child_exits.insert(pid, exit);
         let pos = self.wait_waiters.iter().position(|w| {
             w.parent == info.parent && (w.target == 0 || w.target == -1 || w.target == pid as i64)
         });
@@ -4478,6 +4521,27 @@ impl MinimalKernel {
             }
             self.processes.remove(&pid);
             self.wake_with_x0(w.logical, pid as i64);
+        }
+    }
+
+    /// Terminação por sinal fatal de outra thread (via pump do driver):
+    /// robust death + saída do processo + CLEARTID, como no caminho NR_EXIT.
+    /// O driver deve ainda marcar a thread como exited no scheduler.
+    pub fn handle_signal_termination(
+        &mut self,
+        thread_id: GuestThreadId,
+        sig: u64,
+        memory: &mut GuestMemory,
+    ) {
+        let logical = self.logical_tid(thread_id);
+        if self.terminated_by_signal.is_none() {
+            self.terminated_by_signal = Some((logical, sig));
+        }
+        self.handle_thread_exit_robust(logical, memory);
+        self.record_process_exit_signaled(logical, sig, memory);
+        if let Some(addr) = self.clear_child_tid.remove(&logical) {
+            let _ = write_guest(memory, addr, &[0u8; 4]);
+            self.wake_futex(untag(addr), usize::MAX, FUTEX_BITSET_MATCH_ANY);
         }
     }
 
@@ -5534,24 +5598,40 @@ impl MinimalKernel {
         &mut self,
         logical: u64,
         sig: u64,
+        resume_x0: i64,
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
-    ) -> Option<u64> {
+    ) -> SigDelivery {
         if sig == 0 || sig > 64 {
-            return None;
+            return SigDelivery::Ignored;
         }
         let bit = 1u64 << (sig - 1);
+        // SIGKILL(9)/SIGSTOP(19) não podem ser bloqueados.
+        let unblockable = sig == 9 || sig == 19;
         let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
-        if mask & bit != 0 {
+        if !unblockable && mask & bit != 0 {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e |= bit;
-            return None;
+            return SigDelivery::Ignored;
         }
-        let act = self.sigactions.get(&sig).copied()?;
-        if act.handler == 0 || act.handler == 1 {
-            // SIG_DFL/SIG_IGN: ignora (sem terminar o processo no G3).
-            return None;
+        let act = self.sigactions.get(&sig).copied();
+        let handler = act.map(|a| a.handler).unwrap_or(0);
+        if handler == 1 {
+            return SigDelivery::Ignored; // SIG_IGN
         }
+        if handler == 0 {
+            // SIG_DFL: termina apenas para sinais fatais; os demais ignoram
+            // (SIGSTOP/parada não modelada neste kernel).
+            if default_terminates(sig) {
+                if self.terminated_by_signal.is_none() {
+                    self.terminated_by_signal = Some((logical, sig));
+                }
+                self.record_process_exit_signaled(logical, sig, memory);
+                return SigDelivery::Terminate(sig);
+            }
+            return SigDelivery::Ignored;
+        }
+        let act = act.unwrap();
         // SA_ONSTACK: usa o topo da pilha alternativa se o SP atual não estiver nela.
         let mut stack_top = context.sp;
         if act.flags & SA_ONSTACK != 0 {
@@ -5568,7 +5648,7 @@ impl MinimalKernel {
         let mut frame = vec![0u8; SIG_FRAME_SIZE as usize];
         frame[0..8].copy_from_slice(&SIG_FRAME_MAGIC.to_le_bytes());
         let mut saved = context.clone();
-        saved.x[0] = 0; // retorno da syscall interrompida (visto no rt_sigreturn)
+        saved.x[0] = resume_x0 as u64; // retorno da syscall interrompida
         for (i, reg) in saved.x.iter().enumerate() {
             frame[8 + i * 8..16 + i * 8].copy_from_slice(&reg.to_le_bytes());
         }
@@ -5578,7 +5658,7 @@ impl MinimalKernel {
         frame[276..280].copy_from_slice(&saved.fpcr.to_le_bytes());
         frame[280..284].copy_from_slice(&saved.fpsr.to_le_bytes());
         if write_guest(memory, frame_sp, &frame).is_err() {
-            return None;
+            return SigDelivery::Ignored;
         }
         if act.flags & 0x4 != 0 {
             // Handler SA_SIGINFO: entrega o siginfo enfileirado, se houver.
@@ -5609,7 +5689,25 @@ impl MinimalKernel {
         context.x[30] = restorer;
         context.x[1] = if sa_siginfo { frame_sp + 0x180 } else { 0 };
         context.x[2] = if sa_siginfo { frame_sp + 0x1c0 } else { 0 };
-        Some(sig)
+        SigDelivery::Frame(sig)
+    }
+
+    /// SIGPIPE de uma escrita sem leitor: entrega ao handler (a escrita
+    /// retorna -EPIPE via rt_sigreturn), termina no DFL fatal, ou só -EPIPE.
+    fn sigpipe_or_epipe(
+        &mut self,
+        thread_id: GuestThreadId,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        match self.sig_deliver(logical, 13, -(EPIPE as i64), context, memory) {
+            SigDelivery::Frame(sig) => ok(sig),
+            SigDelivery::Terminate(sig) => SyscallDisposition::Exit {
+                code: 128 + sig as i32,
+            },
+            SigDelivery::Ignored => err(EPIPE),
+        }
     }
 
     /// Entrega para a thread `tid` (lógico): a corrente entrega de forma
@@ -5627,9 +5725,12 @@ impl MinimalKernel {
         }
         let logical = self.logical_tid(thread_id);
         if tid == 0 || tid == logical {
-            match self.sig_deliver(logical, sig, context, memory) {
-                Some(s) => ok(s),
-                None => ok(0),
+            match self.sig_deliver(logical, sig, 0, context, memory) {
+                SigDelivery::Frame(s) => ok(s),
+                SigDelivery::Terminate(s) => SyscallDisposition::Exit {
+                    code: 128 + s as i32,
+                },
+                SigDelivery::Ignored => ok(0),
             }
         } else {
             if sig != 0 {
@@ -5658,7 +5759,7 @@ impl MinimalKernel {
         thread_id: GuestThreadId,
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
-    ) -> Option<u64> {
+    ) -> Option<SigDelivery> {
         let logical = self.logical_tid(thread_id);
         let pend = self.sig_pending.get(&logical).copied().unwrap_or(0);
         let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
@@ -5675,11 +5776,14 @@ impl MinimalKernel {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e &= !(1u64 << (sig - 1));
         }
-        let res = self.sig_deliver(logical, sig, context, memory);
+        let res = self.sig_deliver(logical, sig, 0, context, memory);
         if let Some(old) = suspend_old {
             self.sig_masks.insert(logical, old);
         }
-        res
+        match res {
+            SigDelivery::Ignored => None,
+            other => Some(other),
+        }
     }
 
     fn take_queued_siginfo(&mut self, logical: u64, sig: u64) -> Option<Vec<u8>> {
@@ -5836,10 +5940,16 @@ impl MinimalKernel {
             }
             // Entrega com a máscara nova ativa; restaura a antiga em seguida
             // (o handler já roda com a máscara anterior).
-            let delivered = self.sig_deliver(logical, sig, context, memory);
+            let delivered = self.sig_deliver(logical, sig, 0, context, memory);
             self.sig_masks.insert(logical, old);
-            if let Some(s) = delivered {
-                return ok(s);
+            match delivered {
+                SigDelivery::Frame(s) => return ok(s),
+                SigDelivery::Terminate(s) => {
+                    return SyscallDisposition::Exit {
+                        code: 128 + s as i32,
+                    }
+                }
+                SigDelivery::Ignored => {}
             }
             return err(EINTR);
         }
@@ -5884,9 +5994,12 @@ impl MinimalKernel {
             self.sig_queued.insert((target, sig), buf);
         }
         if target == logical {
-            match self.sig_deliver(logical, sig, context, memory) {
-                Some(s) => ok(s),
-                None => ok(0),
+            match self.sig_deliver(logical, sig, 0, context, memory) {
+                SigDelivery::Frame(s) => ok(s),
+                SigDelivery::Terminate(s) => SyscallDisposition::Exit {
+                    code: 128 + s as i32,
+                },
+                SigDelivery::Ignored => ok(0),
             }
         } else {
             let e = self.sig_pending.entry(target).or_insert(0);
@@ -5942,9 +6055,12 @@ impl MinimalKernel {
             return err(ESRCH);
         }
         let logical = self.logical_tid(thread_id);
-        match self.sig_deliver(logical, sig, context, memory) {
-            Some(s) => ok(s),
-            None => ok(0),
+        match self.sig_deliver(logical, sig, 0, context, memory) {
+            SigDelivery::Frame(s) => ok(s),
+            SigDelivery::Terminate(s) => SyscallDisposition::Exit {
+                code: 128 + s as i32,
+            },
+            SigDelivery::Ignored => ok(0),
         }
     }
 
@@ -5993,8 +6109,14 @@ impl MinimalKernel {
                 let e = self.sig_pending.entry(logical).or_insert(0);
                 *e &= !(1u64 << (sig - 1));
             }
-            if let Some(s) = self.sig_deliver(logical, sig, context, memory) {
-                return ok(s);
+            match self.sig_deliver(logical, sig, 0, context, memory) {
+                SigDelivery::Frame(s) => return ok(s),
+                SigDelivery::Terminate(s) => {
+                    return SyscallDisposition::Exit {
+                        code: 128 + s as i32,
+                    }
+                }
+                SigDelivery::Ignored => {}
             }
         }
         ok(0)
@@ -6559,8 +6681,8 @@ impl MinimalKernel {
             self.call_log.push((request.number, a));
         }
         match request.number {
-            NR_WRITE => self.write(thread_id, a[0], a[1], a[2], memory),
-            NR_WRITEV => self.writev(thread_id, a[0], a[1], a[2], memory),
+            NR_WRITE => self.write(thread_id, a[0], a[1], a[2], context, memory),
+            NR_WRITEV => self.writev(thread_id, a[0], a[1], a[2], context, memory),
             NR_READ => self.read_common(thread_id, a[0], a[1], a[2], None, memory),
             NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
             NR_PIPE2 => self.pipe2(a, memory),
@@ -6650,9 +6772,9 @@ impl MinimalKernel {
             NR_GETSOCKNAME => self.getsockname(a, memory),
             NR_GETPEERNAME => self.getpeername(a, memory),
             NR_SOCKETPAIR => self.socketpair(a, memory),
-            NR_SENDTO => self.sendto(thread_id, a, memory),
+            NR_SENDTO => self.sendto(thread_id, a, context, memory),
             NR_RECVFROM => self.recvfrom(thread_id, a, memory),
-            NR_SENDMSG => self.sendmsg(thread_id, a, memory),
+            NR_SENDMSG => self.sendmsg(thread_id, a, context, memory),
             NR_RECVMSG => self.recvmsg(thread_id, a, memory),
             NR_SETSOCKOPT => ok(0),
             NR_GETSOCKOPT => self.getsockopt(a, memory),
@@ -7521,6 +7643,10 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
 
         // EPIPE: fecha a leitura (fd 3) do outro pipe (fd 5/6) e escreve.
+        // Com SIGPIPE em SIG_IGN a escrita devolve -EPIPE sem entregar sinal.
+        mem.write_bytes(0x1400, &1u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [13, 0x1400, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_CLOSE, [5, 0, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_WRITE, [w6, 0x1300, 1, 0, 0, 0]);
@@ -8191,7 +8317,10 @@ mod tests {
         let mut tctx = ctx();
         tctx.pc = 0x56780;
         tctx.sp = 0x80F00;
-        assert_eq!(k.try_deliver_pending(tid(2), &mut tctx, &mut mem), Some(12));
+        assert_eq!(
+            k.try_deliver_pending(tid(2), &mut tctx, &mut mem),
+            Some(SigDelivery::Frame(12))
+        );
         assert_eq!(tctx.pc, 0x4000);
         assert_eq!(tctx.x[30], 0x7FFF_0000);
         assert_eq!(tctx.sp, (0x80F00u64 - SIG_FRAME_SIZE) & !0xF);
@@ -8303,7 +8432,10 @@ mod tests {
         let mut tctx = ctx();
         tctx.pc = 0x1234;
         tctx.sp = 0x80F00;
-        assert_eq!(k.try_deliver_pending(tid(1), &mut tctx, &mut mem), Some(10));
+        assert_eq!(
+            k.try_deliver_pending(tid(1), &mut tctx, &mut mem),
+            Some(SigDelivery::Frame(10))
+        );
         assert_eq!(tctx.pc, 0x4000);
         let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0, 0x1600, 8, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
@@ -8623,5 +8755,58 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ECHILD as i64)
         );
+    }
+
+    #[test]
+    fn sigpipe_handler_ignore_and_fatal_default_delivery() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        c.pc = 0x12340;
+        c.sp = 0x80F00;
+        // Handler de SIGPIPE (13) em 0x4000.
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [13, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // pipe2 -> fds 3,4; fecha a leitura; write -> handler (x0=13) com o
+        // frame salvando x0=-EPIPE; rt_sigreturn devolve -EPIPE.
+        let req = SyscallRequest::new(NR_PIPE2, [0x1100, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let (rfd, wfd) = (
+            mem.read_u32(0x1100).unwrap() as u64,
+            mem.read_u32(0x1104).unwrap() as u64,
+        );
+        let req = SyscallRequest::new(NR_CLOSE, [rfd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1200, &[0x41u8]).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 13);
+        assert_eq!(c.pc, 0x4000);
+        let req = SyscallRequest::new(NR_RT_SIGRETURN, [0; 6]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPIPE as i64)
+        );
+        assert_eq!(c.pc, 0x12340);
+        // SIG_IGN (handler=1): write devolve -EPIPE sem entregar.
+        mem.write_bytes(0x1000, &1u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [13, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPIPE as i64)
+        );
+        assert_eq!(c.pc, 0x12340);
+        // SIGTERM (15) com SIG_DFL via kill(self): Exit{128+15}.
+        let req = SyscallRequest::new(NR_KILL, [k.pid as u64, 15, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Exit { code: 143 }
+        );
+        assert_eq!(k.terminated_by_signal, Some((1000, 15)));
     }
 }

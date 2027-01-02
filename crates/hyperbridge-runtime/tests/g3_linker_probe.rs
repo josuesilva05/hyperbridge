@@ -18,7 +18,7 @@ use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
 use hyperbridge_memory::PageProtection;
 use hyperbridge_runtime::Runtime;
-use hyperbridge_syscall::MinimalKernel;
+use hyperbridge_syscall::{MinimalKernel, SigDelivery};
 
 const MAIN_BIAS: u64 = 0x1000_0000;
 /// Bias do linker64: precisa ser != 0 porque AT_BASE==0 faz o bionic interpretar
@@ -79,13 +79,24 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
         let _ = runtime.scheduler.wake(real);
         // Sinal pendente para a thread acordada (kill/tkill cross-thread):
         // monta o frame no contexto salvo e põe x0 = sig para o handler; se
-        // não houver handler, tenta servir um rt_sigtimedwait bloqueado.
+        // não houver handler, tenta servir um rt_sigtimedwait bloqueado; se
+        // for fatal (SIG_DFL), termina a thread (books do kernel + force_exit).
+        let mut terminate: Option<u64> = None;
         if let Ok(ctx) = runtime.scheduler.context_mut(real) {
-            if let Some(sig) = kernel.try_deliver_pending(real, ctx, &mut runtime.memory) {
-                ctx.set_x0(sig);
-            } else if let Some(rv) = kernel.try_wake_sigwait(real, &mut runtime.memory) {
-                ctx.set_x0(rv as u64);
+            match kernel.try_deliver_pending(real, ctx, &mut runtime.memory) {
+                Some(SigDelivery::Frame(sig)) => ctx.set_x0(sig),
+                Some(SigDelivery::Terminate(sig)) => terminate = Some(sig),
+                None => {
+                    if let Some(rv) = kernel.try_wake_sigwait(real, &mut runtime.memory) {
+                        ctx.set_x0(rv as u64);
+                    }
+                }
+                Some(SigDelivery::Ignored) => {}
             }
+        }
+        if let Some(sig) = terminate {
+            kernel.handle_signal_termination(real, sig, &mut runtime.memory);
+            let _ = runtime.scheduler.force_exit(real, 128 + sig as i32);
         }
     }
 }
@@ -1353,6 +1364,41 @@ fn proc2_probe_forks_waits_and_execs_static_binary() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"kid\nexec ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn sig4_probe_checks_sigpipe_and_fatal_default_signals() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // SIGPIPE com handler (write -> handler + -EPIPE), SIG_IGN, filho morre
+    // por SIGTERM (wait4 sinalizado), worker morre por tkill cross-thread e
+    // main morre por SIGPIPE default (exit 141).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/sig4_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 141
+        }),
+        "sig4 probe deveria sair com 141 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"p1\np2\np3\np4\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

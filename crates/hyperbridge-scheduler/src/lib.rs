@@ -353,6 +353,27 @@ impl Scheduler {
         }
     }
 
+    /// Marca uma thread como `EXITED` à força (ex.: término por sinal fatal
+    /// entregue pelo driver): sai da fila de prontas e perde o lease, se houver.
+    pub fn force_exit(&mut self, id: GuestThreadId, code: i32) -> Result<bool, SchedulerError> {
+        let state = self.state(id)?;
+        match state {
+            ThreadState::Blocked | ThreadState::Waiting | ThreadState::Ready => {
+                self.ready.retain(|&ready| ready != id);
+                if let Some(thread) = self.threads.get_mut(&id) {
+                    thread.state = ThreadState::Exited;
+                    thread.exit_code = Some(code);
+                    thread.wait_reason = None;
+                    if let Some(inst) = thread.running_on.take() {
+                        self.instances.remove(&inst);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Retoma uma thread `STOPPED` (ex.: após `SIGCONT`/`PTRACE_CONT`).
     pub fn resume(&mut self, id: GuestThreadId) -> Result<(), SchedulerError> {
         let state = self.state(id)?;

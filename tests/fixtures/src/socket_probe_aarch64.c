@@ -88,6 +88,10 @@ static void* blocking_recv(void* arg) {
 }
 
 void _start(void) {
+    // SIGPIPE ignorado: as fases 2/3 esperam -1 EPIPE sem morrer.
+    typedef void (*sighandler_t)(int);
+    extern sighandler_t signal(int sig, sighandler_t handler);
+    signal(13, (sighandler_t)1);
     int sv[2] = {-1, -1};
     char buf[32];
 
