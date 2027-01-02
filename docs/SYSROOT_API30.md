@@ -877,6 +877,14 @@ tag/mensagem/prioridade e que o system não vaza para o main, depois lê o
 system separadamente → `"logcat ok\n"`, exit 54 (~426 fatias,
 `unsupported: []`; teste unitário do kernel ampliado com o leitor logdr).
 
+Complementos de memória/arquivos: `madvise`, `msync`, `mlock`/`munlock`,
+`mlockall`/`munlockall`, `mincore` (valida páginas mapeadas; `mincore`
+devolve 1/0 por página) e `membarrier` (no-op) — arm64 227..233/283 — e
+`openat("/proc/self/fd/N")` (ou `/dev/fd/N`) duplicando o descritor com
+`try_clone` + refs (`O_CLOEXEC` do novo fd respeitado). Cobertos por
+`madvise_msync_mlock_mincore_and_proc_self_fd_open` (39 testes unitários no
+kernel).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

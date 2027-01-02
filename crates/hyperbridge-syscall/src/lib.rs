@@ -137,6 +137,14 @@ pub const NR_MPROTECT: u64 = 226;
 pub const NR_PRLIMIT64: u64 = 261;
 pub const NR_GETRANDOM: u64 = 278;
 pub const NR_STATX: u64 = 291;
+pub const NR_MSYNC: u64 = 227;
+pub const NR_MLOCK: u64 = 228;
+pub const NR_MUNLOCK: u64 = 229;
+pub const NR_MLOCKALL: u64 = 230;
+pub const NR_MUNLOCKALL: u64 = 231;
+pub const NR_MINCORE: u64 = 232;
+pub const NR_MADVISE: u64 = 233;
+pub const NR_MEMBARRIER: u64 = 283;
 
 // Erros como retorno negativo (x0 = -errno).
 pub const ENOENT: u64 = 2;
@@ -1849,7 +1857,28 @@ impl MinimalKernel {
         let trunc = flags & 0o1000 != 0; // O_TRUNC
         let cloexec = flags & O_CLOEXEC != 0;
         let status = (flags & (O_NONBLOCK | 0o2000)) | accmode; // NONBLOCK|APPEND|accmode
-                                                                // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
+                                                                // Reabrir /proc/self/fd/N (ou /dev/fd/N) duplica o fd indicado.
+        if let Some(rest) = path
+            .strip_prefix("/proc/self/fd/")
+            .or_else(|| path.strip_prefix("/dev/fd/"))
+        {
+            let Ok(target) = rest.parse::<u64>() else {
+                return err(ENOENT);
+            };
+            let Some(of) = self.files.get(&target) else {
+                return err(ENOENT);
+            };
+            let Ok(mut clone) = of.try_clone() else {
+                return err(EIO);
+            };
+            clone.cloexec = cloexec;
+            self.note_dup(&clone);
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(fd, clone);
+            return ok(fd);
+        }
+        // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
         if let Some(data) = self.synthetic_proc_file(&path, memory) {
             let fd = self.next_fd;
             self.next_fd += 1;
@@ -2125,6 +2154,81 @@ impl MinimalKernel {
             Ok(()) => ok(0),
             Err(e) => err(Self::io_errno(&e)),
         }
+    }
+
+    /// Valida um intervalo mapeado p/ chamadas de memória (`madvise`,
+    /// `msync`, `mlock`): páginas precisam existir.
+    fn check_mapped_range(&self, memory: &GuestMemory, addr: u64, len: u64) -> Result<(), u64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(EINVAL)?;
+        if end < addr {
+            return Err(EINVAL);
+        }
+        let mut page = addr & !PAGE_MASK;
+        while page < end {
+            if !memory.is_mapped(page) {
+                return Err(ENOMEM);
+            }
+            page = page.checked_add(PAGE_SIZE).ok_or(ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    /// `madvise(addr, len, advice)`: valida páginas mapeadas; no-op (não há
+    /// NUMA/reclaim no guest simulado).
+    fn madvise(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let advice = a[2] as i32;
+        const KNOWN: [i32; 25] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24,
+        ];
+        if !KNOWN.contains(&advice) {
+            return err(EINVAL);
+        }
+        match self.check_mapped_range(memory, a[0], a[1]) {
+            Ok(()) => ok(0),
+            Err(e) => err(e),
+        }
+    }
+
+    fn msync(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        match self.check_mapped_range(memory, a[0], a[1]) {
+            Ok(()) => ok(0),
+            Err(e) => err(e),
+        }
+    }
+
+    fn mlock(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        match self.check_mapped_range(memory, a[0], a[1]) {
+            Ok(()) => ok(0),
+            Err(e) => err(e),
+        }
+    }
+
+    /// `mincore(addr, len, vec)`: 1 para página residente/mapeada, 0 caso
+    /// contrário (o kernel só marca páginas mapeadas).
+    fn mincore(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (addr, len, vec) = (a[0], a[1], a[2]);
+        if vec == 0 || addr & PAGE_MASK != 0 {
+            return err(EINVAL);
+        }
+        if len == 0 {
+            return ok(0);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let mut out = vec![0u8; pages as usize];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let page = addr.wrapping_add((i as u64) * PAGE_SIZE);
+            if memory.is_mapped(page) {
+                *slot = 1;
+            }
+        }
+        if write_guest(memory, vec, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
     }
 
     /// `truncate(path, length)`.
@@ -8260,6 +8364,12 @@ impl MinimalKernel {
             NR_MMAP => self.mmap(pid, a, memory),
             NR_MUNMAP => self.munmap(pid, a[0], a[1], memory),
             NR_MREMAP => self.mremap(pid, a, memory),
+            NR_MADVISE => self.madvise(a, memory),
+            NR_MSYNC => self.msync(a, memory),
+            NR_MLOCK | NR_MUNLOCK => self.mlock(a, memory),
+            NR_MLOCKALL | NR_MUNLOCKALL => ok(0),
+            NR_MINCORE => self.mincore(a, memory),
+            NR_MEMBARRIER => ok(0),
             NR_MPROTECT => self.mprotect(pid, a[0], a[1], a[2], memory),
             NR_PRCTL => self.prctl(thread_id, a, memory),
             NR_SYSINFO => self.sysinfo(a[0], memory),
@@ -10699,6 +10809,55 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(2), req, &mut cc, &mut cm).unwrap()), 0);
         assert_eq!(cm.read_u64(0x1440).unwrap(), 0x9999);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn madvise_msync_mlock_mincore_and_proc_self_fd_open() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        let buf = [0u8; 8];
+        mem.write_bytes(0x1100, &buf).unwrap();
+        // madvise/msync/mlock em faixa mapeada (0x1000..0x2000) -> 0.
+        let req = SyscallRequest::new(NR_MADVISE, [0x1000, 0x1000, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MADVISE, [0x1000, 0x1000, 99, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        let req = SyscallRequest::new(NR_MADVISE, [0x9000, 0x1000, 4, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOMEM as i64)
+        );
+        let req = SyscallRequest::new(NR_MSYNC, [0x1000, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MLOCK, [0x1000, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // mincore: página mapeada=1, não mapeada=0.
+        let req = SyscallRequest::new(NR_MINCORE, [0x1000, 0x2000, 0x1100, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut vec = [0u8; 2];
+        mem.read_bytes(0x1100, &mut vec).unwrap();
+        assert_eq!(vec, [1, 0]);
+        // Abrir /proc/self/fd/N duplica o fd (pipe compartilha o mesmo estado).
+        let req = SyscallRequest::new(NR_OPENAT, [(-100i64) as u64, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOENT as i64)
+        );
+        mem.write_bytes(0x1200, b"/dev/zero\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [(-100i64) as u64, 0x1200, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(fd, 3);
+        mem.write_bytes(0x1210, b"/proc/self/fd/3\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [(-100i64) as u64, 0x1210, 0, 0, 0, 0]);
+        let fd2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(fd2, 4);
+        for fd in [fd, fd2] {
+            let req = SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]);
+            assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        }
     }
 
     #[test]
