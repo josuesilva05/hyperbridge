@@ -35,6 +35,7 @@ MiB = 1 << 20
 EXTRACT_PATTERNS = [
     "system/bin/bootstrap/linker64",
     "system/bin/linker64",
+    "system/bin/toybox",
     "system/lib64/bootstrap/*",
     "system/lib64/*.so",
     "system/build.prop",

@@ -885,6 +885,23 @@ devolve 1/0 por página) e `membarrier` (no-op) — arm64 227..233/283 — e
 `madvise_msync_mlock_mincore_and_proc_self_fd_open` (39 testes unitários no
 kernel).
 
+Quadragésimo sexto teste (`aosp_toybox_probe_aarch64.elf`): **binário real
+da imagem AOSP API 30** (`/system/bin/toybox`, extraído do `system.ext4`
+pelo `sysroot_from_super.py`, que agora inclui `system/bin/toybox` no
+subconjunto; fica fora do repositório). O probe faz `fork` + `execve`
+dinâmico de `/system/bin/toybox` com argv de applets — `toybox echo "toybox
+hello"`, `toybox pwd` (cwd `/`) e `toybox false` (exit 1) — e confere
+stdout e status. O kernel carrega o PIE e o `linker64`, e o linker resolve
+as 8 NEEDED reais (`libcrypto`, `libz`, `liblog`, `libprocessgroup`,
+`libselinux`, `libc`, `libm`, `libdl`) sem nenhuma syscall ausente
+(`unsupported: []`) → `"toybox hello\n/\ntoybox ok\n"`, exit 55 (~2630
+fatias, porque o exec dinâmico+libs é mais pesado; sem teste unitário novo
+no kernel). O teste é pulado se `/system/bin/toybox` não estiver no sysroot;
+com o script de extração atualizado ele roda. As syscalls observadas nesse
+caminho real incluem `rt_sigaction`, `umask`, `fstat`/`openat` O_CLOEXEC,
+`mmap` de libs e `mmap` anônimo, `prctl`/futex e `exit_group` — tudo já
+coberto pelo kernel.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
