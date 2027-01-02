@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hyperbridge_core::{GuestCpuContext, GuestThreadId, JitInstanceId};
+use hyperbridge_core::{GuestCpuContext, GuestException, GuestThreadId, JitInstanceId};
 use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
 use hyperbridge_memory::PageProtection;
@@ -228,6 +228,32 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
         );
     } else {
         eprintln!("regs: (thread já coletada)");
+    }
+    // Em falha de decodificação do JIT, mostra as instruções ao redor do PC.
+    if let Some(DispatchOutcome::GuestException {
+        exception: GuestException::Unhandled { pc, .. },
+        ..
+    }) = &last_outcome
+    {
+        eprintln!(
+            "protection @ {pc:#x}: {:?}",
+            runtime.memory.protection(pc & !0xfff)
+        );
+        let start = pc.saturating_sub(8) & !3;
+        let page = start & !0xfff;
+        if let Some(ptr) = runtime.memory.page_host_ptr(page) {
+            let off = (start - page) as usize;
+            let mut b = [0u8; 16];
+            // SAFETY: página mapeada; leitura crua p/ diagnóstico de opcode.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr.add(off), b.as_mut_ptr(), 16);
+            }
+            let w: Vec<u32> = b
+                .chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            eprintln!("insn dump @ {start:#x}: {w:08x?} (pc={pc:#x})");
+        }
     }
     let tail = kernel.call_log.len().saturating_sub(14);
     for (nr, args) in &kernel.call_log[tail..] {
@@ -627,6 +653,41 @@ fn cxx_probe_throws_and_catches_with_libcxx_unwinder() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"cxx ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn crypto_probe_dlopens_libcrypto_and_computes_sha256() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // dlopen("libcrypto.so") (biblioteca real da AOSP, ~1.1 MiB, milhares de
+    // relocs + constructors) + dlsym("SHA256")/"OpenSSL_version".
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/crypto_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 22
+        }),
+        "crypto probe deveria sair com 22 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"crypto ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

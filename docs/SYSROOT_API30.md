@@ -190,6 +190,19 @@ do `ld.bfd`) não gera `PT_GNU_EH_FRAME` por padrão — é preciso linkar com
 termina como “uncaught exception”. (O `ld.lld` só passou a emitir o header por
 padrão em versões mais novas.)
 
+Décimo terceiro teste (`crypto_probe_aarch64.elf`): **biblioteca real pesada
+via `dlopen`** — `libcrypto.so` da AOSP (na verdade **BoringSSL**, ~1.1 MiB,
+API compatível OpenSSL) + `dlsym("SHA256")` sobre `"abc"` comparado ao digest
+conhecido (`ba7816bf…15ad`) e `OpenSSL_version` não-vazia. Exercita dlopen de
+uma `.so` grande (milhares de relocações, constructors, `getrandom`,
+`getauxval`/`AT_HWCAP` só com CRC32, `mmap`/`mprotect` do secalloc/bss) e
+código criptográfico pesado no JIT → `"crypto ok\n"`, exit 22 (~522 fatias,
+`unsupported: []`). **Lição (JIT)**: o `populate_page_table` agora põe na
+read page table também páginas **X-only** (`prot.read || prot.exec`): o
+fetch de código do Dynarmic usa a read page table, e o `mprotect(PROT_EXEC)`
+que o BoringSSL/linker faz em código deixava a página X-only → o JIT lia
+zeros e caía em `InterpreterFallback` (opcode `0x00000000`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

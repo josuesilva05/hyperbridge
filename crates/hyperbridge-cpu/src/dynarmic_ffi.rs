@@ -235,7 +235,11 @@ fn populate_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: 
             continue;
         }
         let host = ptr as usize;
-        if prot.read {
+        // Página executável também entra na tabela de leitura: o fetch de
+        // código do JIT usa a read page table, e páginas X-only (o linker
+        // bionic faz `mprotect(PROT_EXEC)` em código) precisam ser lidas
+        // para tradução (senão o JIT lê zeros → InterpreterFallback).
+        if prot.read || prot.exec {
             page_table[index] = host;
         }
         if prot.write {
