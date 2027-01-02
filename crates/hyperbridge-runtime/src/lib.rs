@@ -105,6 +105,18 @@ impl Runtime {
         self.dispatcher.diagnostics()
     }
 
+    /// Memória do processo dono da chave (0 = principal; pid = snapshot
+    /// forkado). Usada pelo driver para entregar sinais/frames na memória
+    /// certa de processos filhos.
+    pub fn memory_mut_for_key(&mut self, key: u64) -> &mut GuestMemory {
+        if key != 0 {
+            if let Some(slot) = self.extra_memories.get_mut(&key) {
+                return slot.as_mut();
+            }
+        }
+        &mut self.memory
+    }
+
     /// Executa uma fatia de UMA thread pronta no executor informado e
     /// despacha o `ExitReason` resultante (laço G1 completo sem Dynarmic
     /// quando `executor` é o `MiniStepExecutor` de spike).

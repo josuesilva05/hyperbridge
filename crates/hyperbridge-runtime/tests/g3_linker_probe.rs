@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use hyperbridge_core::{GuestCpuContext, GuestException, GuestThreadId, JitInstanceId};
 use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
-use hyperbridge_dispatcher::DispatchOutcome;
+use hyperbridge_dispatcher::{DispatchOutcome, ExitServices};
 use hyperbridge_memory::PageProtection;
 use hyperbridge_runtime::Runtime;
 use hyperbridge_scheduler::ThreadState;
@@ -82,25 +82,36 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
             let _ = runtime.set_thread_x0(real, v as u64);
         }
         let _ = runtime.scheduler.wake(real);
-        // Sinal pendente para a thread acordada (kill/tkill cross-thread):
-        // monta o frame no contexto salvo e põe x0 = sig para o handler; se
-        // não houver handler, tenta servir um rt_sigtimedwait bloqueado; se
-        // for fatal (SIG_DFL), termina a thread (books do kernel + force_exit).
+        // Sinal pendente para a thread acordada (kill/tkill/SIGCHLD): monta
+        // o frame na memória DO PROCESSO dela (forkados têm snapshot próprio)
+        // e no contexto salvo; põe x0 = sig no handler. Sem handler, tenta
+        // servir um rt_sigtimedwait bloqueado; fatal (SIG_DFL) termina a
+        // thread (books do kernel + force_exit).
         let mut terminate: Option<u64> = None;
-        if let Ok(ctx) = runtime.scheduler.context_mut(real) {
-            match kernel.try_deliver_pending(real, ctx, &mut runtime.memory) {
+        let Ok(mut ctx) = runtime.scheduler.context(real).cloned() else {
+            continue;
+        };
+        let mem_key = kernel.guest_memory_key(real);
+        {
+            let memory = runtime.memory_mut_for_key(mem_key);
+            match kernel.try_deliver_pending(real, &mut ctx, memory) {
                 Some(SigDelivery::Frame(sig)) => ctx.set_x0(sig),
                 Some(SigDelivery::Terminate(sig)) => terminate = Some(sig),
                 None => {
-                    if let Some(rv) = kernel.try_wake_sigwait(real, &mut runtime.memory) {
+                    if let Some(rv) = kernel.try_wake_sigwait(real, memory) {
                         ctx.set_x0(rv as u64);
                     }
                 }
                 Some(SigDelivery::Ignored) | Some(SigDelivery::Stop(_)) => {}
             }
+            if let Some(sig) = terminate {
+                kernel.handle_signal_termination(real, sig, memory);
+            }
+        }
+        if let Ok(c) = runtime.scheduler.context_mut(real) {
+            *c = ctx;
         }
         if let Some(sig) = terminate {
-            kernel.handle_signal_termination(real, sig, &mut runtime.memory);
             let _ = runtime.scheduler.force_exit(real, 128 + sig as i32);
         }
     }
@@ -2160,6 +2171,46 @@ fn aosp_logcat_real_binary_reads_virtual_logd() {
         "stdout sem as mensagens: {stdout:?}"
     );
     assert!(stdout.ends_with("aosp-logcat ok\n"));
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn aosp_sh_real_binary_runs_script_with_toybox() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    if !root.join("system").join("bin").join("sh").exists()
+        || !root.join("system").join("bin").join("toybox").exists()
+    {
+        eprintln!("skip: /system/bin/sh ou toybox ausente no sysroot (rode sysroot_from_super.py)");
+        return;
+    }
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/aosp_sh_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 57
+        }),
+        "sh real probe deveria sair com 57 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert_eq!(stdout, "shell ok\ninner\nsh ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

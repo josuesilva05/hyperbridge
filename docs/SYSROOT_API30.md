@@ -919,6 +919,23 @@ mensagem (`[prio][tag\0][msg\0]`, `len` incluindo o NUL) — sem ele o
 NUL (aparecia "real log on" em vez de "one"). Teste unitário do kernel
 estendido para `dup(1)`/write.
 
+Quadragésimo oitavo teste (`aosp_sh_probe_aarch64.elf`): **shell real do
+AOSP** (`/system/bin/sh`, também extraído pelo `sysroot_from_super.py`) via
+fork+execve dinâmico rodando `sh -c 'echo shell ok; toybox echo inner'`
+(usa toybox real) → `"shell ok\ninner\nsh ok\n"`, exit 57 (~1604 fatias,
+`unsupported: []`). O shell real (mksh) revelou duas peças de processo/sinal:
+(1) o kernel não gerava **SIGCHLD** ao terminar filho; `mksh` instala handler
+de SIGCHLD (17) e espera com `rt_sigsuspend`, então filho que sai agora
+enfileira SIGCHLD para o pai (`queue_sigchld`, com `sig_pending_info`
+`si_code=CLD_*`/`si_pid`) e pede wake quando há handler; (2) o pump de sinais
+montava o frame de sinal sempre em `runtime.memory` (principal) — para
+processos forkados o frame precisa ir na memória do processo da thread
+(`Runtime::memory_mut_for_key`, chave `guest_memory_key(real)`), senão o
+handler do filho lia uma stack sem frame. O pump agora clona o contexto,
+muta o frame na memória do processo certo e regrava o contexto. Teste
+unitário do kernel `sigchld_queued_to_parent_handler_on_child_exit` (40 no
+total). O shell real então faz `wait4`/`SIGCHLD`/exec do toybox correto.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

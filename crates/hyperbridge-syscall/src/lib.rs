@@ -5681,6 +5681,9 @@ impl MinimalKernel {
         self.child_events.entry(pid).or_default().push_back(exit);
         let parent = self.processes.get(&pid).map(|i| i.parent).unwrap_or(0);
         self.wake_child_waiters(pid, parent, memory);
+        if Self::event_is_terminal(exit) && parent != 0 {
+            self.queue_sigchld(parent, pid, exit);
+        }
     }
 
     /// Registra um evento não-terminal (parada/continuação) de um filho.
@@ -5736,6 +5739,34 @@ impl MinimalKernel {
         }
         let _ = memory;
         self.wake_with_x0(w.logical, pid as i64);
+    }
+
+    /// Enfileira SIGCHLD para o processo pai quando o filho termina
+    /// (Exited/Signaled), se o pai tem handler instalado (ex.: mksh, que
+    /// espera o filho com `sigsuspend` + handler de SIGCHLD).
+    fn queue_sigchld(&mut self, parent: u64, child_pid: u64, event: ChildExit) {
+        let code = match event {
+            ChildExit::Exited(_) => 1,   // CLD_EXITED
+            ChildExit::Signaled(_) => 2, // CLD_KILLED
+            ChildExit::Stopped(_) => 5,  // CLD_STOPPED
+            ChildExit::Continued => 6,   // CLD_CONTINUED
+        };
+        let handler = self
+            .proc_sigaction(parent, 17)
+            .map(|a| a.handler)
+            .unwrap_or(0);
+        if handler <= 1 {
+            return;
+        }
+        let bit = 1u64 << 16;
+        let entry = self.sig_pending.entry(parent).or_insert(0);
+        *entry |= bit;
+        self.sig_pending_info
+            .insert((parent, 17), (code, 0, child_pid as u32));
+        let real = self.real_of_logical(parent);
+        if !self.wake_requests.contains(&real) {
+            self.wake_requests.push(real);
+        }
     }
 
     /// Terminação por sinal fatal de outra thread (via pump do driver):
@@ -10933,6 +10964,37 @@ mod tests {
         assert!(k.stdout.ends_with(b"out"));
         let req = SyscallRequest::new(NR_CLOSE, [out_fd, 0, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+    }
+
+    #[test]
+    fn sigchld_queued_to_parent_handler_on_child_exit() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x6000, PageProtection::ALL).unwrap();
+        let mut c = ctx();
+        c.sp = 0x7f00;
+        // Handler SIGCHLD (17) SA_SIGINFO em 0x4000.
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &4u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [17, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Fork + exit do filho: SIGCHLD fica pendente e pede wake do pai.
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut cc = ctx();
+        let mut cm = mem.snapshot();
+        let req = SyscallRequest::new(NR_EXIT_GROUP, [5, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(2), req, &mut cc, &mut cm).unwrap(),
+            SyscallDisposition::Exit { code: 5 }
+        ));
+        assert!(k.sig_pending.get(&1000).copied().unwrap_or(0) & (1 << 16) != 0);
+        assert!(k.take_wake_requests().contains(&tid(1)));
+        let delivery = k.try_deliver_pending(tid(1), &mut c, &mut mem);
+        assert_eq!(delivery, Some(SigDelivery::Frame(17)));
+        assert_eq!(c.pc, 0x4000);
     }
 
     #[test]
