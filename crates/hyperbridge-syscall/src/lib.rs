@@ -412,6 +412,9 @@ struct SocketState {
     /// Conectado ao `logd` virtual (`/dev/socket/logdw`): escritas viram
     /// registros em `android_log_raw`.
     logd: bool,
+    /// Cliente do leitor virtual `/dev/socket/logdr` (comandos de logcat:
+    /// escritas geram frames `log_msg` no rx_pipe).
+    logdr_client: bool,
 }
 
 /// Processo filho criado por `clone` fork-like: pai (pid lógico).
@@ -3090,6 +3093,7 @@ impl MinimalKernel {
                 inet_bound: None,
                 inet_peer: None,
                 logd: false,
+                logdr_client: false,
             },
         );
         let fd = self.next_fd;
@@ -3106,7 +3110,7 @@ impl MinimalKernel {
     fn socket_syscall(&mut self, a: [u64; 6]) -> SyscallDisposition {
         let (domain, ty, proto) = (a[0], a[1], a[2]);
         let base = ty & 0xFF;
-        if base != 1 && base != 2 {
+        if base != 1 && base != 2 && base != 5 {
             return err(EINVAL);
         }
         match domain {
@@ -3114,8 +3118,12 @@ impl MinimalKernel {
                 if proto != 0 {
                     return err(EPROTONOSUPPORT);
                 }
-                let (_, fd) =
-                    self.blank_socket(base == 2, ty & O_NONBLOCK != 0, ty & O_CLOEXEC != 0, false);
+                let (_, fd) = self.blank_socket(
+                    base == 2 || base == 5,
+                    ty & O_NONBLOCK != 0,
+                    ty & O_CLOEXEC != 0,
+                    false,
+                );
                 ok(fd)
             }
             2 => {
@@ -3234,13 +3242,13 @@ impl MinimalKernel {
             return err(EAFNOSUPPORT);
         }
         let base = ty & 0xFF;
-        if base != 1 && base != 2 {
+        if base != 1 && base != 2 && base != 5 {
             return err(EINVAL);
         }
         if sv_ptr == 0 {
             return err(EFAULT);
         }
-        let datagram = base == 2;
+        let datagram = base == 2 || base == 5;
         let nonblock = ty & O_NONBLOCK != 0;
         let p_ab = self.new_channel();
         let p_ba = self.new_channel();
@@ -3266,6 +3274,7 @@ impl MinimalKernel {
             inet_bound: None,
             inet_peer: None,
             logd: false,
+            logdr_client: false,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -3691,6 +3700,7 @@ impl MinimalKernel {
                 inet_bound: Some(listener_addr),
                 inet_peer: Some(client_addr),
                 logd: false,
+                logdr_client: false,
             },
         );
         if let Some(st) = self.sockets.get_mut(&id) {
@@ -3730,6 +3740,25 @@ impl MinimalKernel {
             Ok(None) => return err(EINVAL),
             Err(e) => return err(e),
         };
+        // logd virtual: cliente leitor /dev/socket/logdr (SOCK_SEQPACKET).
+        if key == "/dev/socket/logdr" {
+            let rx = self.new_channel();
+            if let Some(p) = self.pipes.get_mut(&rx) {
+                p.writers = 0; // respostas do kernel; EOF após drenar
+            }
+            let Some(st) = self.sockets.get_mut(&id) else {
+                return err(EBADF);
+            };
+            st.rx_pipe = rx;
+            st.rx_owned = true;
+            st.tx_pipe = 0;
+            st.tx_owned = false;
+            st.read_closed = false;
+            st.write_closed = false;
+            st.logdr_client = true;
+            st.bound_path = Some(key);
+            return ok(0);
+        }
         // logd virtual: aceita datagramas de log em /dev/socket/logdw.
         if datagram && Self::is_logd_path(&key) {
             let Some(st) = self.sockets.get_mut(&id) else {
@@ -3813,6 +3842,7 @@ impl MinimalKernel {
                 inet_bound: None,
                 inet_peer: None,
                 logd: false,
+                logdr_client: false,
             },
         );
         {
@@ -4031,6 +4061,12 @@ impl MinimalKernel {
             self.record_android_log(data);
             return ok(n);
         }
+        if st.logdr_client {
+            let rx = st.rx_pipe;
+            let n = data.len() as u64;
+            self.serve_logdr(rx, &data);
+            return ok(n);
+        }
         let (tx, write_closed) = (st.tx_pipe, st.write_closed);
         if write_closed {
             return err(EPIPE);
@@ -4149,6 +4185,94 @@ impl MinimalKernel {
     /// Caminhos do `logd` virtual (socket de datagramas de log do Android).
     fn is_logd_path(key: &str) -> bool {
         key == "/dev/socket/logdw" || key == "/dev/socket/logd"
+    }
+
+    /// Monta um `struct log_msg` (cabeçalho logger_entry_v4 de 28 bytes +
+    /// payload `[prio][tag\0][msg]`) para um log capturado.
+    fn build_log_msg(log: &AndroidLog) -> Vec<u8> {
+        let payload_len = 1 + log.tag.len() + 1 + log.message.len();
+        let mut out = vec![0u8; 28 + payload_len];
+        out[0..2].copy_from_slice(&(payload_len as u16).to_le_bytes());
+        out[2..4].copy_from_slice(&28u16.to_le_bytes());
+        out[4..8].copy_from_slice(&(log.pid as i32).to_le_bytes());
+        out[8..12].copy_from_slice(&(log.pid as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&log.sec.to_le_bytes());
+        out[16..20].copy_from_slice(&log.nsec.to_le_bytes());
+        out[20..24].copy_from_slice(&(log.id as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let mut o = 28;
+        out[o] = log.priority;
+        o += 1;
+        out[o..o + log.tag.len()].copy_from_slice(log.tag.as_bytes());
+        o += log.tag.len();
+        out[o] = 0;
+        o += 1;
+        out[o..o + log.message.len()].copy_from_slice(log.message.as_bytes());
+        out
+    }
+
+    /// Atende um comando do leitor `logdr` (dumpAndClose/stream lids=...
+    /// [tail=...] [start=s.ns] [pid=...]): enfileira um frame `log_msg` por
+    /// entrada no `rx_pipe` do cliente.
+    fn serve_logdr(&mut self, rx: u64, cmd: &[u8]) {
+        let text = String::from_utf8_lossy(cmd);
+        let text = text.trim_end_matches('\0');
+        let mut lids: Vec<u8> = Vec::new();
+        let mut tail: usize = 0;
+        let mut pid_filter: Option<u32> = None;
+        let mut start: Option<(u32, u32)> = None;
+        for tok in text.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("lids=") {
+                for part in rest.split(',') {
+                    if let Ok(v) = part.parse::<u8>() {
+                        lids.push(v);
+                    }
+                }
+            } else if let Some(rest) = tok.strip_prefix("tail=") {
+                tail = rest.parse().unwrap_or(0);
+            } else if let Some(rest) = tok.strip_prefix("pid=") {
+                pid_filter = rest.parse().ok();
+            } else if let Some(rest) = tok.strip_prefix("start=") {
+                let mut it = rest.splitn(2, '.');
+                let s = it.next().and_then(|v| v.parse().ok());
+                let n = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                if let Some(s) = s {
+                    start = Some((s, n));
+                }
+            }
+        }
+        let mut selected: Vec<AndroidLog> = self
+            .android_logs
+            .iter()
+            .filter(|log| {
+                let id_ok = lids.is_empty() || lids.contains(&log.id);
+                let pid_ok = match pid_filter {
+                    Some(p) if p != 0 => log.pid as u32 == p,
+                    _ => true,
+                };
+                let start_ok = match start {
+                    Some((s, n)) => (log.sec, log.nsec) >= (s, n),
+                    None => true,
+                };
+                id_ok && pid_ok && start_ok
+            })
+            .cloned()
+            .collect();
+        if tail > 0 && selected.len() > tail {
+            selected.drain(..selected.len() - tail);
+        }
+        let mut total = 0usize;
+        if let Some(p) = self.pipes.get_mut(&rx) {
+            for log in &selected {
+                let msg = Self::build_log_msg(log);
+                if total + 4 + msg.len() > PIPE_CAP {
+                    break;
+                }
+                p.buf.extend((msg.len() as u32).to_le_bytes());
+                p.buf.extend(msg.iter().copied());
+                total += 4 + msg.len();
+            }
+        }
     }
 
     /// Registra um datagrama enviado ao `logd` virtual (cru + parseado).
@@ -10557,6 +10681,45 @@ mod tests {
             msg.len() as i64
         );
         assert_eq!(k.android_logs.len(), 2);
+        // Cliente leitor /dev/socket/logdr (SOCK_SEQPACKET=5): comando
+        // dumpAndClose lids=0 devolve um frame log_msg por entrada.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 5, 0, 0, 0, 0]);
+        let fd2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd2 >= 3);
+        let lpath = b"/dev/socket/logdr";
+        mem.write_bytes(0x1800, &1u16.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1802, lpath).unwrap();
+        mem.write_bytes(0x1802 + lpath.len() as u64, &[0]).unwrap();
+        let req = SyscallRequest::new(
+            NR_CONNECT,
+            [fd2, 0x1800, (2 + lpath.len() + 1) as u64, 0, 0, 0],
+        );
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let cmd = b"dumpAndClose lids=0 tail=10";
+        mem.write_bytes(0x1840, cmd).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd2, 0x1840, cmd.len() as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            cmd.len() as i64
+        );
+        for expected in ["hello", "hello"] {
+            let req = SyscallRequest::new(NR_READ, [fd2, 0x1900, 256, 0, 0, 0]);
+            let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+            assert!(n > 32);
+            let mut frame = vec![0u8; n];
+            mem.read_bytes(0x1900, &mut frame).unwrap();
+            assert_eq!(u16::from_le_bytes([frame[0], frame[1]]) as usize, n - 28);
+            assert_eq!(u16::from_le_bytes([frame[2], frame[3]]), 28);
+            assert_eq!(
+                u32::from_le_bytes(frame[12..16].try_into().unwrap()),
+                0x4433_2211
+            );
+            assert_eq!(frame[28], 5);
+            assert_eq!(&frame[29..34], b"hbtag");
+            assert_eq!(&frame[35..35 + expected.len()], expected.as_bytes());
+        }
+        let req = SyscallRequest::new(NR_READ, [fd2, 0x1900, 256, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
     }
 
     #[test]

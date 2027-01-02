@@ -859,6 +859,22 @@ resetado (exit 80); o pai confere que seu estado não mudou e que
 `/proc/self/cwd` aponta `/system` → `"proc6 ok\n"`, exit 53 (~389 fatias,
 `unsupported: []`; +1 teste unitário no kernel, 38 no total).
 
+Quadragésimo quinto teste (`logcat_probe_aarch64.elf`): **leitura dos
+buffers do logd virtual** via `liblog.so` real (`android_logger_list_open` /
+`android_logger_list_read` / `android_logger_list_free`). A liblog conecta
+em `/dev/socket/logdr` com `SOCK_SEQPACKET` (`socket(5)`, agora aceito no
+AF_UNIX) e envia um comando textual `dumpAndClose lids=... [tail=%u]
+[ timeout=%u start=%u.%09u] [ pid=%u]`; o kernel atende o comando,
+filtra `android_logs` por id/pid/start/tail e enfileira um frame
+`struct log_msg` por entrada (`logger_entry_v4` 28 B: len/hdr_size/pid/tid/
+sec/nsec/lid/uid + payload `[prio][tag\0][msg]`) no canal rx do cliente.
+O probe escreve três logs (main `__android_log_write` INFO, system
+`__android_log_buf_write` WARN, main `__android_log_print` ERROR), lê o
+buffer main (modo O_RDONLY → `dumpAndClose`, `tail=10`) conferindo
+tag/mensagem/prioridade e que o system não vaza para o main, depois lê o
+system separadamente → `"logcat ok\n"`, exit 54 (~426 fatias,
+`unsupported: []`; teste unitário do kernel ampliado com o leitor logdr).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
