@@ -27,6 +27,9 @@ pub const HLE_HOST_LOG: u32 = 1;
 
 // Números da ABI Linux aarch64 (asm-generic/unistd.h).
 pub const NR_EVENTFD2: u64 = 19;
+pub const NR_EPOLL_CREATE1: u64 = 20;
+pub const NR_EPOLL_CTL: u64 = 21;
+pub const NR_EPOLL_PWAIT: u64 = 22;
 pub const NR_DUP: u64 = 23;
 pub const NR_DUP3: u64 = 24;
 pub const NR_FCNTL: u64 = 25;
@@ -89,6 +92,7 @@ pub const ENOENT: u64 = 2;
 pub const EIO: u64 = 5;
 pub const EBADF: u64 = 9;
 pub const EAGAIN: u64 = 11;
+pub const EEXIST: u64 = 17;
 pub const ENOMEM: u64 = 12;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
@@ -194,6 +198,22 @@ struct PollWaiter {
     deadline_ns: Option<u64>,
 }
 
+/// Instância de epoll (`epoll_create1`): interesse (fd -> (events, data)) e
+/// threads bloqueadas em `epoll_pwait`.
+#[derive(Debug, Default)]
+struct EpollState {
+    items: BTreeMap<u64, (u32, u64)>,
+    waiters: Vec<EpollWaiter>,
+}
+
+#[derive(Debug)]
+struct EpollWaiter {
+    logical: u64,
+    events_ptr: u64,
+    maxevents: usize,
+    deadline_ns: Option<u64>,
+}
+
 /// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
 #[derive(Debug, Clone, Copy)]
 struct FutexWaiter {
@@ -223,6 +243,10 @@ enum FileData {
     },
     /// eventfd (`eventfd2`): id no kernel.
     Eventfd {
+        id: u64,
+    },
+    /// Instância de epoll (`epoll_create1`): id no kernel.
+    Epoll {
         id: u64,
     },
 }
@@ -277,6 +301,14 @@ impl OpenFile {
         }
     }
 
+    fn epoll(id: u64) -> Self {
+        Self {
+            data: FileData::Epoll { id },
+            path: PathBuf::from("anon_inode:[eventpoll]"),
+            status_flags: 2,
+        }
+    }
+
     /// Lê até `out.len()` bytes (de `offset` se dado; senão da posição atual).
     fn read_into(&mut self, offset: Option<u64>, out: &mut [u8]) -> std::io::Result<usize> {
         match &mut self.data {
@@ -305,10 +337,9 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "pipe",
-            )),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipe"),
+            ),
         }
     }
 
@@ -328,10 +359,9 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "pipe",
-            )),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipe"),
+            ),
         }
     }
 
@@ -340,7 +370,7 @@ impl OpenFile {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } => Ok(0),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Ok(0),
         }
     }
 
@@ -349,7 +379,7 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } => Ok(0),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Ok(0),
         }
     }
 
@@ -364,10 +394,9 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
-            FileData::Pipe { .. } | FileData::Eventfd { .. } => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ESPIPE",
-            )),
+            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ESPIPE"),
+            ),
         }
     }
 
@@ -387,6 +416,7 @@ impl OpenFile {
                 write: *write,
             },
             FileData::Eventfd { id } => FileData::Eventfd { id: *id },
+            FileData::Epoll { id } => FileData::Epoll { id: *id },
         };
         Ok(OpenFile {
             data,
@@ -418,7 +448,7 @@ impl OpenFile {
                 out[16..20].copy_from_slice(&0o010600u32.to_le_bytes());
                 true
             }
-            FileData::Eventfd { .. } => {
+            FileData::Eventfd { .. } | FileData::Epoll { .. } => {
                 fill_stat_raw(0, false, out);
                 // S_IFREG | 0600 (anon_inode)
                 out[16..20].copy_from_slice(&0o100600u32.to_le_bytes());
@@ -496,6 +526,9 @@ pub struct MinimalKernel {
     pending_eventfd_ops: BTreeMap<u64, PendingEventfdOp>,
     /// Threads bloqueadas em `ppoll`.
     poll_waiters: Vec<PollWaiter>,
+    /// Instâncias de epoll: id -> estado.
+    epolls: BTreeMap<u64, EpollState>,
+    next_epoll_id: u64,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -650,6 +683,8 @@ impl MinimalKernel {
             next_eventfd_id: 1,
             pending_eventfd_ops: BTreeMap::new(),
             poll_waiters: Vec::new(),
+            epolls: BTreeMap::new(),
+            next_epoll_id: 1,
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -1010,8 +1045,16 @@ impl MinimalKernel {
     fn close(&mut self, fd: u64, memory: &mut GuestMemory) -> SyscallDisposition {
         match self.files.remove(&fd) {
             Some(of) => {
-                if let FileData::Pipe { pipe_id, write } = of.data {
-                    self.pipe_close_end(pipe_id, write);
+                match of.data {
+                    FileData::Pipe { pipe_id, write } => self.pipe_close_end(pipe_id, write),
+                    FileData::Epoll { id } => {
+                        self.epolls.remove(&id);
+                    }
+                    _ => {}
+                }
+                // Fechar um fd o remove dos interesses de qualquer epoll.
+                for e in self.epolls.values_mut() {
+                    e.items.remove(&fd);
                 }
                 self.notify_pollers(memory);
                 ok(0)
@@ -1592,7 +1635,7 @@ impl MinimalKernel {
                     r & mask
                 }
                 FileData::Host(_) | FileData::Mem { .. } => (POLLIN | POLLOUT) & mask,
-                FileData::Dir { .. } => POLLIN & mask,
+                FileData::Dir { .. } | FileData::Epoll { .. } => POLLIN & mask,
             }
         } else if fd <= 2 {
             (POLLIN | POLLOUT) & mask
@@ -1604,6 +1647,7 @@ impl MinimalKernel {
     /// Acorda pollers cujos fds ficaram prontos, gravando `revents` no array
     /// do guest e deixando `x0 = nº de fds prontos`.
     fn notify_pollers(&mut self, memory: &mut GuestMemory) {
+        self.notify_epollers(memory);
         if self.poll_waiters.is_empty() {
             return;
         }
@@ -1693,6 +1737,194 @@ impl MinimalKernel {
         });
         SyscallDisposition::Block {
             token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `epoll_create1(flags)`: cria instância de epoll (só aceita CLOEXEC).
+    fn epoll_create1(&mut self, flags: u64) -> SyscallDisposition {
+        if flags & !0o2000000 != 0 {
+            return err(EINVAL);
+        }
+        let id = self.next_epoll_id;
+        self.next_epoll_id += 1;
+        self.epolls.insert(id, EpollState::default());
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.files.insert(fd, OpenFile::epoll(id));
+        ok(fd)
+    }
+
+    /// `epoll_ctl(epfd, op, fd, event)`: ADD(1)/DEL(2)/MOD(3). No arm64 o
+    /// `struct epoll_event` tem 16 bytes (`events` u32 em 0, `data` u64 em 8).
+    fn epoll_ctl(
+        &mut self,
+        epfd: u64,
+        op: u64,
+        fd: u64,
+        event_ptr: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(of) = self.files.get(&epfd) else {
+            return err(EBADF);
+        };
+        let FileData::Epoll { id } = of.data else {
+            return err(EINVAL);
+        };
+        if fd == epfd {
+            return err(EINVAL);
+        }
+        if fd > 2 && !self.files.contains_key(&fd) {
+            return err(EBADF);
+        }
+        match op {
+            1 | 3 => {
+                let mut ev = [0u8; 16];
+                if read_guest(memory, event_ptr, &mut ev).is_err() {
+                    return err(EFAULT);
+                }
+                let events = u32::from_le_bytes(ev[0..4].try_into().unwrap());
+                let data = u64::from_le_bytes(ev[8..16].try_into().unwrap());
+                let Some(e) = self.epolls.get_mut(&id) else {
+                    return err(EBADF);
+                };
+                if op == 1 {
+                    if e.items.contains_key(&fd) {
+                        return err(EEXIST);
+                    }
+                    e.items.insert(fd, (events, data));
+                } else {
+                    let Some(it) = e.items.get_mut(&fd) else {
+                        return err(ENOENT);
+                    };
+                    *it = (events, data);
+                }
+                ok(0)
+            }
+            2 => {
+                let Some(e) = self.epolls.get_mut(&id) else {
+                    return err(EBADF);
+                };
+                if e.items.remove(&fd).is_none() {
+                    return err(ENOENT);
+                }
+                ok(0)
+            }
+            _ => err(EINVAL),
+        }
+    }
+
+    /// Eventos prontos de uma instância epoll: `(revents, data)` até maxevents.
+    fn epoll_collect(&self, id: u64, maxevents: usize) -> Vec<(u32, u64)> {
+        let Some(e) = self.epolls.get(&id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (&fd, &(events, data)) in &e.items {
+            if out.len() >= maxevents {
+                break;
+            }
+            let r = self.poll_revents(fd as i64, (events & 0xFFFF) as u16);
+            if r != 0 {
+                out.push((r as u32, data));
+            }
+        }
+        out
+    }
+
+    /// `epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize)`.
+    fn epoll_pwait(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (epfd, events_ptr, maxevents, timeout_ms) = (a[0], a[1], a[2], a[3] as i32 as i64);
+        let Some(of) = self.files.get(&epfd) else {
+            return err(EBADF);
+        };
+        let FileData::Epoll { id } = of.data else {
+            return err(EINVAL);
+        };
+        let maxevents = maxevents.min(1024) as usize;
+        if maxevents == 0 {
+            return err(EINVAL);
+        }
+        let now = self.now_ns();
+        let deadline_ns = if timeout_ms < 0 {
+            None
+        } else {
+            Some(now.saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
+        };
+        let ready = self.epoll_collect(id, maxevents);
+        if !ready.is_empty() {
+            for (i, (ev, data)) in ready.iter().enumerate() {
+                let mut buf = [0u8; 16];
+                buf[0..4].copy_from_slice(&ev.to_le_bytes());
+                buf[8..16].copy_from_slice(&data.to_le_bytes());
+                if write_guest(memory, events_ptr + (i as u64) * 16, &buf).is_err() {
+                    return err(EFAULT);
+                }
+            }
+            return ok(ready.len() as u64);
+        }
+        if let Some(dl) = deadline_ns {
+            if dl <= now {
+                return ok(0);
+            }
+        }
+        let logical = self.logical_tid(thread_id);
+        if let Some(e) = self.epolls.get_mut(&id) {
+            e.waiters.push(EpollWaiter {
+                logical,
+                events_ptr,
+                maxevents,
+                deadline_ns,
+            });
+        }
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// Acorda waiters de `epoll_pwait` cujos fds ficaram prontos, gravando os
+    /// `struct epoll_event` (16 bytes) no array do guest.
+    fn notify_epollers(&mut self, memory: &mut GuestMemory) {
+        if self.epolls.values().all(|e| e.waiters.is_empty()) {
+            return;
+        }
+        let ids: Vec<u64> = self.epolls.keys().copied().collect();
+        for id in ids {
+            let Some(e) = self.epolls.get_mut(&id) else {
+                continue;
+            };
+            let waiters = std::mem::take(&mut e.waiters);
+            let mut kept = Vec::new();
+            for w in waiters {
+                let ready = self.epoll_collect(id, w.maxevents);
+                if ready.is_empty() {
+                    kept.push(w);
+                    continue;
+                }
+                let mut okw = true;
+                for (i, (ev, data)) in ready.iter().enumerate() {
+                    let mut buf = [0u8; 16];
+                    buf[0..4].copy_from_slice(&ev.to_le_bytes());
+                    buf[8..16].copy_from_slice(&data.to_le_bytes());
+                    if write_guest(memory, w.events_ptr + (i as u64) * 16, &buf).is_err() {
+                        okw = false;
+                        break;
+                    }
+                }
+                let rv = if okw {
+                    ready.len() as i64
+                } else {
+                    -(EFAULT as i64)
+                };
+                self.wake_with_x0(w.logical, rv);
+            }
+            if let Some(e) = self.epolls.get_mut(&id) {
+                e.waiters = kept;
+            }
         }
     }
 
@@ -1982,7 +2214,12 @@ impl MinimalKernel {
             .flatten()
             .filter_map(|w| w.deadline_ns);
         let poll = self.poll_waiters.iter().filter_map(|w| w.deadline_ns);
-        futex.chain(poll).min()
+        let epoll = self
+            .epolls
+            .values()
+            .flat_map(|e| e.waiters.iter())
+            .filter_map(|w| w.deadline_ns);
+        futex.chain(poll).chain(epoll).min()
     }
 
     /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
@@ -2015,6 +2252,25 @@ impl MinimalKernel {
             }
         }
         self.poll_waiters = kept;
+        // Waiters de epoll com deadline vencido: retorno 0.
+        let ids: Vec<u64> = self.epolls.keys().copied().collect();
+        for id in ids {
+            let Some(e) = self.epolls.get_mut(&id) else {
+                continue;
+            };
+            let mut kept = Vec::new();
+            for w in std::mem::take(&mut e.waiters) {
+                if matches!(w.deadline_ns, Some(dl) if dl <= now_ns) {
+                    self.wake_with_x0(w.logical, 0);
+                    count += 1;
+                } else {
+                    kept.push(w);
+                }
+            }
+            if let Some(e) = self.epolls.get_mut(&id) {
+                e.waiters = kept;
+            }
+        }
         count
     }
 
@@ -2722,6 +2978,9 @@ impl MinimalKernel {
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),
             NR_PPOLL => self.ppoll(thread_id, a, memory),
+            NR_EPOLL_CREATE1 => self.epoll_create1(a[0]),
+            NR_EPOLL_CTL => self.epoll_ctl(a[0], a[1], a[2], a[3], memory),
+            NR_EPOLL_PWAIT => self.epoll_pwait(thread_id, a, memory),
             NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
             NR_GETDENTS64 => self.getdents64(a[0], a[1], a[2], memory),
             NR_CLOSE => self.close(a[0], memory),
@@ -3718,5 +3977,78 @@ mod tests {
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         assert_eq!(k.take_pending_x0(tid(1)), Some(0));
         assert_eq!(k.next_wait_deadline(), None);
+    }
+
+    #[test]
+    fn epoll_create_ctl_pwait_timeout_and_close_removal() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        let req = SyscallRequest::new(NR_EVENTFD2, [0, EFD_NONBLOCK, 0, 0, 0, 0]);
+        let efd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+        let epfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+
+        // struct epoll_event (16 B): events=EPOLLIN em 0x1100, data em 0x1108.
+        mem.write_bytes(0x1100, &(POLLIN as u32).to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1108, &0xABCDu64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_EPOLL_CTL, [epfd, 1, efd, 0x1100, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // ADD duplicado -> -EEXIST.
+        let req = SyscallRequest::new(NR_EPOLL_CTL, [epfd, 1, efd, 0x1100, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EEXIST as i64)
+        );
+        // epoll_pwait(timeout 0) sem eventos -> 0.
+        let req = SyscallRequest::new(NR_EPOLL_PWAIT, [epfd, 0x1200, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // epoll_pwait(-1) bloqueia (token 1); write no eventfd acorda com 1 e
+        // grava o evento pronto (events=EPOLLIN, data=0xABCD) em 0x1200.
+        let req = SyscallRequest::new(NR_EPOLL_PWAIT, [epfd, 0x1200, 4, u64::MAX, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        mem.write_bytes(0x1108, &7u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [efd, 0x1108, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(1));
+        let mut ev = [0u8; 16];
+        mem.read_bytes(0x1200, &mut ev).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(ev[0..4].try_into().unwrap()),
+            POLLIN as u32
+        );
+        assert_eq!(u64::from_le_bytes(ev[8..16].try_into().unwrap()), 0xABCD);
+        // Consome o eventfd (zera contador).
+        let req = SyscallRequest::new(NR_READ, [efd, 0x1300, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+
+        // Sem eventos: epoll_pwait com timeout de 5 ms bloqueia e expira 0.
+        mem.write_bytes(0x1210, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1218, &5_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_EPOLL_PWAIT, [epfd, 0x1200, 4, 5, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        let dl = k.next_wait_deadline().expect("deadline do epoll_pwait");
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(0));
+
+        // Fechar o fd registrado o remove dos interesses do epoll.
+        let req = SyscallRequest::new(NR_CLOSE, [efd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_EPOLL_PWAIT, [epfd, 0x1200, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
     }
 }

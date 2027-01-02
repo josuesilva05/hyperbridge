@@ -262,6 +262,21 @@ de eventfd, `ppoll` em 2 fds (pipe+eventfd) e `POLLHUP`/`POLLNVAL` →
 `"ev ok\n"`, exit 26 (~516 fatias, `unsupported: []`). +1 teste unitário no
 kernel (eventfd/ppoll/expiração).
 
+Décimo oitavo teste (`epoll_probe_aarch64.elf`): **`epoll`** —
+`epoll_create1` (só aceita `EPOLL_CLOEXEC`), `epoll_ctl` (`ADD`/`DEL`/`MOD`,
+interesse por fd com `(events, data)`; `struct epoll_event` no arm64 tem 16
+bytes: `events` u32 em 0, `data` u64 em 8 — só é packed em x86_64) e
+`epoll_pwait`/`epoll_wait` com o modelo de readiness (`epoll_collect` reusa
+`poll_revents`; `notify_epollers` grava os eventos prontos no array do guest e
+acorda com `x0 = nº de eventos`; timeout em ms compartilha os deadlines de
+futex/poll; fechar um fd o remove dos interesses de todos os epolls e fechar o
+epoll fd destrói a instância) → `EEXIST`/`EBADF`/`ENOENT`. O probe cobre:
+pipe e eventfd prontos (1 e 2 eventos com data correto), `EPOLLOUT` imediato
+com `ADD`/`MOD`/`DEL`, timeout de 30 ms, `epoll_wait(-1)` bloqueante acordado
+por worker que escreve no pipe, `EPOLLHUP` ao fechar a escrita e os erros →
+`"epoll ok\n"`, exit 27 (~466 fatias, `unsupported: []`). +1 teste unitário no
+kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

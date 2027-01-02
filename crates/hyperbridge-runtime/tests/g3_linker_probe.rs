@@ -856,6 +856,41 @@ fn event_probe_exercises_eventfd_and_poll_with_timeouts() {
 }
 
 #[test]
+fn epoll_probe_adds_mods_dels_and_waits_on_pipe_and_eventfd() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // epoll_create1/epoll_ctl(ADD/MOD/DEL)/epoll_wait: pipe e eventfd prontos
+    // (1 e 2 eventos), EPOLLOUT imediato, timeout, bloqueio acordado por
+    // worker, EPOLLHUP, EEXIST/ENOENT.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/epoll_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 27
+        }),
+        "epoll probe deveria sair com 27 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"epoll ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
