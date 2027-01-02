@@ -26,6 +26,7 @@ use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
 pub const HLE_HOST_LOG: u32 = 1;
 
 // Números da ABI Linux aarch64 (asm-generic/unistd.h).
+pub const NR_GETCWD: u64 = 17;
 pub const NR_EVENTFD2: u64 = 19;
 pub const NR_EPOLL_CREATE1: u64 = 20;
 pub const NR_EPOLL_CTL: u64 = 21;
@@ -37,6 +38,8 @@ pub const NR_IOCTL: u64 = 29;
 pub const NR_STATFS: u64 = 43;
 pub const NR_FSTATFS: u64 = 44;
 pub const NR_FACCESSAT: u64 = 48;
+pub const NR_CHDIR: u64 = 49;
+pub const NR_FCHDIR: u64 = 50;
 pub const NR_OPENAT: u64 = 56;
 pub const NR_PIPE2: u64 = 59;
 pub const NR_PPOLL: u64 = 73;
@@ -62,6 +65,8 @@ pub const NR_CLOCK_NANOSLEEP: u64 = 115;
 pub const NR_SCHED_GETSCHEDULER: u64 = 120;
 pub const NR_SCHED_GETAFFINITY: u64 = 123;
 pub const NR_SCHED_YIELD: u64 = 124;
+pub const NR_SCHED_SETSCHEDULER: u64 = 119;
+pub const NR_SCHED_GETPARAM: u64 = 121;
 pub const NR_KILL: u64 = 129;
 pub const NR_TKILL: u64 = 130;
 pub const NR_TGKILL: u64 = 131;
@@ -95,6 +100,11 @@ pub const NR_PRCTL: u64 = 167;
 pub const NR_GETRUSAGE: u64 = 165;
 pub const NR_SYSINFO: u64 = 179;
 pub const NR_GETTIMEOFDAY: u64 = 169;
+pub const NR_GETPGID: u64 = 155;
+pub const NR_SETSID: u64 = 157;
+pub const NR_GETRLIMIT: u64 = 163;
+pub const NR_SETRLIMIT: u64 = 164;
+pub const NR_UMASK: u64 = 166;
 pub const NR_GETPID: u64 = 172;
 pub const NR_GETPPID: u64 = 173;
 pub const NR_GETUID: u64 = 174;
@@ -108,6 +118,7 @@ pub const NR_CLONE: u64 = 220;
 pub const NR_MREMAP: u64 = 216;
 pub const NR_MMAP: u64 = 222;
 pub const NR_MPROTECT: u64 = 226;
+pub const NR_PRLIMIT64: u64 = 261;
 pub const NR_GETRANDOM: u64 = 278;
 pub const NR_STATX: u64 = 291;
 
@@ -354,6 +365,8 @@ struct FutexWaiter {
 #[derive(Debug)]
 enum FileData {
     Host(File),
+    /// `/dev/zero`: leituras devolvem zeros; escritas são descartadas.
+    Zero,
     /// Arquivo sintético (ex.: `/proc/self/maps`): conteúdo em memória.
     Mem {
         data: Vec<u8>,
@@ -418,6 +431,14 @@ impl OpenFile {
         }
     }
 
+    fn zero() -> Self {
+        Self {
+            data: FileData::Zero,
+            path: PathBuf::from("/dev/zero"),
+            status_flags: 2,
+        }
+    }
+
     fn pipe(pipe_id: u64, write: bool, status_flags: u64) -> Self {
         Self {
             data: FileData::Pipe { pipe_id, write },
@@ -478,6 +499,10 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
+            FileData::Zero => {
+                out.fill(0);
+                Ok(out.len())
+            }
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -504,6 +529,7 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
+            FileData::Zero => Ok(buf.len()),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -519,7 +545,8 @@ impl OpenFile {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
-            FileData::Pipe { .. }
+            FileData::Zero
+            | FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Ok(0),
@@ -531,7 +558,8 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
-            FileData::Pipe { .. }
+            FileData::Zero
+            | FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Ok(0),
@@ -549,6 +577,7 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
+            FileData::Zero => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -577,6 +606,7 @@ impl OpenFile {
             FileData::Eventfd { id } => FileData::Eventfd { id: *id },
             FileData::Epoll { id } => FileData::Epoll { id: *id },
             FileData::Socket { id } => FileData::Socket { id: *id },
+            FileData::Zero => FileData::Zero,
         };
         Ok(OpenFile {
             data,
@@ -618,6 +648,12 @@ impl OpenFile {
                 fill_stat_raw(0, false, out);
                 // S_IFSOCK | 0600
                 out[16..20].copy_from_slice(&0o140600u32.to_le_bytes());
+                true
+            }
+            FileData::Zero => {
+                fill_stat_raw(0, false, out);
+                // S_IFCHR | 0666
+                out[16..20].copy_from_slice(&0o020666u32.to_le_bytes());
                 true
             }
         }
@@ -721,6 +757,12 @@ pub struct MinimalKernel {
     thread_names: BTreeMap<u64, String>,
     /// Controle pendente por canal (fds enviados via `SCM_RIGHTS` em sendmsg).
     ancillary: BTreeMap<u64, VecDeque<Vec<i32>>>,
+    /// Máscara de criação de arquivos (`umask`).
+    umask: u32,
+    /// Diretório de trabalho atual (virtual).
+    cwd: String,
+    /// Limites de recurso alterados via setrlimit/prlimit64 (demais: padrão).
+    rlimits: BTreeMap<u64, (u64, u64)>,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -890,6 +932,9 @@ impl MinimalKernel {
             pending_accept_ops: BTreeMap::new(),
             thread_names: BTreeMap::new(),
             ancillary: BTreeMap::new(),
+            umask: 0o022,
+            cwd: "/".to_string(),
+            rlimits: BTreeMap::new(),
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -1055,11 +1100,10 @@ impl MinimalKernel {
         ok(0)
     }
 
-    fn getrandom(&mut self, buf: u64, len: u64, memory: &mut GuestMemory) -> SyscallDisposition {
-        let len = len.min(MAX_IO_BYTES as u64) as usize;
+    /// xorshift64* determinístico — suficiente p/ G1 (não é CSPRNG).
+    fn next_random_bytes(&mut self, len: usize) -> Vec<u8> {
         let mut data = vec![0u8; len];
         for byte in &mut data {
-            // xorshift64* determinístico — suficiente p/ G1 (não é CSPRNG).
             let mut x = self.rng_state;
             x ^= x >> 12;
             x ^= x << 25;
@@ -1067,10 +1111,182 @@ impl MinimalKernel {
             self.rng_state = x;
             *byte = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
         }
+        data
+    }
+
+    fn getrandom(&mut self, buf: u64, len: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let len = len.min(MAX_IO_BYTES as u64) as usize;
+        let data = self.next_random_bytes(len);
         if write_guest(memory, buf, &data).is_err() {
             return err(EFAULT);
         }
         ok(len as u64)
+    }
+
+    fn getcwd(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (buf, size) = (a[0], a[1]);
+        if buf == 0 {
+            return err(EFAULT);
+        }
+        let bytes = self.cwd.as_bytes();
+        let need = bytes.len() + 1;
+        if (size as usize) < need {
+            return err(34); // ERANGE
+        }
+        let mut out = bytes.to_vec();
+        out.push(0);
+        if write_guest(memory, buf, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(need as u64)
+    }
+
+    fn chdir(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, a[0], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        if path == "/" || path.is_empty() {
+            self.cwd = "/".to_string();
+            return ok(0);
+        }
+        match self.resolve_guest_path(AT_FDCWD, &path) {
+            Some(host) if host.is_dir() => {
+                self.cwd = path;
+                ok(0)
+            }
+            _ => err(ENOENT),
+        }
+    }
+
+    fn umask(&mut self, mask: u64) -> SyscallDisposition {
+        let old = self.umask;
+        self.umask = (mask as u32) & 0o777;
+        ok(old as u64)
+    }
+
+    /// Valores padrão de `rlimit` por recurso (0..=15); `None` = inválido.
+    fn rlimit_default(resource: u64) -> Option<(u64, u64)> {
+        const UNLIM: u64 = u64::MAX;
+        match resource {
+            0 => Some((UNLIM, UNLIM)),       // CPU
+            1 => Some((UNLIM, UNLIM)),       // FSIZE
+            2 => Some((UNLIM, UNLIM)),       // DATA
+            3 => Some((8 << 20, UNLIM)),     // STACK
+            4 => Some((0, UNLIM)),           // CORE
+            5 => Some((UNLIM, UNLIM)),       // RSS
+            6 => Some((UNLIM, UNLIM)),       // NPROC
+            7 => Some((32768, 32768)),       // NOFILE
+            8 => Some((64 << 20, 64 << 20)), // MEMLOCK
+            9 => Some((UNLIM, UNLIM)),       // AS
+            10 => Some((UNLIM, UNLIM)),      // LOCKS
+            11 => Some((15447, 15447)),      // SIGPENDING
+            12 => Some((819200, 819200)),    // MSGQUEUE
+            13 => Some((40, 40)),            // NICE
+            14 => Some((0, 0)),              // RTPRIO
+            15 => Some((UNLIM, UNLIM)),      // RTTIME
+            _ => None,
+        }
+    }
+
+    fn rlimit_get(&self, resource: u64) -> Option<(u64, u64)> {
+        let def = Self::rlimit_default(resource)?;
+        Some(self.rlimits.get(&resource).copied().unwrap_or(def))
+    }
+
+    fn getrlimit(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let Some((cur, max)) = self.rlimit_get(a[0]) else {
+            return err(EINVAL);
+        };
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&cur.to_le_bytes());
+        out[8..16].copy_from_slice(&max.to_le_bytes());
+        if write_guest(memory, a[1], &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn setrlimit(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        if Self::rlimit_default(a[0]).is_none() {
+            return err(EINVAL);
+        }
+        let mut buf = [0u8; 16];
+        if read_guest(memory, a[1], &mut buf).is_err() {
+            return err(EFAULT);
+        }
+        let cur = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let max = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        if cur > max {
+            return err(EINVAL);
+        }
+        self.rlimits.insert(a[0], (cur, max));
+        ok(0)
+    }
+
+    fn prlimit64(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (pid, resource, new_ptr, old_ptr) = (a[0], a[1], a[2], a[3]);
+        if pid != 0 && pid != self.pid as u64 {
+            return err(ESRCH);
+        }
+        let Some(cur) = self.rlimit_get(resource) else {
+            return err(EINVAL);
+        };
+        if old_ptr != 0 {
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&cur.0.to_le_bytes());
+            out[8..16].copy_from_slice(&cur.1.to_le_bytes());
+            if write_guest(memory, old_ptr, &out).is_err() {
+                return err(EFAULT);
+            }
+        }
+        if new_ptr != 0 {
+            let mut buf = [0u8; 16];
+            if read_guest(memory, new_ptr, &mut buf).is_err() {
+                return err(EFAULT);
+            }
+            let ncur = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let nmax = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            if ncur > nmax {
+                return err(EINVAL);
+            }
+            self.rlimits.insert(resource, (ncur, nmax));
+        }
+        ok(0)
+    }
+
+    /// `statx(dirfd, path, flags, mask, statxbuf)`: preenche `struct statx`
+    /// (256 bytes) com STATX_BASIC_STATS a partir do metadata do sysroot.
+    fn statx(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (dirfd, pathname, statxbuf) = (a[0], a[1], a[4]);
+        let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(host) = self.resolve_guest_path(dirfd, &path) else {
+            return err(ENOENT);
+        };
+        let Ok(meta) = std::fs::metadata(&host) else {
+            return err(ENOENT);
+        };
+        let mut st = [0u8; STAT_SIZE];
+        fill_stat(&meta, &mut st);
+        let size = u64::from_le_bytes(st[48..56].try_into().unwrap());
+        let mode = u32::from_le_bytes(st[16..20].try_into().unwrap()) as u16;
+        let mut out = [0u8; 256];
+        out[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
+        out[4..8].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes()); // stx_blksize
+        out[16..20].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
+        out[28..30].copy_from_slice(&mode.to_le_bytes()); // stx_mode
+        out[32..40].copy_from_slice(&1u64.to_le_bytes()); // stx_ino
+        out[40..48].copy_from_slice(&size.to_le_bytes()); // stx_size
+        out[48..56].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+        // stx_atime/mtime/ctime: 1700000000 s em 64/80/96.
+        for off in [64usize, 80, 96] {
+            out[off..off + 8].copy_from_slice(&1_700_000_000i64.to_le_bytes());
+        }
+        if write_guest(memory, statxbuf, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
     }
 
     fn brk(&mut self, addr: u64) -> SyscallDisposition {
@@ -1095,6 +1311,20 @@ impl MinimalKernel {
         let create = flags & 0o100 != 0;
         // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
         if let Some(data) = self.synthetic_proc_file(&path, memory) {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files
+                .insert(fd, OpenFile::mem(data, PathBuf::from(&path)));
+            return ok(fd);
+        }
+        if path == "/dev/zero" {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(fd, OpenFile::zero());
+            return ok(fd);
+        }
+        if path == "/dev/urandom" || path == "/dev/random" {
+            let data = self.next_random_bytes(65536);
             let fd = self.next_fd;
             self.next_fd += 1;
             self.files
@@ -3052,7 +3282,9 @@ impl MinimalKernel {
                     }
                     r & mask
                 }
-                FileData::Host(_) | FileData::Mem { .. } => (POLLIN | POLLOUT) & mask,
+                FileData::Host(_) | FileData::Mem { .. } | FileData::Zero => {
+                    (POLLIN | POLLOUT) & mask
+                }
                 FileData::Dir { .. } | FileData::Epoll { .. } => POLLIN & mask,
                 FileData::Socket { id } => {
                     let Some(st) = self.sockets.get(id) else {
@@ -5217,6 +5449,23 @@ impl MinimalKernel {
             }
             NR_GETPID => ok(self.pid as u64),
             NR_GETPPID => ok(1),
+            NR_GETPGID => ok(self.pid as u64),
+            NR_SETSID => ok(self.pid as u64),
+            NR_GETCWD => self.getcwd(a, memory),
+            NR_CHDIR => self.chdir(a, memory),
+            NR_FCHDIR => ok(0),
+            NR_UMASK => self.umask(a[0]),
+            NR_GETRLIMIT => self.getrlimit(a, memory),
+            NR_SETRLIMIT => self.setrlimit(a, memory),
+            NR_PRLIMIT64 => self.prlimit64(a, memory),
+            NR_STATX => self.statx(a, memory),
+            NR_SCHED_SETSCHEDULER => ok(0),
+            NR_SCHED_GETPARAM => {
+                if a[1] != 0 && write_guest(memory, a[1], &[0u8; 4]).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
             NR_GETTID | NR_SET_TID_ADDRESS => ok(self.logical_tid(thread_id)),
             NR_GETUID | NR_GETEUID => ok(0),
             NR_GETGID | NR_GETEGID => ok(0),
@@ -6818,5 +7067,101 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(EINVAL as i64)
         );
+    }
+
+    #[test]
+    fn umask_rlimits_getcwd_and_dev_zero_urandom() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // umask: padrão 022; set 077 devolve 022.
+        let req = SyscallRequest::new(NR_UMASK, [0o077, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            0o022
+        );
+        let req = SyscallRequest::new(NR_UMASK, [0o022, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            0o077
+        );
+        // getcwd: "/" + NUL (2 bytes); buffer pequeno -> -ERANGE(34).
+        let req = SyscallRequest::new(NR_GETCWD, [0x1100, 8, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut b = [0u8; 2];
+        mem.read_bytes(0x1100, &mut b).unwrap();
+        assert_eq!(&b, b"/\0");
+        let req = SyscallRequest::new(NR_GETCWD, [0x1100, 1, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), -34);
+
+        // getrlimit(RLIMIT_NOFILE=7) padrão 32768/32768; recurso inválido -> EINVAL.
+        let req = SyscallRequest::new(NR_GETRLIMIT, [7, 0x1110, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1110).unwrap(), 32768);
+        assert_eq!(mem.read_u64(0x1118).unwrap(), 32768);
+        let req = SyscallRequest::new(NR_GETRLIMIT, [99, 0x1110, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        // setrlimit {1024, 4096} e leitura de volta.
+        mem.write_bytes(0x1120, &1024u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1128, &4096u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SETRLIMIT, [7, 0x1120, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_GETRLIMIT, [7, 0x1110, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1110).unwrap(), 1024);
+        // setrlimit cur > max -> EINVAL.
+        mem.write_bytes(0x1120, &8192u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SETRLIMIT, [7, 0x1120, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+        // prlimit64: troca para {2048, 4096} e devolve o antigo (1024, 4096).
+        mem.write_bytes(0x1120, &2048u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1128, &4096u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_PRLIMIT64, [0, 7, 0x1120, 0x1130, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1130).unwrap(), 1024);
+        assert_eq!(mem.read_u64(0x1138).unwrap(), 4096);
+        let req = SyscallRequest::new(NR_GETRLIMIT, [7, 0x1110, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1110).unwrap(), 2048);
+
+        // /dev/zero: leituras devolvem zeros (duas vezes, sem EOF); write ok.
+        mem.write_bytes(0x1200, b"/dev/zero\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1200, 0, 0, 0, 0]);
+        let zf = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(zf >= 3);
+        mem.write_bytes(0x1140, &[0xFFu8; 16]).unwrap();
+        let req = SyscallRequest::new(NR_READ, [zf, 0x1140, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 16);
+        let mut zb = [0xAAu8; 16];
+        mem.read_bytes(0x1140, &mut zb).unwrap();
+        assert!(zb.iter().all(|&x| x == 0));
+        mem.write_bytes(0x1140, &[0xFFu8; 16]).unwrap();
+        let req = SyscallRequest::new(NR_READ, [zf, 0x1140, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 16);
+        mem.write_bytes(0x1160, b"abc").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [zf, 0x1160, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+
+        // /dev/urandom: duas aberturas -> sequências diferentes e não-zero.
+        mem.write_bytes(0x1220, b"/dev/urandom\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1220, 0, 0, 0, 0]);
+        let u1 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_READ, [u1, 0x1170, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        let mut r1 = [0u8; 8];
+        mem.read_bytes(0x1170, &mut r1).unwrap();
+        assert_ne!(r1, [0u8; 8]);
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1220, 0, 0, 0, 0]);
+        let u2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_READ, [u2, 0x1180, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        let mut r2 = [0u8; 8];
+        mem.read_bytes(0x1180, &mut r2).unwrap();
+        assert_ne!(r1, r2);
     }
 }

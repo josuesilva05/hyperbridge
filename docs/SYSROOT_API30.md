@@ -447,7 +447,24 @@ antiga é restaurada; `sigqueue(getpid, SIGUSR1, 42)` + `sigwaitinfo` →
 `si_code == SI_QUEUE` e `si_value == 42`; `sigtimedwait` com `timespec` zero
 consome pendente com `si_value == 7`; SIGKILL no set → `EINVAL` →
 `"sigwait ok\n"`, exit 35 (~508 fatias, `unsupported: []`). +1 teste
-unitário no kernel. **Lição**: no `sigsuspend`, a máscara antiga costuma
+unitário no kernel.
+
+Vigésimo sétimo teste (`misc_probe_aarch64.elf`): **syscalls diversas** —
+`umask` (padrão `022`, devolve o anterior), `getcwd`/`chdir`/`fchdir` (cwd
+virtual, `ERANGE` para buffer pequeno), `getrlimit`/`setrlimit`/`prlimit64`
+(tabela de 16 recursos com padrões do Linux: `NOFILE 32768/32768`, `STACK
+8 MiB/unlimited`, …; `cur > max` ou recurso inválido → `EINVAL`),
+`statx` (`struct statx` de 256 B com `STATX_BASIC_STATS`: tipo/modo, ino,
+tamanho, blocos, timestamps; diretório → `S_IFDIR`), `sched_setscheduler`,
+`sched_getparam`, `getpgid`, `setsid`; e dispositivos `/dev/zero`
+(`FileData::Zero`: leituras devolvem zeros sem EOF, escritas descartadas),
+`/dev/urandom` e `/dev/random` (64 KiB do xorshift do kernel por abertura,
+sequências distintas). O probe cobre todos, incluindo `setrlimit` inválido,
+`getrlimit(99)` → `EINVAL`, `statx` de arquivo/diretório/`ENOENT` e duas
+aberturas de `/dev/urandom` diferentes → `"misc ok\n"`, exit 36 (~387
+fatias, `unsupported: []`). +1 teste unitário no kernel.
+
+**Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o
 `sig_deliver` re-bloquear o sinal).

@@ -1219,6 +1219,40 @@ fn sigwait_probe_tests_sigtimedwait_sigwait_sigsuspend_and_sigqueue() {
 }
 
 #[test]
+fn misc_probe_covers_umask_cwd_rlimits_devices_statx_and_sched() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // umask, getcwd/chdir, getrlimit/setrlimit/prlimit64, /dev/urandom|
+    // random|zero, statx, sched_setscheduler/getparam, getpgid/setsid.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/misc_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 36
+        }),
+        "misc probe deveria sair com 36 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"misc ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
