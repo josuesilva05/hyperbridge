@@ -346,6 +346,19 @@ struct RecvMsgTarget {
     chan: u64,
 }
 
+/// `splice` bloqueado aguardando dados na origem (pipe vazio) ou espaço no
+/// destino (pipe cheio). Avaliado de novo quando qualquer pipe muda.
+#[derive(Debug, Clone)]
+struct PendingSplice {
+    fd_in: u64,
+    fd_out: u64,
+    off_in_ptr: u64,
+    off_out_ptr: u64,
+    len: usize,
+    explicit_in: Option<u64>,
+    explicit_out: Option<u64>,
+}
+
 /// Operação de pipe bloqueada, por tid lógico.
 #[derive(Debug)]
 enum PendingPipeOp {
@@ -1451,6 +1464,8 @@ pub struct MinimalKernel {
     next_pipe_id: u64,
     /// Operações bloqueadas em pipes, por tid lógico.
     pending_pipe_ops: BTreeMap<u64, PendingPipeOp>,
+    /// `splice` bloqueados por tid lógico (fonte vazia / destino cheio).
+    pending_splices: BTreeMap<u64, PendingSplice>,
     /// eventfds (`eventfd2`): id -> estado.
     eventfds: BTreeMap<u64, EventfdState>,
     next_eventfd_id: u64,
@@ -2114,6 +2129,7 @@ impl MinimalKernel {
             pipes: BTreeMap::new(),
             next_pipe_id: 1,
             pending_pipe_ops: BTreeMap::new(),
+            pending_splices: BTreeMap::new(),
             eventfds: BTreeMap::new(),
             next_eventfd_id: 1,
             pending_eventfd_ops: BTreeMap::new(),
@@ -6152,10 +6168,229 @@ impl MinimalKernel {
         }
     }
 
+    /// Registra um `splice` bloqueado (fonte pipe vazia ou destino pipe cheio)
+    /// e devolve `Block` para o dispatcher pausar a thread.
+    #[allow(clippy::too_many_arguments)]
+    fn block_pending_splice(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd_in: u64,
+        off_in_ptr: u64,
+        fd_out: u64,
+        off_out_ptr: u64,
+        len: usize,
+        explicit_in: Option<u64>,
+        explicit_out: Option<u64>,
+    ) -> SyscallDisposition {
+        let logical = self.logical_tid(thread_id);
+        self.pending_splices.insert(
+            logical,
+            PendingSplice {
+                fd_in,
+                fd_out,
+                off_in_ptr,
+                off_out_ptr,
+                len,
+                explicit_in,
+                explicit_out,
+            },
+        );
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// Reavalia os `splice` bloqueados após qualquer mudança de pipe
+    /// (dados novos, espaço livre, EOF/EPIPE). Conclui os prontos e acorda a
+    /// thread com o retorno (bytes ou -errno).
+    fn serve_pending_splices(&mut self, memory: &mut GuestMemory) {
+        if self.pending_splices.is_empty() {
+            return;
+        }
+        let logics: Vec<u64> = self.pending_splices.keys().copied().collect();
+        for logical in logics {
+            let Some(op) = self.pending_splices.get(&logical).cloned() else {
+                continue;
+            };
+            let pid = self.pid_of(logical);
+            let outcome =
+                self.with_process(pid, |k| k.try_finish_pending_splice(logical, &op, memory));
+            if let Some(rv) = outcome {
+                self.pending_splices.remove(&logical);
+                self.wake_with_x0(logical, rv);
+            }
+        }
+    }
+
+    fn try_finish_pending_splice(
+        &mut self,
+        logical: u64,
+        op: &PendingSplice,
+        memory: &mut GuestMemory,
+    ) -> Option<i64> {
+        if (op.fd_in > 2 && !self.files.contains_key(&op.fd_in))
+            || (op.fd_out > 2 && !self.files.contains_key(&op.fd_out))
+        {
+            return Some(-(EBADF as i64));
+        }
+        let out_pipe = match self.files.get(&op.fd_out).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => {
+                if !*write {
+                    return Some(-(EBADF as i64));
+                }
+                Some(*pipe_id)
+            }
+            Some(FileData::Console { .. })
+            | Some(FileData::Host(_))
+            | Some(FileData::Mem { .. })
+            | Some(FileData::Memfd { .. })
+            | Some(FileData::Zero) => None,
+            Some(FileData::Socket { .. }) => return Some(-(EAGAIN as i64)),
+            None if op.fd_out <= 2 => None,
+            _ => return Some(-(EINVAL as i64)),
+        };
+        let mut max = op.len;
+        if let Some(pid) = out_pipe {
+            let Some(p) = self.pipes.get(&pid) else {
+                return Some(-(EBADF as i64));
+            };
+            let avail = PIPE_CAP.saturating_sub(p.buf.len());
+            if avail == 0 {
+                return None;
+            }
+            max = max.min(avail);
+        }
+        let source_pipe = match self.files.get(&op.fd_in).map(|o| &o.data) {
+            Some(FileData::Pipe { pipe_id, write }) => {
+                if *write {
+                    return Some(-(EBADF as i64));
+                }
+                Some(*pipe_id)
+            }
+            Some(FileData::Host(_))
+            | Some(FileData::Mem { .. })
+            | Some(FileData::Memfd { .. })
+            | Some(FileData::Zero) => None,
+            _ => return Some(-(EINVAL as i64)),
+        };
+        let mut data = vec![0u8; max];
+        let n = match source_pipe {
+            Some(pipe_id) => {
+                let (empty, eof) = match self.pipes.get(&pipe_id) {
+                    Some(p) => (p.buf.is_empty(), p.writers == 0),
+                    None => return Some(-(EBADF as i64)),
+                };
+                if empty {
+                    if eof {
+                        return Some(0);
+                    }
+                    return None;
+                }
+                let Some(p) = self.pipes.get_mut(&pipe_id) else {
+                    return Some(-(EBADF as i64));
+                };
+                let n = max.min(p.buf.len());
+                for (i, slot) in data.iter_mut().take(n).enumerate() {
+                    *slot = p.buf[i];
+                }
+                p.buf.drain(..n);
+                self.pipe_serve_writers(pipe_id);
+                n
+            }
+            None => {
+                let Some(of) = self.files.get_mut(&op.fd_in) else {
+                    return Some(-(EBADF as i64));
+                };
+                match of.read_for_sendfile(op.explicit_in, &mut data) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                        return Some(-(EINVAL as i64))
+                    }
+                    Err(e) => return Some(-(Self::io_errno(&e) as i64)),
+                }
+            }
+        };
+        if let Some(off) = op.explicit_in {
+            if source_pipe.is_none() {
+                let new_off = off.saturating_add(n as u64);
+                self.queue_write(logical, op.off_in_ptr, &new_off.to_le_bytes());
+            }
+        }
+        if n == 0 {
+            return Some(0);
+        }
+        data.truncate(n);
+        let written = if let Some(pid) = out_pipe {
+            let Some(p) = self.pipes.get_mut(&pid) else {
+                return Some(-(EBADF as i64));
+            };
+            p.buf.extend(data.iter().copied());
+            self.pipe_serve_readers(pid, logical, memory);
+            n as u64
+        } else {
+            match self.files.get(&op.fd_out).map(|o| &o.data) {
+                Some(FileData::Console { fd }) => {
+                    let fd = *fd;
+                    if fd == 2 {
+                        self.stderr.extend_from_slice(&data);
+                    } else if fd == 1 {
+                        self.stdout.extend_from_slice(&data);
+                    }
+                    data.len() as u64
+                }
+                None if op.fd_out <= 2 => {
+                    if op.fd_out == 2 {
+                        self.stderr.extend_from_slice(&data);
+                    } else {
+                        self.stdout.extend_from_slice(&data);
+                    }
+                    data.len() as u64
+                }
+                Some(FileData::Host(_))
+                | Some(FileData::Mem { .. })
+                | Some(FileData::Memfd { .. })
+                | Some(FileData::Zero) => {
+                    let Some(of) = self.files.get_mut(&op.fd_out) else {
+                        return Some(-(EBADF as i64));
+                    };
+                    if let Some(off) = op.explicit_out {
+                        let cur = match of.position() {
+                            Ok(v) => v,
+                            Err(_) => return Some(-(ESPIPE as i64)),
+                        };
+                        if of.seek_to(off).is_err() {
+                            return Some(-(EINVAL as i64));
+                        }
+                        let r = of.write_data(&data);
+                        let _ = of.seek_to(cur);
+                        match r {
+                            Ok(n) => n as u64,
+                            Err(e) => return Some(-(Self::io_errno(&e) as i64)),
+                        }
+                    } else {
+                        match of.write_data(&data) {
+                            Ok(n) => n as u64,
+                            Err(e) => return Some(-(Self::io_errno(&e) as i64)),
+                        }
+                    }
+                }
+                _ => return Some(-(EINVAL as i64)),
+            }
+        };
+        if let Some(off) = op.explicit_out {
+            if out_pipe.is_none() && op.fd_out > 2 {
+                let new_off = off.saturating_add(written);
+                self.queue_write(logical, op.off_out_ptr, &new_off.to_le_bytes());
+            }
+        }
+        Some(written as i64)
+    }
+
     /// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: move bytes
     /// entre pipe/arquivo/memfd/console/socket (flags SPLICE_F_MOVE/NONBLOCK/
     /// MORE; `tee` duplica de pipe para pipe sem consumir). Suporta offsets
-    /// explícitos em arquivos/memfd e EOF/EAGAIN em pipes.
+    /// explícitos em arquivos/memfd, EOF/EAGAIN em pipes e bloqueio quando a
+    /// fonte é um pipe vazio ou o destino é um pipe cheio.
     fn splice(
         &mut self,
         thread_id: GuestThreadId,
@@ -6175,7 +6410,8 @@ impl MinimalKernel {
         {
             return err(EBADF);
         }
-        let mut max = len.min(MAX_IO_BYTES as u64) as usize;
+        let requested = len.min(MAX_IO_BYTES as u64) as usize;
+        let mut max = requested;
         if max == 0 {
             return ok(0);
         }
@@ -6195,7 +6431,7 @@ impl MinimalKernel {
         } else {
             None
         };
-        // Limita pela capacidade do pipe de destino (sem bloquear/perder).
+        // Limita pela capacidade do pipe de destino (bloqueia se cheio).
         let out_pipe = match self.files.get(&fd_out).map(|o| &o.data) {
             Some(FileData::Pipe { pipe_id, write }) => Some((*pipe_id, *write)),
             Some(FileData::Console { .. })
@@ -6207,6 +6443,10 @@ impl MinimalKernel {
             None if fd_out <= 2 => None,
             _ => return err(EINVAL),
         };
+        let dest_is_socket = matches!(
+            self.files.get(&fd_out).map(|o| &o.data),
+            Some(FileData::Socket { .. })
+        );
         if let Some((pid, write)) = out_pipe {
             if !write {
                 return err(EBADF);
@@ -6216,10 +6456,19 @@ impl MinimalKernel {
             };
             let avail = PIPE_CAP.saturating_sub(p.buf.len());
             if avail == 0 {
-                if flags & 2 != 0 {
+                if flags & 2 != 0 || dest_is_socket {
                     return err(EAGAIN);
                 }
-                return err(EAGAIN);
+                return self.block_pending_splice(
+                    thread_id,
+                    fd_in,
+                    off_in,
+                    fd_out,
+                    off_out,
+                    requested,
+                    explicit_in,
+                    explicit_out,
+                );
             }
             max = max.min(avail);
         }
@@ -6240,15 +6489,31 @@ impl MinimalKernel {
         };
         let n = match source_pipe {
             Some(Some(pipe_id)) => {
+                let (empty, eof) = match self.pipes.get(&pipe_id) {
+                    Some(p) => (p.buf.is_empty(), p.writers == 0),
+                    None => return err(EBADF),
+                };
+                if empty {
+                    if eof {
+                        return ok(0);
+                    }
+                    if flags & 2 != 0 || dest_is_socket {
+                        return err(EAGAIN);
+                    }
+                    return self.block_pending_splice(
+                        thread_id,
+                        fd_in,
+                        off_in,
+                        fd_out,
+                        off_out,
+                        requested,
+                        explicit_in,
+                        explicit_out,
+                    );
+                }
                 let Some(p) = self.pipes.get_mut(&pipe_id) else {
                     return err(EBADF);
                 };
-                if p.buf.is_empty() {
-                    if p.writers == 0 {
-                        return ok(0);
-                    }
-                    return err(EAGAIN);
-                }
                 let n = max.min(p.buf.len());
                 for i in 0..n {
                     data[i] = p.buf[i];
@@ -7137,6 +7402,7 @@ impl MinimalKernel {
     /// Acorda pollers cujos fds ficaram prontos, gravando `revents` no array
     /// do guest e deixando `x0 = nº de fds prontos`.
     fn notify_pollers(&mut self, memory: &mut GuestMemory) {
+        self.serve_pending_splices(memory);
         self.notify_epollers(memory);
         if self.poll_waiters.is_empty() {
             return;
@@ -15004,5 +15270,114 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ESPIPE as i64)
         );
+    }
+
+    #[test]
+    fn splice_blocks_on_empty_source_pipe_and_full_dest_pipe_then_wakes() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x4000, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.map_zeroed(0x100000, 0x10000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        // pipe [r=3, w=4] e memfd 5.
+        let req = SyscallRequest::new(NR_PIPE2, [0x2500, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let rfd = mem.read_u32(0x2500).unwrap() as u64;
+        let wfd = mem.read_u32(0x2504).unwrap() as u64;
+        mem.write_bytes(0x2000, b"hbm\0").unwrap();
+        let req = SyscallRequest::new(NR_MEMFD_CREATE, [0x2000, 0, 0, 0, 0, 0]);
+        let mfd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+
+        // Fonte vazia: splice(len=4) bloqueia; write de 5 bytes acorda com 4
+        // e deixa 1 byte no pipe.
+        let req = SyscallRequest::new(NR_SPLICE, [rfd, 0, mfd, 0, 4, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1000)
+            }
+        );
+        mem.write_bytes(0x2100, b"hello").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x2100, 5, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 5);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(4));
+        let req = SyscallRequest::new(NR_PREAD64, [mfd, 0x2110, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let mut got = [0u8; 4];
+        mem.read_bytes(0x2110, &mut got).unwrap();
+        assert_eq!(&got, b"hell");
+        let req = SyscallRequest::new(NR_READ, [rfd, 0x2120, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let mut rest = [0u8; 1];
+        mem.read_bytes(0x2120, &mut rest).unwrap();
+        assert_eq!(&rest, b"o");
+
+        // Escrita parcial acorda com o que houver (3 bytes, não espera 8).
+        let req = SyscallRequest::new(NR_SPLICE, [rfd, 0, mfd, 0, 8, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        mem.write_bytes(0x2100, b"abc").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x2100, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 3);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(3));
+
+        // off_out explícito: a atualização do ponteiro vai em pending_writes.
+        mem.write_u64(0x2300, 10).unwrap();
+        let req = SyscallRequest::new(NR_SPLICE, [rfd, 0, mfd, 0x2300, 4, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        mem.write_bytes(0x2100, b"XY").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [wfd, 0x2100, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 2);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(2));
+        let writes = k.take_pending_writes(tid(1));
+        assert!(writes.iter().any(|(addr, bytes)| *addr == 0x2300
+            && u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 12));
+        let req = SyscallRequest::new(NR_PREAD64, [mfd, 0x2130, 2, 10, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        mem.read_bytes(0x2130, &mut got[..2]).unwrap();
+        assert_eq!(&got[..2], b"XY");
+
+        // EOF: fechar a escrita acorda o splice bloqueado com 0.
+        let req = SyscallRequest::new(NR_SPLICE, [rfd, 0, mfd, 0, 4, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        let req = SyscallRequest::new(NR_CLOSE, [wfd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(0));
+
+        // Destino pipe cheio: splice bloqueia; um read libera espaço e o
+        // splice escreve os 3 bytes disponíveis (offsets explícitos).
+        let req = SyscallRequest::new(NR_PIPE2, [0x2510, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let dr = mem.read_u32(0x2510).unwrap() as u64;
+        let dw = mem.read_u32(0x2514).unwrap() as u64;
+        let req = SyscallRequest::new(NR_WRITE, [dw, 0x100000, PIPE_CAP as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()),
+            PIPE_CAP as i64
+        );
+        mem.write_bytes(0x2140, b"PQRST").unwrap();
+        let req = SyscallRequest::new(NR_PWRITE64, [mfd, 0x2140, 5, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 5);
+        mem.write_u64(0x2310, 0).unwrap();
+        let req = SyscallRequest::new(NR_SPLICE, [mfd, 0x2310, dw, 0, 5, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        let req = SyscallRequest::new(NR_READ, [dr, 0x2150, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 3);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(3));
+        let writes = k.take_pending_writes(tid(1));
+        assert!(writes.iter().any(|(addr, bytes)| *addr == 0x2310
+            && u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 3));
     }
 }

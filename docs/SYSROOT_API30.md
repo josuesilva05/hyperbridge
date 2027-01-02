@@ -990,7 +990,7 @@ erros (`EINVAL`/`EBADF`) → `"splice ok\n"`, exit 60 (~404 fatias,
 `unsupported: []`). `vmsplice` (arm64 75) também foi implementado no mesmo
 passo: iovecs do guest → pipe (escrita) e pipe → iovecs (leitura), com
 `EAGAIN` quando vazio e `EBADF` fora de pipe; `splice` bloqueante em pipe
-vazio não é modelado (retorna `EAGAIN`).
+vazio/destino cheio foi implementado depois no 62º teste.
 
 Quinquagésimo oitavo teste (`netlink_probe_aarch64.elf`): **AF_NETLINK
 virtual (NETLINK_ROUTE)** via `getifaddrs()` real da bionic. O kernel aceita
@@ -1062,6 +1062,22 @@ o valor após o `wait4`; um segundo filho altera `persist.hb.live=kid-set` e
 o pai lê o novo valor ao retomar → `"props-live ok\n"`, exit 64 (~444
 fatias, `unsupported: []`; +1 teste unitário no kernel, 50 no total).
 
+Sexagésimo segundo teste (`splice_block_probe_aarch64.elf`): **`splice`
+bloqueante**. O kernel mantém `pending_splices` por tid lógico e reavalia as
+operações pendentes em `notify_pollers` (chamado após qualquer mudança em
+pipe: escrita, leitura que libera espaço, fechamento/EOF/EPIPE): fonte pipe
+vazia com escritor aberto e `len`/flags sem `SPLICE_F_NONBLOCK` devolve
+`Block` e acorda com os bytes disponíveis quando outro thread escreve (`4`
+para `len=4` com write de 5, deixando 1 no pipe; `3` para write parcial de 3
+com `len=8`), `off_in`/`off_out` explícitos são aplicados via
+`pending_writes` (o offset do destino vira 12 após escrever 2 em 10), EOF
+acorda com 0, e destino pipe cheio bloqueia até um `read` liberar espaço
+(escreve 3 bytes ao liberar 3). O `Block` do dispatcher usa o tid lógico como
+token como nos demais bloqueios de pipe; o worker em thread é retomado e o
+`pthread_join` conclui → `"splice-block ok\n"`, exit 65 (~616 fatias,
+`unsupported: []`; +1 teste unitário no kernel, 51 no total). `tee` e
+`vmsplice` continuam não-bloqueantes nesta versão.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
@@ -1131,8 +1147,9 @@ O caminho percorrido (e as lições que cada falha deixou):
   volta), `fallocate` (modos 0/1/3/4), `sync_file_range`, `ioctl` básico
   (`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`FIONREAD`/`TIOCGPGRP`), `getcpu`,
   `rseq` no-op e `membarrier` (QUERY + barreiras privadas), `pwrite64` e
-  `sendfile` (memfd/host/memória → memfd/host/pipe/socket/console; `splice`
-  não implementado).
+  `sendfile` (memfd/host/memória → memfd/host/pipe/socket/console),
+  `splice`/`tee`/`vmsplice` (incluindo `splice` bloqueante em pipe vazio ou
+  destino cheio).
 
 ### 5.2. Área de propriedades (`/dev/__properties__`)
 

@@ -2667,3 +2667,38 @@ fn props_live_probe_updates_already_mapped_property_area() {
         out.unsupported
     );
 }
+
+#[test]
+fn splice_block_probe_blocks_on_empty_source_and_full_dest() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // splice bloqueante entre threads: fonte pipe vazia (len/parcial/
+    // off_out/EOF) e destino pipe cheio (off_in). Saida "splice-block ok\n".
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/splice_block_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 65
+        }),
+        "splice-block probe deveria sair com 65 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"splice-block ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
