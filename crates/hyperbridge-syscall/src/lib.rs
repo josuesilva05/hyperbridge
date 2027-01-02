@@ -482,6 +482,11 @@ enum FileData {
     Host(File),
     /// `/dev/zero`: leituras devolvem zeros; escritas são descartadas.
     Zero,
+    /// Descritor padrão (0/1/2) duplicado via dup/fcntl: escreve no
+    /// stdout/stderr capturado do kernel.
+    Console {
+        fd: u8,
+    },
     /// Arquivo sintético (ex.: `/proc/self/maps`): conteúdo em memória.
     Mem {
         data: Vec<u8>,
@@ -585,6 +590,15 @@ impl OpenFile {
         }
     }
 
+    fn console(fd: u64) -> Self {
+        Self {
+            data: FileData::Console { fd: fd as u8 },
+            path: PathBuf::from(if fd == 0 { "/dev/stdin" } else { "/dev/stdout" }),
+            status_flags: 2,
+            cloexec: false,
+        }
+    }
+
     fn pipe(pipe_id: u64, write: bool, status_flags: u64) -> Self {
         Self {
             data: FileData::Pipe { pipe_id, write },
@@ -653,6 +667,7 @@ impl OpenFile {
                 out.fill(0);
                 Ok(out.len())
             }
+            FileData::Console { .. } => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -686,6 +701,7 @@ impl OpenFile {
                 "is a directory",
             )),
             FileData::Zero => Ok(buf.len()),
+            FileData::Console { .. } => Ok(buf.len()),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -729,6 +745,7 @@ impl OpenFile {
         match &mut self.data {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
+            FileData::Console { .. } => Ok(0),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
             FileData::Zero
             | FileData::Pipe { .. }
@@ -744,6 +761,7 @@ impl OpenFile {
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
             FileData::Zero
+            | FileData::Console { .. }
             | FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -762,7 +780,7 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
-            FileData::Zero => Ok(0),
+            FileData::Zero | FileData::Console { .. } => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
             | FileData::Epoll { .. }
@@ -792,6 +810,7 @@ impl OpenFile {
             FileData::Epoll { id } => FileData::Epoll { id: *id },
             FileData::Socket { id } => FileData::Socket { id: *id },
             FileData::Zero => FileData::Zero,
+            FileData::Console { fd } => FileData::Console { fd: *fd },
         };
         Ok(OpenFile {
             data,
@@ -836,7 +855,7 @@ impl OpenFile {
                 out[16..20].copy_from_slice(&0o140600u32.to_le_bytes());
                 true
             }
-            FileData::Zero => {
+            FileData::Zero | FileData::Console { .. } => {
                 fill_stat_raw(0, false, out);
                 // S_IFCHR | 0666
                 out[16..20].copy_from_slice(&0o020666u32.to_le_bytes());
@@ -1534,6 +1553,18 @@ impl MinimalKernel {
                 ok(data.len() as u64)
             }
             other => {
+                let console = self.files.get(&other).and_then(|of| match of.data {
+                    FileData::Console { fd } => Some(fd),
+                    _ => None,
+                });
+                if let Some(cfd) = console {
+                    if cfd == 2 {
+                        self.stderr.extend_from_slice(data);
+                    } else if cfd == 1 {
+                        self.stdout.extend_from_slice(data);
+                    }
+                    return ok(data.len() as u64);
+                }
                 let Some(of) = self.files.get_mut(&other) else {
                     return err(EBADF);
                 };
@@ -1574,6 +1605,14 @@ impl MinimalKernel {
             }
             Some(FileData::Socket { .. }) => {
                 return self.socket_write(thread_id, fd, data, context, memory);
+            }
+            Some(FileData::Console { fd: cfd }) => {
+                if *cfd == 2 {
+                    self.stderr.extend_from_slice(&data);
+                } else if *cfd == 1 {
+                    self.stdout.extend_from_slice(&data);
+                }
+                return ok(data.len() as u64);
             }
             _ => {}
         }
@@ -1619,6 +1658,14 @@ impl MinimalKernel {
             }
             Some(FileData::Socket { .. }) => {
                 return self.socket_write(thread_id, fd, data, context, memory);
+            }
+            Some(FileData::Console { fd: cfd }) => {
+                if *cfd == 2 {
+                    self.stderr.extend_from_slice(&data);
+                } else if *cfd == 1 {
+                    self.stdout.extend_from_slice(&data);
+                }
+                return ok(data.len() as u64);
             }
             _ => {}
         }
@@ -1999,11 +2046,20 @@ impl MinimalKernel {
             0 | 1030 => {
                 // F_DUPFD / F_DUPFD_CLOEXEC
                 let new_fd = self.next_fd.max(arg);
-                if let Some(of) = self.files.get(&fd) {
-                    let Ok(mut clone) = of.try_clone() else {
+                let clone = if let Some(of) = self.files.get(&fd) {
+                    let Ok(mut c) = of.try_clone() else {
                         return err(EIO);
                     };
-                    clone.cloexec = cmd == 1030;
+                    c.cloexec = cmd == 1030;
+                    Some(c)
+                } else if fd <= 2 {
+                    let mut c = OpenFile::console(fd);
+                    c.cloexec = cmd == 1030;
+                    Some(c)
+                } else {
+                    None
+                };
+                if let Some(clone) = clone {
                     self.note_dup(&clone);
                     self.files.insert(new_fd, clone);
                 }
@@ -2067,7 +2123,11 @@ impl MinimalKernel {
             return ok(newfd);
         }
         if oldfd <= 2 {
-            // std fd não-file (console): só aceita o número como "aberto"
+            // std fd (console) duplicado: cria descrição virtual que escreve
+            // no stdout/stderr capturado (ex.: logcat faz dup(1)).
+            let mut clone = OpenFile::console(oldfd);
+            clone.cloexec = flags & O_CLOEXEC != 0;
+            self.files.insert(newfd, clone);
             return ok(newfd);
         }
         err(EBADF)
@@ -4305,7 +4365,10 @@ impl MinimalKernel {
     /// Monta um `struct log_msg` (cabeçalho logger_entry_v4 de 28 bytes +
     /// payload `[prio][tag\0][msg]`) para um log capturado.
     fn build_log_msg(log: &AndroidLog) -> Vec<u8> {
-        let payload_len = 1 + log.tag.len() + 1 + log.message.len();
+        // Payload `[prio][tag\0][msg\0]`; o último NUL é o terminador que
+        // liblog/processLogBuffer espera em `len - 1` (sem ele a última letra
+        // da mensagem é sobrescrita pelo NUL).
+        let payload_len = 1 + log.tag.len() + 1 + log.message.len() + 1;
         let mut out = vec![0u8; 28 + payload_len];
         out[0..2].copy_from_slice(&(payload_len as u16).to_le_bytes());
         out[2..4].copy_from_slice(&28u16.to_le_bytes());
@@ -4830,9 +4893,10 @@ impl MinimalKernel {
                     }
                     r & mask
                 }
-                FileData::Host(_) | FileData::Mem { .. } | FileData::Zero => {
-                    (POLLIN | POLLOUT) & mask
-                }
+                FileData::Host(_)
+                | FileData::Mem { .. }
+                | FileData::Zero
+                | FileData::Console { .. } => (POLLIN | POLLOUT) & mask,
                 FileData::Dir { .. } | FileData::Epoll { .. } => POLLIN & mask,
                 FileData::Socket { id } => {
                     let Some(st) = self.sockets.get(id) else {
@@ -10858,6 +10922,17 @@ mod tests {
             let req = SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]);
             assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         }
+        // dup(1) cria descrição virtual de console: write no fd duplicado
+        // continua capturando em stdout (logcat real faz dup(1)).
+        let req = SyscallRequest::new(NR_DUP, [1, 0, 0, 0, 0, 0]);
+        let out_fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(out_fd >= 3);
+        mem.write_bytes(0x1250, b"out").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [out_fd, 0x1250, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        assert!(k.stdout.ends_with(b"out"));
+        let req = SyscallRequest::new(NR_CLOSE, [out_fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
     }
 
     #[test]

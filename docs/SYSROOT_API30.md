@@ -902,6 +902,23 @@ caminho real incluem `rt_sigaction`, `umask`, `fstat`/`openat` O_CLOEXEC,
 `mmap` de libs e `mmap` anônimo, `prctl`/futex e `exit_group` — tudo já
 coberto pelo kernel.
 
+Quadragésimo sétimo teste (`aosp_logcat_probe_aarch64.elf`): **`logcat`
+real da imagem AOSP API 30** (`/system/bin/logcat`, também extraído pelo
+`sysroot_from_super.py`) lendo o logd virtual. O probe escreve dois logs no
+tag `hbreal` via `__android_log_write` (liblog real) e faz `fork` +
+`execve("/system/bin/logcat", {"logcat","-d","-t","10"})`; o logcat real
+conecta em `/dev/socket/logdr` (SOCK_SEQPACKET), envia o comando, recebe os
+frames `log_msg`, formata e imprime `"... I hbreal  : real log one"` /
+`"... W hbreal  : real log two"` → `"aosp-logcat ok\n"`, exit 56 (~887
+fatias, `unsupported: []`). Duas correções reais surgiram: (1) `dup(1)`
+precisava criar uma descrição virtual de console (o logcat faz `dup(1)`;
+antes o fd novo dava `EBADF` no `write`); `FileData::Console` grava no
+stdout/stderr capturado; (2) o payload `log_msg` precisa do NUL final após a
+mensagem (`[prio][tag\0][msg\0]`, `len` incluindo o NUL) — sem ele o
+`android_log_processLogBuffer` sobrescreve a última letra da mensagem com
+NUL (aparecia "real log on" em vez de "one"). Teste unitário do kernel
+estendido para `dup(1)`/write.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

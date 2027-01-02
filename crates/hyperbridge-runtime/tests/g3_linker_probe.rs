@@ -2120,3 +2120,49 @@ fn aosp_toybox_real_binary_runs_via_kernel_execve() {
         out.unsupported
     );
 }
+
+#[test]
+fn aosp_logcat_real_binary_reads_virtual_logd() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    if !root.join("system").join("bin").join("logcat").exists() {
+        eprintln!("skip: /system/bin/logcat ausente no sysroot (rode sysroot_from_super.py)");
+        return;
+    }
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/aosp_logcat_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 56
+        }),
+        "logcat real probe deveria sair com 56 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert!(
+        stdout.contains("hbreal"),
+        "stdout sem tag hbreal: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("real log one") && stdout.contains("real log two"),
+        "stdout sem as mensagens: {stdout:?}"
+    );
+    assert!(stdout.ends_with("aosp-logcat ok\n"));
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}

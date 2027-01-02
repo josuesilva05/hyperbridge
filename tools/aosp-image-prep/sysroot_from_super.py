@@ -36,6 +36,7 @@ EXTRACT_PATTERNS = [
     "system/bin/bootstrap/linker64",
     "system/bin/linker64",
     "system/bin/toybox",
+    "system/bin/logcat",
     "system/lib64/bootstrap/*",
     "system/lib64/*.so",
     "system/build.prop",
