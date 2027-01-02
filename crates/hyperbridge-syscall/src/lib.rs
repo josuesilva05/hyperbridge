@@ -119,6 +119,17 @@ pub const NR_BRK: u64 = 214;
 pub const NR_MUNMAP: u64 = 215;
 pub const NR_CLONE: u64 = 220;
 pub const NR_EXECVE: u64 = 221;
+pub const NR_MKDIRAT: u64 = 34;
+pub const NR_UNLINKAT: u64 = 35;
+pub const NR_RENAMEAT: u64 = 38;
+pub const NR_TRUNCATE: u64 = 45;
+pub const NR_FTRUNCATE: u64 = 46;
+pub const NR_FCHMOD: u64 = 52;
+pub const NR_FCHMODAT: u64 = 53;
+pub const NR_FSYNC: u64 = 82;
+pub const NR_FDATASYNC: u64 = 83;
+pub const NR_SYNC: u64 = 81;
+pub const NR_RENAMEAT2: u64 = 276;
 pub const NR_WAIT4: u64 = 260;
 pub const NR_MREMAP: u64 = 216;
 pub const NR_MMAP: u64 = 222;
@@ -160,6 +171,7 @@ pub const ETIMEDOUT: u64 = 110;
 pub const EDEADLK: u64 = 35;
 pub const EOWNERDEAD: u64 = 130;
 pub const ENOTRECOVERABLE: u64 = 131;
+pub const ENOTEMPTY: u64 = 39;
 pub const EPERM: u64 = 1;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
@@ -601,8 +613,14 @@ impl OpenFile {
     }
 
     fn write_data(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let append = self.status_flags & 0o2000 != 0; // O_APPEND
         match &mut self.data {
-            FileData::Host(f) => Write::write(f, buf),
+            FileData::Host(f) => {
+                if append {
+                    f.seek(SeekFrom::End(0))?;
+                }
+                Write::write(f, buf)
+            }
             FileData::Mem { data, pos } => {
                 let start = *pos as usize;
                 if start + buf.len() > data.len() {
@@ -624,6 +642,35 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "pipe",
             )),
+        }
+    }
+
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        match &mut self.data {
+            FileData::Host(f) => f.set_len(len),
+            FileData::Mem { data, .. } => {
+                data.resize(len as usize, 0);
+                Ok(())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ESPIPE",
+            )),
+        }
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        match &mut self.data {
+            FileData::Host(f) => f.sync_all(),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. }
+            | FileData::Dir { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "EINVAL",
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -1338,10 +1385,18 @@ impl MinimalKernel {
     /// aberto) dentro do sysroot. Rejeita `..` e barras invertidas.
     fn resolve_guest_path(&self, dirfd: u64, path: &str) -> Option<PathBuf> {
         let root = self.sysroot.as_ref()?;
-        let rel: &str = if let Some(stripped) = path.strip_prefix('/') {
-            stripped
-        } else if dirfd == AT_FDCWD {
-            return None;
+        let mut out = if path.starts_with('/') {
+            root.clone()
+        } else if dirfd == AT_FDCWD || dirfd == 0xFFFF_FFFF_FFFF_FF9C {
+            // Relativo ao cwd virtual (chdir/getcwd).
+            let mut base = root.clone();
+            for comp in self.cwd.split('/') {
+                if comp.is_empty() || comp == "." {
+                    continue;
+                }
+                base.push(comp);
+            }
+            base
         } else {
             // Suporte simples: fd aberto aponta p/ arquivo/diretório real.
             let of = self.files.get(&dirfd)?;
@@ -1349,20 +1404,9 @@ impl MinimalKernel {
             if base.is_file() {
                 base.pop();
             }
-            let mut out = base;
-            for comp in path.split('/') {
-                if comp.is_empty() || comp == "." {
-                    continue;
-                }
-                if comp == ".." || comp.contains('\\') {
-                    return None;
-                }
-                out.push(comp);
-            }
-            return Some(out);
+            base
         };
-        let mut out = root.clone();
-        for comp in rel.split('/') {
+        for comp in path.split('/') {
             if comp.is_empty() || comp == "." {
                 continue;
             }
@@ -1704,7 +1748,10 @@ impl MinimalKernel {
         let accmode = flags & 3; // 0=RDONLY, 1=WRONLY, 2=RDWR
         let is_path = flags & 0o10000000 != 0; // O_PATH
         let create = flags & 0o100 != 0;
-        // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
+        let excl = flags & 0o200 != 0; // O_EXCL
+        let trunc = flags & 0o1000 != 0; // O_TRUNC
+        let status = (flags & (O_NONBLOCK | 0o2000)) | accmode; // NONBLOCK|APPEND|accmode
+                                                                // /proc/self/* e /proc/self/task/<tid>/* sintéticos (G3).
         if let Some(data) = self.synthetic_proc_file(&path, memory) {
             let fd = self.next_fd;
             self.next_fd += 1;
@@ -1770,11 +1817,16 @@ impl MinimalKernel {
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(accmode == 0 || accmode == 2 || is_path);
-        if accmode == 1 || accmode == 2 {
+        if accmode == 1 || accmode == 2 || trunc {
             opts.write(true);
         }
-        if create {
+        if create && excl {
+            opts.write(true).create_new(true);
+        } else if create {
             opts.write(true).create(true);
+        }
+        if trunc {
+            opts.truncate(true);
         }
         let file = match opts.open(&host_path) {
             Ok(f) => f,
@@ -1782,13 +1834,16 @@ impl MinimalKernel {
                 return match e.kind() {
                     std::io::ErrorKind::NotFound => err(ENOENT),
                     std::io::ErrorKind::PermissionDenied => err(EACCES),
+                    std::io::ErrorKind::AlreadyExists => err(EEXIST),
                     _ => err(EIO),
                 }
             }
         };
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.files.insert(fd, OpenFile::host(file, host_path));
+        let mut of = OpenFile::host(file, host_path);
+        of.status_flags = status;
+        self.files.insert(fd, of);
         ok(fd)
     }
 
@@ -1881,6 +1936,134 @@ impl MinimalKernel {
                     err(EBADF)
                 }
             }
+        }
+    }
+
+    fn io_errno(e: &std::io::Error) -> u64 {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => ENOENT,
+            std::io::ErrorKind::PermissionDenied => EACCES,
+            std::io::ErrorKind::AlreadyExists => EEXIST,
+            _ => EIO,
+        }
+    }
+
+    /// `mkdirat(dirfd, pathname, mode)`.
+    fn mkdirat(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, a[1], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(host) = self.resolve_guest_path(a[0], &path) else {
+            return err(ENOENT);
+        };
+        match std::fs::create_dir(&host) {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `unlinkat(dirfd, pathname, flags)`: `AT_REMOVEDIR` (0x200) → rmdir.
+    fn unlinkat(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, a[1], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(host) = self.resolve_guest_path(a[0], &path) else {
+            return err(ENOENT);
+        };
+        let res = if a[2] & 0x200 != 0 {
+            std::fs::remove_dir(&host)
+        } else {
+            std::fs::remove_file(&host)
+        };
+        match res {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `renameat`/`renameat2` (flags precisa ser 0).
+    fn renameat(&self, a: [u64; 6], flags: u64, memory: &GuestMemory) -> SyscallDisposition {
+        if flags != 0 {
+            return err(EINVAL);
+        }
+        let Some(old_path) = read_c_string(memory, a[1], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(new_path) = read_c_string(memory, a[3], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(old_host) = self.resolve_guest_path(a[0], &old_path) else {
+            return err(ENOENT);
+        };
+        let Some(new_host) = self.resolve_guest_path(a[2], &new_path) else {
+            return err(ENOENT);
+        };
+        match std::fs::rename(&old_host, &new_host) {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `truncate(path, length)`.
+    fn truncate_path(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, a[0], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let Some(host) = self.resolve_guest_path(AT_FDCWD, &path) else {
+            return err(ENOENT);
+        };
+        let file = match std::fs::OpenOptions::new().write(true).open(&host) {
+            Ok(f) => f,
+            Err(e) => return err(Self::io_errno(&e)),
+        };
+        match file.set_len(a[1]) {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `ftruncate(fd, length)`.
+    fn ftruncate(&mut self, a: [u64; 6]) -> SyscallDisposition {
+        let Some(of) = self.files.get_mut(&a[0]) else {
+            return err(EBADF);
+        };
+        match of.truncate(a[1]) {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
+        }
+    }
+
+    /// `fchmod(fd, mode)`: sem permissões reais; valida o fd.
+    fn fchmod(&self, a: [u64; 6]) -> SyscallDisposition {
+        if a[0] <= 2 || self.files.contains_key(&a[0]) {
+            ok(0)
+        } else {
+            err(EBADF)
+        }
+    }
+
+    /// `fchmodat(dirfd, path, mode, flags)`: valida a existência do caminho.
+    fn fchmodat(&self, a: [u64; 6], memory: &GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, a[1], MAX_PATH) else {
+            return err(EFAULT);
+        };
+        match self.resolve_guest_path(a[0], &path) {
+            Some(p) if p.exists() => ok(0),
+            _ => err(ENOENT),
+        }
+    }
+
+    /// `fsync`/`fdatasync`: sincroniza arquivos host; no-op p/ os virtuais.
+    fn fsync_fd(&mut self, fd: u64) -> SyscallDisposition {
+        if fd <= 2 && !self.files.contains_key(&fd) {
+            return ok(0);
+        }
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        match of.sync() {
+            Ok(()) => ok(0),
+            Err(e) => err(Self::io_errno(&e)),
         }
     }
 
@@ -7487,6 +7670,16 @@ impl MinimalKernel {
             NR_EPOLL_CTL => self.epoll_ctl(a[0], a[1], a[2], a[3], memory),
             NR_EPOLL_PWAIT => self.epoll_pwait(thread_id, a, memory),
             NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
+            NR_MKDIRAT => self.mkdirat(a, memory),
+            NR_UNLINKAT => self.unlinkat(a, memory),
+            NR_RENAMEAT => self.renameat(a, 0, memory),
+            NR_RENAMEAT2 => self.renameat(a, a[4], memory),
+            NR_TRUNCATE => self.truncate_path(a, memory),
+            NR_FTRUNCATE => self.ftruncate(a),
+            NR_FCHMOD => self.fchmod(a),
+            NR_FCHMODAT => self.fchmodat(a, memory),
+            NR_FSYNC | NR_FDATASYNC => self.fsync_fd(a[0]),
+            NR_SYNC => ok(0),
             NR_GETDENTS64 => self.getdents64(a[0], a[1], a[2], memory),
             NR_CLOSE => self.close(a[0], memory),
             NR_FCNTL => self.fcntl(a[0], a[1], a[2]),
@@ -9671,6 +9864,77 @@ mod tests {
         assert_eq!(mem.read_u32(c2.sp + 0x180).unwrap(), 11);
         assert_eq!(mem.read_u32(c2.sp + 0x180 + 8).unwrap() as i32, 2);
         assert_eq!(mem.read_u64(c2.sp + 0x180 + 16).unwrap(), 0x2018);
+    }
+
+    #[test]
+    fn vfs_write_ops_mkdir_rename_unlink_truncate_append() {
+        let (k, mut mem) = setup();
+        let root = temp_sysroot("vfs-write");
+        let mut k = k.with_sysroot(&root);
+        let mut c = ctx();
+        let place = |mem: &mut GuestMemory, addr: u64, s: &[u8]| {
+            mem.write_bytes(addr, s).unwrap();
+            mem.write_bytes(addr + s.len() as u64, &[0]).unwrap();
+        };
+        place(&mut mem, 0x1100, b"/dir");
+        place(&mut mem, 0x1120, b"/dir/f");
+        place(&mut mem, 0x1140, b"/dir/g");
+        let at_fdcwd = (-100i64) as u64;
+        // mkdirat + EEXIST.
+        let req = SyscallRequest::new(NR_MKDIRAT, [at_fdcwd, 0x1100, 0o755, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_MKDIRAT, [at_fdcwd, 0x1100, 0o755, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EEXIST as i64)
+        );
+        // openat O_RDWR|O_CREAT|O_TRUNC.
+        let flags = 2 | 0o100 | 0o1000;
+        let req = SyscallRequest::new(NR_OPENAT, [at_fdcwd, 0x1120, flags, 0o644, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        mem.write_bytes(0x1200, b"hello").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd, 0x1200, 5, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 5);
+        // ftruncate(3) + leitura.
+        let req = SyscallRequest::new(NR_FTRUNCATE, [fd, 3, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_LSEEK, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x1300, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        let mut b = [0u8; 4];
+        mem.read_bytes(0x1300, &mut b).unwrap();
+        assert_eq!(&b[..3], b"hel");
+        let req = SyscallRequest::new(NR_FSYNC, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // O_APPEND em nova abertura.
+        let req = SyscallRequest::new(NR_OPENAT, [at_fdcwd, 0x1120, 1 | 0o2000, 0, 0, 0]);
+        let fd2 = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        mem.write_bytes(0x1210, b"!").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd2, 0x1210, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let req = SyscallRequest::new(NR_CLOSE, [fd2, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(std::fs::read(root.join("dir").join("f")).unwrap(), b"hel!");
+        // renameat + unlinkat (arquivo, ENOENT, AT_REMOVEDIR).
+        let req = SyscallRequest::new(NR_RENAMEAT, [at_fdcwd, 0x1120, at_fdcwd, 0x1140, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert!(!root.join("dir").join("f").exists());
+        assert_eq!(std::fs::read(root.join("dir").join("g")).unwrap(), b"hel!");
+        let req = SyscallRequest::new(NR_UNLINKAT, [at_fdcwd, 0x1140, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_UNLINKAT, [at_fdcwd, 0x1140, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOENT as i64)
+        );
+        let req = SyscallRequest::new(NR_UNLINKAT, [at_fdcwd, 0x1100, 0x200, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert!(!root.join("dir").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

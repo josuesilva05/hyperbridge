@@ -753,6 +753,28 @@ e `pc += 4` para pular o `ldr` que faltou; as funções asm `fault_ldr_x0`/
 (~356 fatias, `unsupported: []`; teste unitário do kernel ampliado cobrindo
 o layout, `fpsimd_context` e `rt_sigreturn` após editar `regs[0]`/`pc`).
 
+Quadragésimo teste (`vfs_probe_aarch64.elf`): **VFS de escrita**.
+Novas syscalls no kernel: `mkdirat` (34), `unlinkat` (35, com
+`AT_REMOVEDIR=0x200`), `renameat` (38) / `renameat2` (276, flags=0),
+`truncate` (45), `ftruncate` (46), `fchmod` (52) / `fchmodat` (53) sem
+permissões reais, `fsync` (82) / `fdatasync` (83) / `sync` (81) — arquivos
+host fazem `sync_all`, virtuais são no-op. `openat` passou a tratar
+`O_TRUNC`/`O_EXCL`, `O_APPEND` (seek ao fim antes de escrever) e a gravar os
+flags de status (`O_NONBLOCK`/`O_APPEND`/modo de acesso) no `OpenFile`;
+`resolve_guest_path` agora resolve caminhos relativos com `AT_FDCWD` contra o
+`cwd` virtual (`chdir`/`getcwd`) — antes só absolutos ou dirfd aberto. O
+probe (com wrapper `svc #0` cru no lugar de `syscall()` da libc, que converte
+erro negativo em `-1`+`errno`) usa `/data/local/tmp/hb_vfs_dir` no sysroot
+(criado/limpo pelo teste): `mkdirat` (+`EEXIST`), `chdir`/`getcwd`,
+`openat(O_CREAT|O_TRUNC)`, `write`/`lseek`/`read`, `ftruncate(3)`,
+`fsync`, `fchmod`, `O_APPEND`, `renameat`, `fstat` (`st_size=4`),
+`fchmodat`, `O_EXCL` em existente (`EEXIST`), `unlinkat` de arquivo
+(+`ENOENT`), subdiretório relativo com arquivo e `AT_REMOVEDIR`, volta para
+`/` e remoção do diretório → `"vfs ok\n"`, exit 49 (~390 fatias,
+`unsupported: []`; +1 teste unitário no kernel, 35 no total). Limitação
+conhecida: a tabela de fds segue global entre processos forkados (sem
+tabela por processo/CLOEXEC ainda).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um

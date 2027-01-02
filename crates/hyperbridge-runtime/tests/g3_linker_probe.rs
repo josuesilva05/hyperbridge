@@ -1836,3 +1836,51 @@ fn ucontext_probe_sa_siginfo_frame_allows_skip_and_reg_override() {
         out.unsupported
     );
 }
+
+#[test]
+fn vfs_probe_write_ops_on_writable_sysroot_tmp() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let data_dir = root.join("data");
+    let data_existed = data_dir.exists();
+    std::fs::create_dir_all(root.join("data").join("local").join("tmp"))
+        .expect("criar /data/local/tmp do sysroot");
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/vfs_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    // Limpa o que a sonda criou antes de checar asserções.
+    if !data_existed {
+        let _ = std::fs::remove_dir_all(&data_dir);
+    } else {
+        let _ = std::fs::remove_dir_all(
+            root.join("data")
+                .join("local")
+                .join("tmp")
+                .join("hb_vfs_dir"),
+        );
+    }
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} stderr={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 49
+        }),
+        "vfs probe deveria sair com 49 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"vfs ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
