@@ -1014,6 +1014,15 @@ O caminho percorrido (e as lições que cada falha deixou):
 7. **Page table de 16 GiB** (bits=34) no executor, atualizada incrementalmente
    quando a geração do `GuestMemory` muda (`iter_pages`, sem zerar 64 MiB).
 
+### 5.1. Sinais e temporizadores assíncronos
+
+- `signalfd4` (74): lê sinais pendentes bloqueados como `signalfd_siginfo`
+  (128 B), com EAGAIN em `O_NONBLOCK`, poll readiness e wake de leitor
+  bloqueado por sinal vindo de outra thread.
+- `timerfd_create`/`timerfd_settime`/`timerfd_gettime` (85/86/87): one-shot e
+  periódico, contador de expirações, `TFD_TIMER_ABSTIME` em MONOTONIC/REALTIME,
+  poll/epoll e leitura bloqueante com deadline integrados ao pump.
+
 ## 6. Próximos passos do G3
 1. `hb-elf-test` (relocações/TLS/versões/`dlopen`/unwind) comparado ao AOSP
    API 30; binário NDK real com `malloc`, TLS, `pthread` (`futex` real ainda

@@ -46,6 +46,10 @@ pub const NR_OPENAT: u64 = 56;
 pub const NR_PIPE2: u64 = 59;
 pub const NR_PPOLL: u64 = 73;
 pub const NR_CLOSE: u64 = 57;
+pub const NR_SIGNALFD4: u64 = 74;
+pub const NR_TIMERFD_CREATE: u64 = 85;
+pub const NR_TIMERFD_SETTIME: u64 = 86;
+pub const NR_TIMERFD_GETTIME: u64 = 87;
 pub const NR_GETDENTS64: u64 = 61;
 pub const NR_LSEEK: u64 = 62;
 pub const NR_READ: u64 = 63;
@@ -360,6 +364,40 @@ enum PendingEventfdOp {
     Write { value: u64 },
 }
 
+/// Instância de `signalfd4`: máscara de sinais observados e leitores
+/// bloqueados (tid lógico + buffer guest onde escrever o `signalfd_siginfo`).
+#[derive(Debug, Default)]
+struct SignalfdState {
+    mask: u64,
+    waiters: Vec<SignalfdWaiter>,
+    refs: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SignalfdWaiter {
+    logical: u64,
+    buf: u64,
+}
+
+/// Instância de `timerfd_create`: relógio, próxima expiração (ns
+/// monotônicos), intervalo, contador de expirações ainda não lidas e
+/// leitores bloqueados.
+#[derive(Debug, Default)]
+struct TimerfdState {
+    clockid: u64,
+    next_expiry: Option<u64>,
+    interval_ns: u64,
+    ticks: u64,
+    waiters: Vec<TimerfdWaiter>,
+    refs: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimerfdWaiter {
+    logical: u64,
+    buf: u64,
+}
+
 /// Thread bloqueada em `ppoll`/`poll`: array `pollfd` do guest + deadline.
 #[derive(Debug)]
 struct PollWaiter {
@@ -523,6 +561,14 @@ enum FileData {
     Eventfd {
         id: u64,
     },
+    /// `signalfd4`: id no kernel.
+    Signalfd {
+        id: u64,
+    },
+    /// `timerfd_create`: id no kernel.
+    Timerfd {
+        id: u64,
+    },
     /// Instância de epoll (`epoll_create1`): id no kernel.
     Epoll {
         id: u64,
@@ -633,6 +679,24 @@ impl OpenFile {
         }
     }
 
+    fn signalfd(id: u64, status_flags: u64) -> Self {
+        Self {
+            data: FileData::Signalfd { id },
+            path: PathBuf::from("anon_inode:[signalfd]"),
+            status_flags,
+            cloexec: false,
+        }
+    }
+
+    fn timerfd(id: u64, status_flags: u64) -> Self {
+        Self {
+            data: FileData::Timerfd { id },
+            path: PathBuf::from("anon_inode:[timerfd]"),
+            status_flags,
+            cloexec: false,
+        }
+    }
+
     fn epoll(id: u64) -> Self {
         Self {
             data: FileData::Epoll { id },
@@ -686,6 +750,8 @@ impl OpenFile {
             FileData::Console { .. } => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -720,6 +786,8 @@ impl OpenFile {
             FileData::Console { .. } => Ok(buf.len()),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -747,6 +815,8 @@ impl OpenFile {
             FileData::Host(f) => f.sync_all(),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. }
             | FileData::Dir { .. } => Err(std::io::Error::new(
@@ -766,6 +836,8 @@ impl OpenFile {
             FileData::Zero
             | FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Ok(0),
         }
@@ -780,6 +852,8 @@ impl OpenFile {
             | FileData::Console { .. }
             | FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Ok(0),
         }
@@ -799,6 +873,8 @@ impl OpenFile {
             FileData::Zero | FileData::Console { .. } => Ok(0),
             FileData::Pipe { .. }
             | FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
             | FileData::Epoll { .. }
             | FileData::Socket { .. } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -823,6 +899,8 @@ impl OpenFile {
                 write: *write,
             },
             FileData::Eventfd { id } => FileData::Eventfd { id: *id },
+            FileData::Signalfd { id } => FileData::Signalfd { id: *id },
+            FileData::Timerfd { id } => FileData::Timerfd { id: *id },
             FileData::Epoll { id } => FileData::Epoll { id: *id },
             FileData::Socket { id } => FileData::Socket { id: *id },
             FileData::Zero => FileData::Zero,
@@ -859,7 +937,10 @@ impl OpenFile {
                 out[16..20].copy_from_slice(&0o010600u32.to_le_bytes());
                 true
             }
-            FileData::Eventfd { .. } | FileData::Epoll { .. } => {
+            FileData::Eventfd { .. }
+            | FileData::Signalfd { .. }
+            | FileData::Timerfd { .. }
+            | FileData::Epoll { .. } => {
                 fill_stat_raw(0, false, out);
                 // S_IFREG | 0600 (anon_inode)
                 out[16..20].copy_from_slice(&0o100600u32.to_le_bytes());
@@ -1068,6 +1149,12 @@ pub struct MinimalKernel {
     next_eventfd_id: u64,
     /// Operações bloqueadas em eventfd, por tid lógico.
     pending_eventfd_ops: BTreeMap<u64, PendingEventfdOp>,
+    /// signalfds (`signalfd4`): id -> estado.
+    signalfds: BTreeMap<u64, SignalfdState>,
+    next_signalfd_id: u64,
+    /// timerfds (`timerfd_create`): id -> estado.
+    timerfds: BTreeMap<u64, TimerfdState>,
+    next_timerfd_id: u64,
     /// Threads bloqueadas em `ppoll`.
     poll_waiters: Vec<PollWaiter>,
     /// Instâncias de epoll: id -> estado.
@@ -1463,6 +1550,10 @@ impl MinimalKernel {
             eventfds: BTreeMap::new(),
             next_eventfd_id: 1,
             pending_eventfd_ops: BTreeMap::new(),
+            signalfds: BTreeMap::new(),
+            next_signalfd_id: 1,
+            timerfds: BTreeMap::new(),
+            next_timerfd_id: 1,
             poll_waiters: Vec::new(),
             epolls: BTreeMap::new(),
             next_epoll_id: 1,
@@ -1622,6 +1713,9 @@ impl MinimalKernel {
             Some(FileData::Eventfd { .. }) => {
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
             }
+            Some(FileData::Signalfd { .. }) | Some(FileData::Timerfd { .. }) => {
+                return err(EINVAL);
+            }
             Some(FileData::Socket { .. }) => {
                 return self.socket_write(thread_id, fd, data, context, memory);
             }
@@ -1674,6 +1768,9 @@ impl MinimalKernel {
             Some(FileData::Eventfd { .. }) => {
                 let count = data.len() as u64;
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
+            }
+            Some(FileData::Signalfd { .. }) | Some(FileData::Timerfd { .. }) => {
+                return err(EINVAL);
             }
             Some(FileData::Socket { .. }) => {
                 return self.socket_write(thread_id, fd, data, context, memory);
@@ -2440,6 +2537,18 @@ impl MinimalKernel {
             if let Some(e) = self.epolls.get_mut(&id) {
                 e.refs += 1;
             }
+            return;
+        }
+        if let FileData::Signalfd { id } = of.data {
+            if let Some(s) = self.signalfds.get_mut(&id) {
+                s.refs += 1;
+            }
+            return;
+        }
+        if let FileData::Timerfd { id } = of.data {
+            if let Some(t) = self.timerfds.get_mut(&id) {
+                t.refs += 1;
+            }
         }
     }
 
@@ -2457,6 +2566,28 @@ impl MinimalKernel {
                 };
                 if remove {
                     self.epolls.remove(&id);
+                }
+            }
+            FileData::Signalfd { id } => {
+                let remove = if let Some(s) = self.signalfds.get_mut(&id) {
+                    s.refs = s.refs.saturating_sub(1);
+                    s.refs == 0
+                } else {
+                    false
+                };
+                if remove {
+                    self.signalfds.remove(&id);
+                }
+            }
+            FileData::Timerfd { id } => {
+                let remove = if let Some(t) = self.timerfds.get_mut(&id) {
+                    t.refs = t.refs.saturating_sub(1);
+                    t.refs == 0
+                } else {
+                    false
+                };
+                if remove {
+                    self.timerfds.remove(&id);
                 }
             }
             FileData::Socket { id } => self.socket_close(id),
@@ -4940,8 +5071,377 @@ impl MinimalKernel {
         }
     }
 
+    /// `signalfd4(fd, mask, sizemask, flags)`: cria (fd == -1) ou atualiza um
+    /// signalfd. O fd lê `signalfd_siginfo` (128 B) dos sinais pendentes que
+    /// casam com a máscara (normalmente bloqueados via `rt_sigprocmask`).
+    fn signalfd4(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, mask_ptr, sigsetsize, flags) = (a[0], a[1], a[2], a[3]);
+        if sigsetsize != 8 {
+            return err(EINVAL);
+        }
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return err(EINVAL);
+        }
+        if mask_ptr == 0 {
+            return err(EFAULT);
+        }
+        let mut sb = [0u8; 8];
+        if read_guest(memory, mask_ptr, &mut sb).is_err() {
+            return err(EFAULT);
+        }
+        let mask = u64::from_le_bytes(sb) & !((1u64 << 8) | (1u64 << 18));
+        if fd & 0xFFFF_FFFF == 0xFFFF_FFFF {
+            let id = self.next_signalfd_id;
+            self.next_signalfd_id += 1;
+            self.signalfds.insert(
+                id,
+                SignalfdState {
+                    mask,
+                    waiters: Vec::new(),
+                    refs: 1,
+                },
+            );
+            let nfd = self.next_fd;
+            self.next_fd += 1;
+            let status = 2 | if flags & O_NONBLOCK != 0 {
+                O_NONBLOCK
+            } else {
+                0
+            };
+            let mut of = OpenFile::signalfd(id, status);
+            of.cloexec = flags & O_CLOEXEC != 0;
+            self.files.insert(nfd, of);
+            return ok(nfd);
+        }
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Signalfd { id } = of.data else {
+            return err(EINVAL);
+        };
+        if let Some(s) = self.signalfds.get_mut(&id) {
+            s.mask = mask;
+        }
+        ok(fd)
+    }
+
+    /// Consome (remove) o `siginfo_t` pendente do sinal `sig` da thread e
+    /// devolve os 128 bytes no layout de `signalfd_siginfo` (prefixo igual ao
+    /// `siginfo_t` do Linux).
+    fn signalfd_pending_info(&mut self, logical: u64, sig: u64) -> Vec<u8> {
+        if let Some(q) = self.take_queued_siginfo(logical, sig) {
+            let mut out = q;
+            out.resize(128, 0);
+            return out;
+        }
+        let (code, errno_, pid) = self.sig_pending_info.remove(&(logical, sig)).unwrap_or((
+            0,
+            0,
+            self.pid_of(logical) as u32,
+        ));
+        let mut b = vec![0u8; 128];
+        b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        b[4..8].copy_from_slice(&errno_.to_le_bytes());
+        b[8..12].copy_from_slice(&code.to_le_bytes());
+        b[16..20].copy_from_slice(&pid.to_le_bytes());
+        b
+    }
+
+    fn signalfd_read(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (id, nonblock, mask) = {
+            let Some(of) = self.files.get(&fd) else {
+                return err(EBADF);
+            };
+            let FileData::Signalfd { id } = of.data else {
+                return err(EBADF);
+            };
+            let mask = self.signalfds.get(&id).map(|s| s.mask).unwrap_or(0);
+            (id, of.status_flags & O_NONBLOCK != 0, mask)
+        };
+        if count < 128 {
+            return err(EINVAL);
+        }
+        let logical = self.logical_tid(thread_id);
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & mask;
+        if pend == 0 {
+            if nonblock {
+                return err(EAGAIN);
+            }
+            if let Some(s) = self.signalfds.get_mut(&id) {
+                if let Some(w) = s.waiters.iter_mut().find(|w| w.logical == logical) {
+                    w.buf = buf;
+                } else {
+                    s.waiters.push(SignalfdWaiter { logical, buf });
+                }
+            }
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
+        }
+        let sig = pend.trailing_zeros() as u64 + 1;
+        if let Some(p) = self.sig_pending.get_mut(&logical) {
+            *p &= !(1u64 << (sig - 1));
+        }
+        let info = self.signalfd_pending_info(logical, sig);
+        if write_guest(memory, buf, &info).is_err() {
+            return err(EFAULT);
+        }
+        ok(128)
+    }
+
+    /// Serve um leitor bloqueado de signalfd da thread `logical` se houver
+    /// sinal pendente na máscara; devolve o retorno (`128`) ou `None`.
+    fn serve_signalfd_waiter(&mut self, logical: u64) -> Option<i64> {
+        let ids: Vec<u64> = self.signalfds.keys().copied().collect();
+        for id in ids {
+            let (mask, idx) = {
+                let Some(s) = self.signalfds.get(&id) else {
+                    continue;
+                };
+                let Some(idx) = s.waiters.iter().position(|w| w.logical == logical) else {
+                    continue;
+                };
+                (s.mask, idx)
+            };
+            let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & mask;
+            if pend == 0 {
+                continue;
+            }
+            let sig = pend.trailing_zeros() as u64 + 1;
+            if let Some(p) = self.sig_pending.get_mut(&logical) {
+                *p &= !(1u64 << (sig - 1));
+            }
+            let info = self.signalfd_pending_info(logical, sig);
+            let Some(w) = self
+                .signalfds
+                .get_mut(&id)
+                .and_then(|s| (idx < s.waiters.len()).then(|| s.waiters.remove(idx)))
+            else {
+                continue;
+            };
+            self.queue_write(w.logical, w.buf, &info);
+            return Some(128);
+        }
+        None
+    }
+
+    /// `timerfd_create(clockid, flags)`: timer anônimo por fd.
+    fn timerfd_create(&mut self, a: [u64; 6]) -> SyscallDisposition {
+        let (clockid, flags) = (a[0], a[1]);
+        if !matches!(clockid, 0 | 1 | 5 | 6 | 7) {
+            return err(EINVAL);
+        }
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return err(EINVAL);
+        }
+        let id = self.next_timerfd_id;
+        self.next_timerfd_id += 1;
+        self.timerfds.insert(
+            id,
+            TimerfdState {
+                clockid,
+                refs: 1,
+                ..Default::default()
+            },
+        );
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        let status = 2 | if flags & O_NONBLOCK != 0 {
+            O_NONBLOCK
+        } else {
+            0
+        };
+        let mut of = OpenFile::timerfd(id, status);
+        of.cloexec = flags & O_CLOEXEC != 0;
+        self.files.insert(fd, of);
+        ok(fd)
+    }
+
+    fn nanos_to_timespec_bytes(ns: u64) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        out[8..16].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+        out
+    }
+
+    /// Expira um timerfd em `now`: acumula ticks e avança `next_expiry`
+    /// (ou desarma se não há intervalo). Devolve `true` se expirou.
+    fn timerfd_update(&mut self, id: u64, now: u64) -> bool {
+        let Some(t) = self.timerfds.get_mut(&id) else {
+            return false;
+        };
+        let Some(exp) = t.next_expiry else {
+            return false;
+        };
+        if exp > now {
+            return false;
+        }
+        let inc = (now - exp)
+            .checked_div(t.interval_ns)
+            .map_or(1, |extra| 1u64.saturating_add(extra));
+        t.ticks = t.ticks.saturating_add(inc);
+        if t.interval_ns > 0 {
+            t.next_expiry = Some(exp.saturating_add(inc.saturating_mul(t.interval_ns)));
+        } else {
+            t.next_expiry = None;
+        }
+        true
+    }
+
+    /// `timerfd_settime(fd, flags, new_value, old_value)`: arma/desarma o
+    /// timer. `new_value`/`old_value` são `struct itimerspec` (intervalo e
+    /// valor, 32 bytes cada).
+    fn timerfd_settime(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, flags, new_ptr, old_ptr) = (a[0], a[1], a[2], a[3]);
+        if flags & !3 != 0 {
+            return err(EINVAL);
+        }
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Timerfd { id } = of.data else {
+            return err(EBADF);
+        };
+        if new_ptr == 0 {
+            return err(EFAULT);
+        }
+        let interval_ns = match Self::read_timespec_ns(memory, new_ptr) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let value_ns = match Self::read_timespec_ns(memory, new_ptr + 16) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let now = self.now_ns();
+        let base_ns = REALTIME_BASE_SECS * 1_000_000_000;
+        let clockid = self.timerfds.get(&id).map(|t| t.clockid).unwrap_or(1);
+        if old_ptr != 0 {
+            let (remaining_ns, old_interval) = match self.timerfds.get(&id) {
+                Some(t) => (
+                    t.next_expiry.map(|e| e.saturating_sub(now)).unwrap_or(0),
+                    t.interval_ns,
+                ),
+                None => (0, 0),
+            };
+            let mut buf = [0u8; 32];
+            buf[0..16].copy_from_slice(&Self::nanos_to_timespec_bytes(old_interval));
+            buf[16..32].copy_from_slice(&Self::nanos_to_timespec_bytes(remaining_ns));
+            if write_guest(memory, old_ptr, &buf).is_err() {
+                return err(EFAULT);
+            }
+        }
+        let realtime = clockid == 0 || clockid == 5;
+        let next_expiry = if value_ns == 0 {
+            None
+        } else if flags & 1 != 0 {
+            // TFD_TIMER_ABSTIME: converte o instante absoluto para o relógio
+            // monotônico interno.
+            let mono = if realtime {
+                value_ns.saturating_sub(base_ns)
+            } else {
+                value_ns
+            };
+            Some(mono)
+        } else {
+            Some(now.saturating_add(value_ns))
+        };
+        let Some(t) = self.timerfds.get_mut(&id) else {
+            return err(EBADF);
+        };
+        t.interval_ns = interval_ns;
+        t.next_expiry = next_expiry;
+        t.ticks = 0;
+        // O timer pode estar em outro processo; o wake/poll é feito no pump.
+        ok(0)
+    }
+
+    /// `timerfd_gettime(fd, curr_value)`: tempo restante + intervalo.
+    fn timerfd_gettime(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, curr_ptr) = (a[0], a[1]);
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let FileData::Timerfd { id } = of.data else {
+            return err(EBADF);
+        };
+        let Some(t) = self.timerfds.get(&id) else {
+            return err(EBADF);
+        };
+        let now = self.now_ns();
+        let remaining = t.next_expiry.map(|e| e.saturating_sub(now)).unwrap_or(0);
+        let mut buf = [0u8; 32];
+        buf[0..16].copy_from_slice(&Self::nanos_to_timespec_bytes(t.interval_ns));
+        buf[16..32].copy_from_slice(&Self::nanos_to_timespec_bytes(remaining));
+        if curr_ptr != 0 && write_guest(memory, curr_ptr, &buf).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn timerfd_read(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (id, nonblock) = {
+            let Some(of) = self.files.get(&fd) else {
+                return err(EBADF);
+            };
+            let FileData::Timerfd { id } = of.data else {
+                return err(EBADF);
+            };
+            (id, of.status_flags & O_NONBLOCK != 0)
+        };
+        if count < 8 {
+            return err(EINVAL);
+        }
+        let now = self.now_ns();
+        self.timerfd_update(id, now);
+        let ticks = match self.timerfds.get_mut(&id) {
+            Some(t) if t.ticks > 0 => {
+                let v = t.ticks;
+                t.ticks = 0;
+                v
+            }
+            Some(_) => 0,
+            None => return err(EBADF),
+        };
+        if ticks == 0 {
+            if nonblock {
+                return err(EAGAIN);
+            }
+            let logical = self.logical_tid(thread_id);
+            if let Some(t) = self.timerfds.get_mut(&id) {
+                if let Some(w) = t.waiters.iter_mut().find(|w| w.logical == logical) {
+                    w.buf = buf;
+                } else {
+                    t.waiters.push(TimerfdWaiter { logical, buf });
+                }
+            }
+            return SyscallDisposition::Block {
+                token: PendingOpId::from_raw(logical),
+            };
+        }
+        if write_guest(memory, buf, &ticks.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        ok(8)
+    }
+
     /// `revents` de um fd para os `events` pedidos (POLLIN/POLLOUT/...).
-    fn poll_revents(&self, fd: i64, events: u16) -> u16 {
+    /// `logical` identifica a thread (sinais pendentes de signalfd).
+    fn poll_revents(&self, fd: i64, events: u16, logical: u64) -> u16 {
         if fd < 0 {
             return 0;
         }
@@ -4979,6 +5479,25 @@ impl MinimalKernel {
                         r |= POLLIN;
                     }
                     r & mask
+                }
+                FileData::Signalfd { id } => {
+                    let Some(sf) = self.signalfds.get(id) else {
+                        return POLLNVAL;
+                    };
+                    let mut r = 0u16;
+                    let pend = self.sig_pending.get(&logical).copied().unwrap_or(0);
+                    if pend & sf.mask != 0 {
+                        r |= POLLIN;
+                    }
+                    r & mask
+                }
+                FileData::Timerfd { id } => {
+                    let Some(tf) = self.timerfds.get(id) else {
+                        return POLLNVAL;
+                    };
+                    let now = self.now_ns();
+                    let due = tf.ticks > 0 || tf.next_expiry.is_some_and(|exp| exp <= now);
+                    (if due { POLLIN } else { 0 }) & mask
                 }
                 FileData::Host(_)
                 | FileData::Mem { .. }
@@ -5054,7 +5573,7 @@ impl MinimalKernel {
             let mut ready = 0u64;
             let mut revents: Vec<u16> = Vec::with_capacity(w.fds.len());
             for &(fd, events) in &w.fds {
-                let r = self.poll_revents(fd, events);
+                let r = self.poll_revents(fd, events, w.logical);
                 if fd >= 0 && r != 0 {
                     ready += 1;
                 }
@@ -5070,6 +5589,98 @@ impl MinimalKernel {
             }
             self.wake_with_x0(w.logical, ready as i64);
         }
+    }
+
+    /// Como `notify_pollers`, mas sem acesso à `GuestMemory` (chamado do pump
+    /// após expirar timerfds): grava `revents`/eventos via `queue_write`, que
+    /// o runtime aplica na memória do processo da thread acordada.
+    fn notify_pollers_queued(&mut self) {
+        self.notify_epollers_queued();
+        if self.poll_waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.poll_waiters);
+        let mut kept = Vec::new();
+        for w in waiters {
+            let mut ready = 0u64;
+            let mut revents: Vec<u16> = Vec::with_capacity(w.fds.len());
+            for &(fd, events) in &w.fds {
+                let r = self.poll_revents(fd, events, w.logical);
+                if fd >= 0 && r != 0 {
+                    ready += 1;
+                }
+                revents.push(r);
+            }
+            if ready == 0 {
+                kept.push(w);
+                continue;
+            }
+            for (i, &r) in revents.iter().enumerate() {
+                let addr = w.fds_ptr + (i as u64) * 8 + 6;
+                self.queue_write(w.logical, addr, &r.to_le_bytes());
+            }
+            self.wake_with_x0(w.logical, ready as i64);
+        }
+        self.poll_waiters = kept;
+    }
+
+    fn notify_epollers_queued(&mut self) {
+        let ids: Vec<u64> = self.epolls.keys().copied().collect();
+        for id in ids {
+            let waiters = match self.epolls.get_mut(&id) {
+                Some(e) => std::mem::take(&mut e.waiters),
+                None => continue,
+            };
+            if waiters.is_empty() {
+                continue;
+            }
+            let mut kept = Vec::new();
+            for w in waiters {
+                let ready = self.epoll_collect(id, w.maxevents, w.logical);
+                if ready.is_empty() {
+                    kept.push(w);
+                    continue;
+                }
+                for (i, (ev, data)) in ready.iter().enumerate() {
+                    let mut buf = [0u8; 16];
+                    buf[0..4].copy_from_slice(&ev.to_le_bytes());
+                    buf[8..16].copy_from_slice(&data.to_le_bytes());
+                    self.queue_write(w.logical, w.events_ptr + (i as u64) * 16, &buf);
+                }
+                self.wake_with_x0(w.logical, ready.len() as i64);
+            }
+            if let Some(e) = self.epolls.get_mut(&id) {
+                e.waiters = kept;
+            }
+        }
+    }
+
+    /// Expira timerfds em `now`, acumula ticks e atende leitores bloqueados
+    /// (o valor lido vai por `queue_write`). Devolve quantos timers expiraram.
+    fn expire_timers(&mut self, now_ns: u64) -> usize {
+        let ids: Vec<u64> = self.timerfds.keys().copied().collect();
+        let mut count = 0usize;
+        for id in ids {
+            if self.timerfd_update(id, now_ns) {
+                count += 1;
+            }
+            loop {
+                let waiter = match self.timerfds.get_mut(&id) {
+                    Some(t) if t.ticks > 0 && !t.waiters.is_empty() => {
+                        let v = t.ticks;
+                        t.ticks = 0;
+                        Some((v, t.waiters.remove(0)))
+                    }
+                    _ => None,
+                };
+                let Some((ticks, w)) = waiter else {
+                    break;
+                };
+                self.queue_write(w.logical, w.buf, &ticks.to_le_bytes());
+                self.wake_with_x0(w.logical, 8);
+            }
+        }
+        count
     }
 
     /// `ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)`: espera prontidão nos
@@ -5095,6 +5706,7 @@ impl MinimalKernel {
             fds.push((fd, events));
         }
         let now = self.now_ns();
+        let logical = self.logical_tid(thread_id);
         let deadline_ns = if tmo_ptr == 0 {
             None
         } else {
@@ -5106,7 +5718,7 @@ impl MinimalKernel {
         };
         let mut ready = 0u64;
         for (i, &(fd, events)) in fds.iter().enumerate() {
-            let r = self.poll_revents(fd, events);
+            let r = self.poll_revents(fd, events, logical);
             if fd >= 0 && r != 0 {
                 ready += 1;
             }
@@ -5126,7 +5738,6 @@ impl MinimalKernel {
         if nfds == 0 && deadline_ns.is_none() {
             return ok(0);
         }
-        let logical = self.logical_tid(thread_id);
         self.poll_waiters.push(PollWaiter {
             logical,
             fds_ptr,
@@ -5222,7 +5833,7 @@ impl MinimalKernel {
     }
 
     /// Eventos prontos de uma instância epoll: `(revents, data)` até maxevents.
-    fn epoll_collect(&self, id: u64, maxevents: usize) -> Vec<(u32, u64)> {
+    fn epoll_collect(&self, id: u64, maxevents: usize, logical: u64) -> Vec<(u32, u64)> {
         let Some(e) = self.epolls.get(&id) else {
             return Vec::new();
         };
@@ -5231,7 +5842,7 @@ impl MinimalKernel {
             if out.len() >= maxevents {
                 break;
             }
-            let r = self.poll_revents(fd as i64, (events & 0xFFFF) as u16);
+            let r = self.poll_revents(fd as i64, (events & 0xFFFF) as u16, logical);
             if r != 0 {
                 out.push((r as u32, data));
             }
@@ -5258,12 +5869,13 @@ impl MinimalKernel {
             return err(EINVAL);
         }
         let now = self.now_ns();
+        let logical = self.logical_tid(thread_id);
         let deadline_ns = if timeout_ms < 0 {
             None
         } else {
             Some(now.saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
         };
-        let ready = self.epoll_collect(id, maxevents);
+        let ready = self.epoll_collect(id, maxevents, logical);
         if !ready.is_empty() {
             for (i, (ev, data)) in ready.iter().enumerate() {
                 let mut buf = [0u8; 16];
@@ -5280,7 +5892,6 @@ impl MinimalKernel {
                 return ok(0);
             }
         }
-        let logical = self.logical_tid(thread_id);
         if let Some(e) = self.epolls.get_mut(&id) {
             e.waiters.push(EpollWaiter {
                 logical,
@@ -5308,7 +5919,7 @@ impl MinimalKernel {
             let waiters = std::mem::take(&mut e.waiters);
             let mut kept = Vec::new();
             for w in waiters {
-                let ready = self.epoll_collect(id, w.maxevents);
+                let ready = self.epoll_collect(id, w.maxevents, w.logical);
                 if ready.is_empty() {
                     kept.push(w);
                     continue;
@@ -5351,6 +5962,14 @@ impl MinimalKernel {
             }
             Some(FileData::Eventfd { .. }) => {
                 return self.eventfd_read(thread_id, fd, buf, count, memory);
+            }
+            Some(FileData::Signalfd { .. }) => {
+                return self.signalfd_read(thread_id, fd, buf, count, memory);
+            }
+            Some(FileData::Timerfd { .. }) => {
+                let d = self.timerfd_read(thread_id, fd, buf, count, memory);
+                self.notify_pollers(memory);
+                return d;
             }
             Some(FileData::Socket { .. }) => {
                 return self.socket_read(thread_id, fd, buf, count, memory);
@@ -6481,17 +7100,20 @@ impl MinimalKernel {
             .values()
             .flatten()
             .filter_map(|w| w.deadline_ns);
+        let timer = self.timerfds.values().filter_map(|t| t.next_expiry);
         futex
             .chain(poll)
             .chain(epoll)
             .chain(sigwait)
             .chain(pi)
+            .chain(timer)
             .min()
     }
 
     /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
     /// deixa `-ETIMEDOUT` pendente em x0. Devolve quantos expiraram.
     pub fn expire_futex_waits(&mut self, now_ns: u64) -> usize {
+        let timer_expired = self.expire_timers(now_ns);
         let mut expired: Vec<(u64, u64)> = Vec::new(); // (key, logical)
         self.futex_waiters.retain(|&key, list| {
             list.retain(|w| match w.deadline_ns {
@@ -6506,7 +7128,10 @@ impl MinimalKernel {
         for (_key, logical) in &expired {
             self.wake_with_x0(*logical, -(ETIMEDOUT as i64));
         }
-        let mut count = expired.len();
+        let mut count = expired.len() + timer_expired;
+        if timer_expired > 0 {
+            self.notify_pollers_queued();
+        }
         // Pollers com deadline vencido: retorno 0 (revents já zerados na
         // entrada do ppoll).
         let mut kept = Vec::new();
@@ -7305,6 +7930,7 @@ impl MinimalKernel {
             *e |= bit;
             self.sig_pending_info
                 .insert((logical, sig), (si_code, si_errno, si_pid));
+            self.notify_pollers(memory);
             return SigDelivery::Ignored;
         }
         if matches!(sig, 20..=22) && handler == 0 {
@@ -7556,6 +8182,7 @@ impl MinimalKernel {
         if !self.wake_requests.contains(&real) {
             self.wake_requests.push(real);
         }
+        self.notify_pollers(memory);
         ok(0)
     }
 
@@ -7650,10 +8277,13 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> Option<i64> {
         let logical = self.logical_tid(thread_id);
-        let pos = self
+        let Some(pos) = self
             .sigwait_waiters
             .iter()
-            .position(|w| w.logical == logical)?;
+            .position(|w| w.logical == logical)
+        else {
+            return self.serve_signalfd_waiter(logical);
+        };
         let set = self.sigwait_waiters[pos].set;
         let info_ptr = self.sigwait_waiters[pos].info_ptr;
         let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & set;
@@ -7858,6 +8488,7 @@ impl MinimalKernel {
             if !self.wake_requests.contains(&real) {
                 self.wake_requests.push(real);
             }
+            self.notify_pollers(memory);
             ok(0)
         }
     }
@@ -8677,6 +9308,10 @@ impl MinimalKernel {
             NR_PREAD64 => self.read_common(thread_id, a[0], a[1], a[2], Some(a[3]), memory),
             NR_PIPE2 => self.pipe2(a, memory),
             NR_EVENTFD2 => self.eventfd2(a, memory),
+            NR_SIGNALFD4 => self.signalfd4(a, memory),
+            NR_TIMERFD_CREATE => self.timerfd_create(a),
+            NR_TIMERFD_SETTIME => self.timerfd_settime(a, memory),
+            NR_TIMERFD_GETTIME => self.timerfd_gettime(a, memory),
             NR_PPOLL => self.ppoll(thread_id, a, memory),
             NR_EPOLL_CREATE1 => self.epoll_create1(a[0]),
             NR_EPOLL_CTL => self.epoll_ctl(a[0], a[1], a[2], a[3], memory),
@@ -11655,5 +12290,167 @@ mod tests {
         assert_eq!(tctx.pc, 0x4000);
         assert_eq!(mem.read_u32(tctx.sp + 0x180 + 8).unwrap() as i32, -6);
         assert_eq!(mem.read_u32(tctx.sp + 0x180 + 16).unwrap(), 1000);
+    }
+
+    #[test]
+    fn signalfd_reads_blocked_pending_signals_and_wakes_reader() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x3000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        // Bloqueia SIGUSR1 (bit 9) e SIGUSR2 (bit 11).
+        let block = (1u64 << 9) | (1u64 << 11);
+        mem.write_bytes(0x2000, &block.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0x2000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // Mascara do signalfd: so SIGUSR1.
+        let m1 = 1u64 << 9;
+        mem.write_bytes(0x2010, &m1.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SIGNALFD4, [u64::MAX, 0x2010, 8, O_NONBLOCK, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        // EAGAIN sem pendencia.
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 128, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // SIGUSR2 fora da mascara nao preenche; SIGUSR1 vira siginfo 128 B.
+        let req = SyscallRequest::new(NR_KILL, [1000, 12, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 128, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        let req = SyscallRequest::new(NR_KILL, [1000, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 128, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 128);
+        assert_eq!(mem.read_u32(0x2100).unwrap(), 10);
+        assert_eq!(mem.read_u32(0x2110).unwrap(), 1000);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 128, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // Atualiza mascara para SIGUSR2: pendente antigo fica pronto no poll.
+        let m2 = 1u64 << 11;
+        mem.write_bytes(0x2020, &m2.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_SIGNALFD4, [fd, 0x2020, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            fd as i64
+        );
+        assert_eq!(k.poll_revents(fd as i64, POLLIN, 1000), POLLIN);
+        // Leitura bloqueante: registra waiter e serve via try_wake_sigwait
+        // quando o sinal fica pendente (pending write com o siginfo).
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2200, 128, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 128);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, 4, 0, 0, 0, 0]); // F_SETFL
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2200, 128, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        k.sig_pending.insert(1000, 1u64 << 11);
+        assert_eq!(k.try_wake_sigwait(tid(1), &mut mem), Some(128));
+        let writes = k.take_pending_writes(tid(1));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, 0x2200);
+        assert_eq!(writes[0].1.len(), 128);
+        assert_eq!(
+            u32::from_le_bytes(writes[0].1[0..4].try_into().unwrap()),
+            12
+        );
+        // sizemask != 8 -> EINVAL.
+        let req = SyscallRequest::new(NR_SIGNALFD4, [u64::MAX, 0x2010, 4, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
+    }
+
+    #[test]
+    fn timerfd_one_shot_periodic_poll_and_blocking_read() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x2000, 0x3000, PageProtection::READ_WRITE)
+            .unwrap();
+        let mut c = ctx();
+        let req = SyscallRequest::new(
+            NR_TIMERFD_CREATE,
+            [1 /* MONOTONIC */, O_NONBLOCK, 0, 0, 0, 0],
+        );
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert!(fd >= 3);
+        // itimerspec em 0x2010: intervalo zero, valor 100 ms.
+        let mut its = [0u8; 32];
+        its[24..32].copy_from_slice(&100_000_000u64.to_le_bytes());
+        mem.write_bytes(0x2010, &its).unwrap();
+        let req = SyscallRequest::new(NR_TIMERFD_SETTIME, [fd, 0, 0x2010, 0x2050, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x2060).unwrap(), 0); // sem expiracao ainda
+        assert_eq!(k.poll_revents(fd as i64, POLLIN, 1000), 0);
+        let req = SyscallRequest::new(NR_TIMERFD_GETTIME, [fd, 0x2080, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let rem = mem.read_u64(0x2098).unwrap();
+        assert!(rem > 0 && rem <= 100_000_000);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        let dl = k.next_wait_deadline().expect("deadline do timerfd");
+        assert_eq!(k.expire_futex_waits(dl - 1), 0);
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.poll_revents(fd as i64, POLLIN, 1000), POLLIN);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        assert_eq!(mem.read_u64(0x2100).unwrap(), 1);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 8, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+        // Periodico 10 ms: apos 35 ms o contador acumula >= 3.
+        let mut buf = [0u8; 32];
+        buf[8..16].copy_from_slice(&10_000_000u64.to_le_bytes());
+        buf[24..32].copy_from_slice(&10_000_000u64.to_le_bytes());
+        mem.write_bytes(0x2010, &buf).unwrap();
+        let req = SyscallRequest::new(NR_TIMERFD_SETTIME, [fd, 0, 0x2010, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let now = k.now_ns();
+        k.expire_futex_waits(now + 35_000_000);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 8);
+        let ticks = mem.read_u64(0x2100).unwrap();
+        assert!((3..=4).contains(&ticks), "ticks={ticks}");
+        // Disarm: valor zero limpa expiracao.
+        let zero = [0u8; 32];
+        mem.write_bytes(0x2010, &zero).unwrap();
+        let req = SyscallRequest::new(NR_TIMERFD_SETTIME, [fd, 0, 0x2010, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.next_wait_deadline(), None);
+        // Leitura bloqueante one-shot 20 ms: acorda no expire com ticks=1.
+        let mut its = [0u8; 32];
+        its[24..32].copy_from_slice(&20_000_000u64.to_le_bytes());
+        mem.write_bytes(0x2010, &its).unwrap();
+        let req = SyscallRequest::new(NR_TIMERFD_SETTIME, [fd, 0, 0x2010, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_FCNTL, [fd, 4, 0, 0, 0, 0]); // F_SETFL
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2100, 8, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        let dl = k.next_wait_deadline().expect("deadline da leitura");
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(8));
+        let writes = k.take_pending_writes(tid(1));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(u64::from_le_bytes(writes[0].1[..8].try_into().unwrap()), 1);
     }
 }
