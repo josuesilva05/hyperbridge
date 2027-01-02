@@ -391,12 +391,14 @@ struct ProcInfo {
     parent: u64,
 }
 
-/// Estado de saída de um filho aguardando `wait4`.
-#[derive(Debug, Clone, Copy)]
+/// Evento de status de um filho aguardando `wait4` (saída, parada ou
+/// continuação por job control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildExit {
     Exited(i32),
-    #[allow(dead_code)]
     Signaled(u64),
+    Stopped(u64),
+    Continued,
 }
 
 /// Thread bloqueada em `wait4`.
@@ -407,6 +409,16 @@ struct WaitWaiter {
     target: i64,
     status_ptr: u64,
     rusage_ptr: u64,
+    options: u64,
+}
+
+/// Pedido de job control para o driver aplicar no scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobRequest {
+    /// Para todas as threads do processo `pid`.
+    Stop(u64),
+    /// Retoma as threads paradas do processo `pid`.
+    Resume(u64),
 }
 
 /// `accept` bloqueado: o que fazer quando uma conexão chega.
@@ -858,10 +870,15 @@ pub struct MinimalKernel {
     thread_pid: BTreeMap<u64, u64>,
     /// Processos filhos vivos (pid -> pai).
     processes: BTreeMap<u64, ProcInfo>,
-    /// Saídas de filhos ainda não coletadas por `wait4`.
-    child_exits: BTreeMap<u64, ChildExit>,
+    /// Eventos de filhos (saída/parada/continuação) ainda não coletados por
+    /// `wait4`, por pid em ordem.
+    child_events: BTreeMap<u64, VecDeque<ChildExit>>,
     /// Threads bloqueadas em `wait4`.
     wait_waiters: Vec<WaitWaiter>,
+    /// Processos parados por job control: pid -> sinal que parou.
+    proc_stops: BTreeMap<u64, u64>,
+    /// Pedidos de parada/retomada de processo para o driver (scheduler).
+    job_requests: Vec<JobRequest>,
     /// Snapshots de memoria de filhos forkados (pid -> GuestMemory copia).
     fork_snapshots: BTreeMap<u64, GuestMemory>,
     /// Escritas adiadas por tid logico (destino em outro processo).
@@ -1212,13 +1229,19 @@ pub enum SigDelivery {
     Frame(u64),
     /// Disposição padrão terminal: a thread/processo morre pelo sinal.
     Terminate(u64),
+    /// Sinal de parada (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU): o processo foi
+    /// marcado como parado; o driver para as threads via `take_job_requests`.
+    Stop(u64),
     /// Ignorado (SIG_IGN/DFL não-terminal) ou apenas pendente (bloqueado).
     Ignored,
 }
 
 /// Disposição padrão (SIG_DFL) de terminação no Linux.
 fn default_terminates(sig: u64) -> bool {
-    matches!(sig, 1 | 2 | 3 | 4 | 6 | 7 | 8 | 11 | 13 | 15 | 24 | 25 | 31)
+    matches!(
+        sig,
+        1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 11 | 13 | 15 | 24 | 25 | 31
+    )
 }
 
 impl MinimalKernel {
@@ -1254,8 +1277,10 @@ impl MinimalKernel {
             robust_heads: BTreeMap::new(),
             thread_pid: BTreeMap::new(),
             processes: BTreeMap::new(),
-            child_exits: BTreeMap::new(),
+            child_events: BTreeMap::new(),
             wait_waiters: Vec::new(),
+            proc_stops: BTreeMap::new(),
+            job_requests: Vec::new(),
             fork_snapshots: BTreeMap::new(),
             pending_writes: BTreeMap::new(),
             android_log_raw: Vec::new(),
@@ -4783,7 +4808,101 @@ impl MinimalKernel {
         logical == self.pid_of(logical)
     }
 
-    /// Escreve `status` (e zera rusage) de um filho que saiu.
+    /// Tids lógicos das threads de um processo `pid`.
+    fn logical_threads_of_pid(&self, pid: u64) -> Vec<u64> {
+        let mut out = vec![pid];
+        for &logical in self.logical_to_real.keys() {
+            if self.pid_of(logical) == pid && !out.contains(&logical) {
+                out.push(logical);
+            }
+        }
+        out
+    }
+
+    /// Threads reais (scheduler) pertencentes ao processo `pid`.
+    pub fn threads_of_pid(&self, pid: u64) -> Vec<GuestThreadId> {
+        let mut out = Vec::new();
+        for logical in self.logical_threads_of_pid(pid) {
+            let real = self.real_of_logical(logical);
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+        out
+    }
+
+    /// Retira os pedidos de job control (parada/retomada de processo) para o
+    /// driver aplicar no scheduler.
+    pub fn take_job_requests(&mut self) -> Vec<JobRequest> {
+        std::mem::take(&mut self.job_requests)
+    }
+
+    /// Para o processo `pid` por job control e enfileira o pedido de parada.
+    fn stop_process(&mut self, pid: u64, sig: u64, memory: &mut GuestMemory) {
+        if self.proc_stops.contains_key(&pid) {
+            return;
+        }
+        self.proc_stops.insert(pid, sig);
+        self.job_requests.push(JobRequest::Stop(pid));
+        if pid != self.pid as u64 && self.processes.contains_key(&pid) {
+            self.record_child_event(pid, ChildExit::Stopped(sig), memory);
+        }
+    }
+
+    /// Retoma o processo `pid` (SIGCONT): limpa parada e sinais de parada
+    /// pendentes, enfileira `Resume` e notifica `wait4(WCONTINUED)`.
+    fn resume_process(&mut self, pid: u64, memory: &mut GuestMemory) {
+        if self.proc_stops.remove(&pid).is_some() {
+            self.job_requests.push(JobRequest::Resume(pid));
+            if pid != self.pid as u64 && self.processes.contains_key(&pid) {
+                self.record_child_event(pid, ChildExit::Continued, memory);
+            }
+        }
+        // SIGCONT descarta sinais de parada pendentes (SIGSTOP/TSTP/TTIN/TTOU).
+        let stop_bits: u64 = (19..=22).map(|s| 1u64 << (s - 1)).sum();
+        for logical in self.logical_threads_of_pid(pid) {
+            let cleared = if let Some(pend) = self.sig_pending.get_mut(&logical) {
+                let c = *pend & stop_bits;
+                *pend &= !stop_bits;
+                c
+            } else {
+                0
+            };
+            if cleared != 0 {
+                for sig in 19..=22u64 {
+                    if cleared & (1u64 << (sig - 1)) != 0 {
+                        self.sig_pending_info.remove(&(logical, sig));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Palavra de status do `wait4` no formato Linux (arm64).
+    fn child_status_word(event: ChildExit) -> u32 {
+        match event {
+            ChildExit::Exited(code) => ((code & 0xff) as u32) << 8,
+            ChildExit::Signaled(sig) => (sig & 0x7f) as u32,
+            ChildExit::Stopped(sig) => (((sig & 0xff) as u32) << 8) | 0x7f,
+            ChildExit::Continued => 0xffff,
+        }
+    }
+
+    fn event_is_terminal(event: ChildExit) -> bool {
+        matches!(event, ChildExit::Exited(_) | ChildExit::Signaled(_))
+    }
+
+    /// Se o evento deve ser reportado com essas `options` do `wait4`
+    /// (`WUNTRACED`/`WSTOPPED`=2, `WCONTINUED`=8, `__WALL`=0x40000000).
+    fn event_allowed(event: ChildExit, options: u64) -> bool {
+        match event {
+            ChildExit::Exited(_) | ChildExit::Signaled(_) => true,
+            ChildExit::Stopped(_) => options & (2 | 0x4000_0000) != 0,
+            ChildExit::Continued => options & (8 | 0x4000_0000) != 0,
+        }
+    }
+
+    /// Escreve `status` (e zera rusage) de um filho no `wait4` síncrono.
     fn write_wait_status(
         status_ptr: u64,
         rusage_ptr: u64,
@@ -4791,10 +4910,7 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) {
         if status_ptr != 0 {
-            let word: u32 = match exit {
-                ChildExit::Exited(code) => ((code & 0xff) as u32) << 8,
-                ChildExit::Signaled(sig) => (sig & 0x7f) as u32,
-            };
+            let word = Self::child_status_word(exit);
             let _ = write_guest(memory, status_ptr, &word.to_le_bytes());
         }
         if rusage_ptr != 0 {
@@ -4835,34 +4951,64 @@ impl MinimalKernel {
             return;
         }
         let pid = logical;
+        if !self.processes.contains_key(&pid) {
+            return;
+        }
+        self.child_events.entry(pid).or_default().push_back(exit);
+        let parent = self.processes.get(&pid).map(|i| i.parent).unwrap_or(0);
+        self.wake_child_waiters(pid, parent, memory);
+    }
+
+    /// Registra um evento não-terminal (parada/continuação) de um filho.
+    fn record_child_event(&mut self, pid: u64, event: ChildExit, memory: &mut GuestMemory) {
         let Some(info) = self.processes.get(&pid).copied() else {
             return;
         };
-        self.child_exits.insert(pid, exit);
-        let pos = self.wait_waiters.iter().position(|w| {
-            w.parent == info.parent && (w.target == 0 || w.target == -1 || w.target == pid as i64)
-        });
-        if let Some(pos) = pos {
-            let w = self.wait_waiters.swap_remove(pos);
-            if let Some(exit) = self.child_exits.remove(&pid) {
-                // O wait4 dorme no pai: o status vai para a memoria DELE,
-                // aplicada no inicio da proxima fatia dele pelo driver.
-                if w.status_ptr != 0 {
-                    let word: u32 = match exit {
-                        ChildExit::Exited(code) => ((code & 0xff) as u32) << 8,
-                        ChildExit::Signaled(sig) => (sig & 0x7f) as u32,
-                    };
-                    self.queue_write(w.logical, w.status_ptr, &word.to_le_bytes());
-                }
-                if w.rusage_ptr != 0 {
-                    self.queue_write(w.logical, w.rusage_ptr, &[0u8; 144]);
-                }
-                let _ = memory;
+        self.child_events.entry(pid).or_default().push_back(event);
+        self.wake_child_waiters(pid, info.parent, memory);
+    }
+
+    /// Acorda um `wait4` bloqueado do pai se o evento da frente da fila do
+    /// filho for reportável para as `options` dele.
+    fn wake_child_waiters(&mut self, pid: u64, parent: u64, memory: &mut GuestMemory) {
+        let mut chosen: Option<usize> = None;
+        for (idx, w) in self.wait_waiters.iter().enumerate() {
+            if w.parent != parent || !(w.target == 0 || w.target == -1 || w.target == pid as i64) {
+                continue;
             }
+            if let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
+                if Self::event_allowed(front, w.options) {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(pos) = chosen else {
+            return;
+        };
+        let w = self.wait_waiters.swap_remove(pos);
+        let Some(event) = self.child_events.get_mut(&pid).and_then(|q| q.pop_front()) else {
+            return;
+        };
+        if self.child_events.get(&pid).is_some_and(|q| q.is_empty()) {
+            self.child_events.remove(&pid);
+        }
+        if Self::event_is_terminal(event) {
             self.processes.remove(&pid);
             self.proc_mm.remove(&pid);
-            self.wake_with_x0(w.logical, pid as i64);
+            self.proc_stops.remove(&pid);
         }
+        // O wait4 dorme no pai: o status vai para a memoria DELE, aplicada no
+        // inicio da proxima fatia pelo driver.
+        if w.status_ptr != 0 {
+            let word = Self::child_status_word(event);
+            self.queue_write(w.logical, w.status_ptr, &word.to_le_bytes());
+        }
+        if w.rusage_ptr != 0 {
+            self.queue_write(w.logical, w.rusage_ptr, &[0u8; 144]);
+        }
+        let _ = memory;
+        self.wake_with_x0(w.logical, pid as i64);
     }
 
     /// Terminação por sinal fatal de outra thread (via pump do driver):
@@ -4886,7 +5032,8 @@ impl MinimalKernel {
         }
     }
 
-    /// `wait4(pid, status, options, rusage)`: coleta um filho que saiu.
+    /// `wait4(pid, status, options, rusage)`: coleta eventos de filhos —
+    /// saída (sempre), parada (`WUNTRACED`) e continuação (`WCONTINUED`).
     fn wait4(
         &mut self,
         thread_id: GuestThreadId,
@@ -4908,20 +5055,37 @@ impl MinimalKernel {
         if target > 0 && !children.contains(&(target as u64)) {
             return err(ECHILD);
         }
-        let pick = if target > 0 {
-            Some(target as u64)
-        } else {
-            children
-                .iter()
-                .copied()
-                .find(|pid| self.child_exits.contains_key(pid))
-        };
-        if let Some(pid) = pick {
-            if let Some(exit) = self.child_exits.remove(&pid) {
-                self.processes.remove(&pid);
-                Self::write_wait_status(status_ptr, rusage_ptr, exit, memory);
-                return ok(pid);
+        // Procura um evento reportável; eventos não reportáveis para estas
+        // options (ex.: parada sem WUNTRACED) são descartados.
+        let mut picked: Option<(u64, ChildExit)> = None;
+        for &pid in &children {
+            if target > 0 && pid != target as u64 {
+                continue;
             }
+            while let Some(front) = self.child_events.get(&pid).and_then(|q| q.front()).copied() {
+                if let Some(q) = self.child_events.get_mut(&pid) {
+                    q.pop_front();
+                }
+                if self.child_events.get(&pid).is_some_and(|q| q.is_empty()) {
+                    self.child_events.remove(&pid);
+                }
+                if Self::event_allowed(front, options) {
+                    picked = Some((pid, front));
+                    break;
+                }
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+        if let Some((pid, event)) = picked {
+            if Self::event_is_terminal(event) {
+                self.processes.remove(&pid);
+                self.proc_mm.remove(&pid);
+                self.proc_stops.remove(&pid);
+            }
+            Self::write_wait_status(status_ptr, rusage_ptr, event, memory);
+            return ok(pid);
         }
         if options & 1 != 0 {
             return ok(0); // WNOHANG
@@ -4932,6 +5096,7 @@ impl MinimalKernel {
             target,
             status_ptr,
             rusage_ptr,
+            options,
         });
         SyscallDisposition::Block {
             token: PendingOpId::from_raw(logical),
@@ -5853,18 +6018,21 @@ impl MinimalKernel {
         if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
             self.clear_child_tid.insert(logical, child_tidptr);
         }
+        let caller = self.logical_tid(thread_id);
+        let parent_pid = self.pid_of(caller);
         if !is_thread {
             // Snapshot COW do espaco do pai neste instante (copia por pagina).
             self.fork_snapshots.insert(logical, memory.snapshot());
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
-            let caller = self.logical_tid(thread_id);
-            let parent_pid = self.pid_of(caller);
             // Filho herda o layout de VA do pai, com arenas/reservas próprias.
             let parent_mm = self.proc_mm.entry(parent_pid).or_default().clone();
             self.proc_mm.insert(logical, parent_mm);
             self.processes
                 .insert(logical, ProcInfo { parent: parent_pid });
             self.thread_pid.insert(logical, logical);
+        } else {
+            // Thread de qualquer processo pertence ao pid do chamador.
+            self.thread_pid.insert(logical, parent_pid);
         }
         self.pending_clones.push(CloneRequest {
             logical_tid: logical,
@@ -5929,6 +6097,18 @@ impl MinimalKernel {
             return SigDelivery::Ignored;
         }
         let bit = 1u64 << (sig - 1);
+        let pid = self.pid_of(logical);
+        let act = self.sigactions.get(&sig).copied();
+        let handler = act.map(|a| a.handler).unwrap_or(0);
+        // Job control: SIGSTOP para sempre (não bloqueável); SIGCONT retoma o
+        // processo; SIGTSTP/TTIN/TTOU param no default e rodam handler próprio.
+        if sig == 19 {
+            self.stop_process(pid, sig, memory);
+            return SigDelivery::Stop(sig);
+        }
+        if sig == 18 {
+            self.resume_process(pid, memory);
+        }
         // SIGKILL(9)/SIGSTOP(19) não podem ser bloqueados.
         let unblockable = sig == 9 || sig == 19;
         let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
@@ -5939,14 +6119,16 @@ impl MinimalKernel {
                 .insert((logical, sig), (si_code, si_errno, si_pid));
             return SigDelivery::Ignored;
         }
-        let act = self.sigactions.get(&sig).copied();
-        let handler = act.map(|a| a.handler).unwrap_or(0);
+        if matches!(sig, 20..=22) && handler == 0 {
+            self.stop_process(pid, sig, memory);
+            return SigDelivery::Stop(sig);
+        }
         if handler == 1 {
             return SigDelivery::Ignored; // SIG_IGN
         }
         if handler == 0 {
             // SIG_DFL: termina apenas para sinais fatais; os demais ignoram
-            // (SIGSTOP/parada não modelada neste kernel).
+            // (SIGCONT/SIGSTOP e parada já tratados acima).
             if default_terminates(sig) {
                 if self.terminated_by_signal.is_none() {
                     self.terminated_by_signal = Some((logical, sig));
@@ -6055,12 +6237,13 @@ impl MinimalKernel {
             SigDelivery::Terminate(sig) => SyscallDisposition::Exit {
                 code: 128 + sig as i32,
             },
-            SigDelivery::Ignored => err(EPIPE),
+            SigDelivery::Ignored | SigDelivery::Stop(_) => err(EPIPE),
         }
     }
 
     /// Entrega para a thread `tid` (lógico): a corrente entrega de forma
-    /// síncrona; outra thread apenas recebe o bit pendente.
+    /// síncrona; outra thread recebe sinal pendente + wake (ou é parada/
+    /// retomada imediatamente em job control).
     fn deliver_to_tid(
         &mut self,
         thread_id: GuestThreadId,
@@ -6073,34 +6256,63 @@ impl MinimalKernel {
             return err(EINVAL);
         }
         let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical) as u32;
         if tid == 0 || tid == logical {
-            let caller_pid = self.pid_of(logical) as u32;
             match self.sig_deliver(logical, sig, 0, -6, 0, caller_pid, context, memory) {
                 SigDelivery::Frame(s) => ok(s),
                 SigDelivery::Terminate(s) => SyscallDisposition::Exit {
                     code: 128 + s as i32,
                 },
-                SigDelivery::Ignored => ok(0),
+                SigDelivery::Ignored | SigDelivery::Stop(_) => ok(0),
             }
         } else {
-            if sig != 0 {
-                let e = self.sig_pending.entry(tid).or_insert(0);
-                *e |= 1u64 << (sig - 1);
-                let caller_pid = self.pid_of(logical) as u32;
-                self.sig_pending_info
-                    .insert((tid, sig), (-6, 0, caller_pid));
-                // Acorda a thread alvo para o driver entregar o pendente.
-                let real = self
-                    .logical_to_real
-                    .get(&tid)
-                    .copied()
-                    .unwrap_or_else(|| self.real_of_logical(tid));
-                if !self.wake_requests.contains(&real) {
-                    self.wake_requests.push(real);
-                }
-            }
-            ok(0)
+            self.send_pending_signal(tid, sig, -6, caller_pid, memory)
         }
+    }
+
+    /// Enfileira um sinal para outra thread (pendente + wake para o driver
+    /// entregar), aplicando antes o job control remoto (SIGSTOP/SIGCONT/...).
+    fn send_pending_signal(
+        &mut self,
+        target: u64,
+        sig: u64,
+        si_code: i32,
+        si_pid: u32,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if sig == 0 || sig > 64 {
+            return ok(0);
+        }
+        let bit = 1u64 << (sig - 1);
+        let target_pid = self.pid_of(target);
+        let target_mask = self.sig_masks.get(&target).copied().unwrap_or(0);
+        if sig == 19 {
+            self.stop_process(target_pid, sig, memory);
+            return ok(0);
+        }
+        if matches!(sig, 20..=22) {
+            let handler = self.sigactions.get(&sig).map(|a| a.handler).unwrap_or(0);
+            if handler == 0 && target_mask & bit == 0 {
+                self.stop_process(target_pid, sig, memory);
+                return ok(0);
+            }
+        }
+        if sig == 18 {
+            self.resume_process(target_pid, memory);
+            let handler = self.sigactions.get(&18).map(|a| a.handler).unwrap_or(0);
+            if handler <= 1 && target_mask & bit == 0 {
+                return ok(0);
+            }
+        }
+        let e = self.sig_pending.entry(target).or_insert(0);
+        *e |= bit;
+        self.sig_pending_info
+            .insert((target, sig), (si_code, 0, si_pid));
+        let real = self.real_of_logical(target);
+        if !self.wake_requests.contains(&real) {
+            self.wake_requests.push(real);
+        }
+        ok(0)
     }
 
     /// Tenta entregar um sinal pendente desbloqueado da thread `thread_id`:
@@ -6327,7 +6539,7 @@ impl MinimalKernel {
                         code: 128 + s as i32,
                     }
                 }
-                SigDelivery::Ignored => {}
+                SigDelivery::Ignored | SigDelivery::Stop(_) => {}
             }
             return err(EINTR);
         }
@@ -6386,7 +6598,7 @@ impl MinimalKernel {
                 SigDelivery::Terminate(s) => SyscallDisposition::Exit {
                     code: 128 + s as i32,
                 },
-                SigDelivery::Ignored => ok(0),
+                SigDelivery::Ignored | SigDelivery::Stop(_) => ok(0),
             }
         } else {
             let e = self.sig_pending.entry(target).or_insert(0);
@@ -6428,7 +6640,7 @@ impl MinimalKernel {
         self.deliver_to_tid(thread_id, a[0], a[1], context, memory)
     }
 
-    /// `kill(pid, sig)`: entrega ao processo (só o próprio pid no G3).
+    /// `kill(pid, sig)`: entrega ao processo `pid` (próprio, filho ou pai).
     fn kill(
         &mut self,
         thread_id: GuestThreadId,
@@ -6441,17 +6653,37 @@ impl MinimalKernel {
         if sig > 64 {
             return err(EINVAL);
         }
-        if pid > 0 && pid != self.pid {
+        let logical = self.logical_tid(thread_id);
+        let caller_pid = self.pid_of(logical);
+        let target_pid = if pid > 0 {
+            pid as u64
+        } else if pid == 0 || pid == -1 {
+            caller_pid
+        } else {
+            return err(ESRCH);
+        };
+        let known = target_pid == self.pid as u64
+            || target_pid == caller_pid
+            || self.processes.contains_key(&target_pid)
+            || self.processes.values().any(|i| i.parent == target_pid);
+        if !known {
             return err(ESRCH);
         }
-        let logical = self.logical_tid(thread_id);
-        let caller_pid = self.pid_of(logical) as u32;
-        match self.sig_deliver(logical, sig, 0, 0, 0, caller_pid, context, memory) {
-            SigDelivery::Frame(s) => ok(s),
-            SigDelivery::Terminate(s) => SyscallDisposition::Exit {
-                code: 128 + s as i32,
-            },
-            SigDelivery::Ignored => ok(0),
+        let leader = if target_pid == self.pid as u64 {
+            self.pid as u64
+        } else {
+            target_pid
+        };
+        if logical == leader {
+            match self.sig_deliver(logical, sig, 0, 0, 0, caller_pid as u32, context, memory) {
+                SigDelivery::Frame(s) => ok(s),
+                SigDelivery::Terminate(s) => SyscallDisposition::Exit {
+                    code: 128 + s as i32,
+                },
+                SigDelivery::Ignored | SigDelivery::Stop(_) => ok(0),
+            }
+        } else {
+            self.send_pending_signal(leader, sig, 0, caller_pid as u32, memory)
         }
     }
 
@@ -6516,7 +6748,7 @@ impl MinimalKernel {
                         code: 128 + s as i32,
                     }
                 }
-                SigDelivery::Ignored => {}
+                SigDelivery::Ignored | SigDelivery::Stop(_) => {}
             }
         }
         ok(0)
@@ -9128,6 +9360,93 @@ mod tests {
         assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
         let sport2 = u16::from_be_bytes([sb[2], sb[3]]);
         assert!(sport2 >= 49152 && sport2 != uport);
+    }
+
+    #[test]
+    fn job_control_stop_cont_wait4_and_sigkill_stopped_child() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        c.pc = 0x4000;
+        c.sp = 0x80F00;
+        // fork: filho 1001 (real tid(2)).
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        k.take_pending_clones();
+        k.bind_clone(1001, tid(2));
+        let mut child_c = ctx();
+        let mut child_mem = mem.snapshot();
+        // wait4(WUNTRACED) bloqueante do pai.
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 2, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        // Filho para a si mesmo (kill(0, SIGSTOP)): ok(0), pedido Stop, pai
+        // acordado com x0=1001 e status de parada (19<<8)|0x7f.
+        let req = SyscallRequest::new(NR_KILL, [0, 19, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k
+                .syscall(tid(2), req, &mut child_c, &mut child_mem)
+                .unwrap()),
+            0
+        );
+        assert_eq!(k.take_job_requests(), vec![JobRequest::Stop(1001)]);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(1001));
+        let writes = k.take_pending_writes(tid(1));
+        assert_eq!(writes.len(), 1);
+        let st = u32::from_le_bytes(writes[0].1[..4].try_into().unwrap());
+        assert_eq!(st, (19 << 8) | 0x7f);
+        mem.write_bytes(writes[0].0, &writes[0].1).unwrap();
+        // Pai manda SIGCONT: pedido Resume; wait4(WCONTINUED) devolve 0xffff.
+        let req = SyscallRequest::new(NR_KILL, [1001, 18, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_job_requests(), vec![JobRequest::Resume(1001)]);
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 8, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 0xffff);
+        // Filho sai 5: wait4(0) pega o status de saída.
+        let req = SyscallRequest::new(NR_EXIT, [5, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(2), req, &mut child_c, &mut child_mem)
+                .unwrap(),
+            SyscallDisposition::Exit { code: 5 }
+        );
+        let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1001);
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 5 << 8);
+
+        // Segundo filho 1002: para (WUNTRACED) e é morto com SIGKILL.
+        let req = SyscallRequest::new(NR_CLONE, [17, 0, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1002);
+        k.take_pending_clones();
+        k.bind_clone(1002, tid(3));
+        let mut c2 = ctx();
+        let mut m2 = mem.snapshot();
+        let req = SyscallRequest::new(NR_WAIT4, [1002, 0x1200, 2, 0, 0, 0]);
+        assert!(matches!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block { .. }
+        ));
+        let req = SyscallRequest::new(NR_KILL, [0, 19, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c2, &mut m2).unwrap()), 0);
+        k.take_job_requests();
+        let _ = k.take_wake_requests();
+        let _ = k.take_pending_x0(tid(1));
+        let _ = k.take_pending_writes(tid(1));
+        // Pai envia SIGKILL ao filho parado: fica pendente + wake.
+        let req = SyscallRequest::new(NR_KILL, [1002, 9, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(3)]);
+        // Pump entrega o pendente: SIGKILL default termina.
+        let mut c3 = ctx();
+        assert_eq!(
+            k.try_deliver_pending(tid(3), &mut c3, &mut m2),
+            Some(SigDelivery::Terminate(9))
+        );
+        let req = SyscallRequest::new(NR_WAIT4, [1002, 0x1200, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1002);
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 9);
     }
 
     #[test]

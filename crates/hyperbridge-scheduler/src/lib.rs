@@ -111,6 +111,9 @@ struct Thread {
     running_on: Option<JitInstanceId>,
     wait_reason: Option<WaitReason>,
     exit_code: Option<i32>,
+    /// Espera salva enquanto a thread está parada (job control): `(was_waiting,
+    /// reason)`; restaurada por `resume` (sem ela, a thread volta a `READY`).
+    stopped_wait: Option<(bool, WaitReason)>,
 }
 
 impl Thread {
@@ -164,6 +167,7 @@ impl Scheduler {
                 running_on: None,
                 wait_reason: None,
                 exit_code: None,
+                stopped_wait: None,
             },
         );
         self.ready.push_back(id);
@@ -279,6 +283,7 @@ impl Scheduler {
                 .ok_or(SchedulerError::UnknownThread(id))?;
             thread.context = lease.context;
             thread.running_on = None;
+            thread.stopped_wait = None;
             match transition {
                 Transition::Ready => {
                     thread.state = ThreadState::Ready;
@@ -358,12 +363,16 @@ impl Scheduler {
     pub fn force_exit(&mut self, id: GuestThreadId, code: i32) -> Result<bool, SchedulerError> {
         let state = self.state(id)?;
         match state {
-            ThreadState::Blocked | ThreadState::Waiting | ThreadState::Ready => {
+            ThreadState::Blocked
+            | ThreadState::Waiting
+            | ThreadState::Ready
+            | ThreadState::Stopped => {
                 self.ready.retain(|&ready| ready != id);
                 if let Some(thread) = self.threads.get_mut(&id) {
                     thread.state = ThreadState::Exited;
                     thread.exit_code = Some(code);
                     thread.wait_reason = None;
+                    thread.stopped_wait = None;
                     if let Some(inst) = thread.running_on.take() {
                         self.instances.remove(&inst);
                     }
@@ -371,6 +380,41 @@ impl Scheduler {
                 Ok(true)
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Move uma thread `READY`/`BLOCKED`/`WAITING` para `STOPPED` (job
+    /// control: SIGSTOP/SIGTSTP). Se estava bloqueada/esperando, guarda o
+    /// motivo para `resume` restaurá-lo. Retorna `false` se já estava parada.
+    pub fn stop(&mut self, id: GuestThreadId) -> Result<bool, SchedulerError> {
+        let state = self.state(id)?;
+        match state {
+            ThreadState::Stopped => Ok(false),
+            ThreadState::Ready => {
+                self.ready.retain(|&ready| ready != id);
+                if let Some(thread) = self.threads.get_mut(&id) {
+                    thread.state = ThreadState::Stopped;
+                    thread.wait_reason = None;
+                    thread.stopped_wait = None;
+                }
+                Ok(true)
+            }
+            ThreadState::Blocked | ThreadState::Waiting => {
+                let waiting = state == ThreadState::Waiting;
+                let thread = self
+                    .threads
+                    .get_mut(&id)
+                    .ok_or(SchedulerError::UnknownThread(id))?;
+                let reason = thread.wait_reason.take();
+                thread.stopped_wait = reason.map(|r| (waiting, r));
+                thread.state = ThreadState::Stopped;
+                Ok(true)
+            }
+            ThreadState::Running | ThreadState::Exited => Err(SchedulerError::InvalidTransition {
+                thread: id,
+                state,
+                action: "stop",
+            }),
         }
     }
 
@@ -384,10 +428,23 @@ impl Scheduler {
                 action: "resume",
             });
         }
+        let mut requeue = false;
         if let Some(thread) = self.threads.get_mut(&id) {
-            thread.state = ThreadState::Ready;
+            if let Some((waiting, reason)) = thread.stopped_wait.take() {
+                thread.state = if waiting {
+                    ThreadState::Waiting
+                } else {
+                    ThreadState::Blocked
+                };
+                thread.wait_reason = Some(reason);
+            } else {
+                thread.state = ThreadState::Ready;
+                requeue = true;
+            }
         }
-        self.ready.push_back(id);
+        if requeue {
+            self.ready.push_back(id);
+        }
         Ok(())
     }
 
@@ -555,5 +612,40 @@ mod tests {
                 action: "resume"
             })
         );
+    }
+    #[test]
+    fn stop_and_resume_ready_blocked_and_force_exit() {
+        let mut s = Scheduler::new();
+        let a = s.spawn(GuestCpuContext::with_pc(0x1000));
+        let b = s.spawn(GuestCpuContext::with_pc(0x2000));
+        // Thread READY: stop tira da fila; resume volta a READY e re-enfileira.
+        assert!(s.stop(a).unwrap());
+        assert_eq!(s.state(a).unwrap(), ThreadState::Stopped);
+        assert!(!s.stop(a).unwrap());
+        assert_eq!(s.ready_len(), 1);
+        s.resume(a).unwrap();
+        assert_eq!(s.state(a).unwrap(), ThreadState::Ready);
+        assert_eq!(s.ready_len(), 2);
+        // Thread BLOCKED: stop guarda o motivo; resume restaura BLOCKED (não READY).
+        let inst = JitInstanceId::from_raw(1);
+        let lease = s.start_next(inst).unwrap().unwrap();
+        assert_eq!(lease.thread_id, b);
+        s.finish_slice(lease, Transition::Blocked(WaitReason::Signal))
+            .unwrap();
+        assert_eq!(s.state(b).unwrap(), ThreadState::Blocked);
+        assert!(s.stop(b).unwrap());
+        assert_eq!(s.state(b).unwrap(), ThreadState::Stopped);
+        assert_eq!(s.ready_len(), 1);
+        s.resume(b).unwrap();
+        assert_eq!(s.state(b).unwrap(), ThreadState::Blocked);
+        assert_eq!(s.ready_len(), 1);
+        assert!(s.wake(b).unwrap());
+        assert_eq!(s.state(b).unwrap(), ThreadState::Ready);
+        // force_exit em thread STOPPED (ex.: SIGKILL em processo parado).
+        let c = s.spawn(GuestCpuContext::with_pc(0x3000));
+        assert!(s.stop(c).unwrap());
+        assert!(s.force_exit(c, 137).unwrap());
+        assert_eq!(s.state(c).unwrap(), ThreadState::Exited);
+        assert_eq!(s.reap(c).unwrap(), 137);
     }
 }

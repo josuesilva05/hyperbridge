@@ -115,7 +115,7 @@ void _start(void) {
         unsigned long flags = SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
         long pid = syscall(SYS_clone, flags, 0, 0, 0, &child_tid);
         if (pid == 0) {
-            kill(getpid(), SIGTERM);
+            kill(syscall(172), SIGTERM); /* getpid cru: clone raw nao atualiza o cache da libc */
             syscall(SYS_exit, 90);
             exit(91);
         }

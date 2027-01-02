@@ -18,7 +18,8 @@ use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
 use hyperbridge_memory::PageProtection;
 use hyperbridge_runtime::Runtime;
-use hyperbridge_syscall::{AndroidLog, MinimalKernel, SigDelivery};
+use hyperbridge_scheduler::ThreadState;
+use hyperbridge_syscall::{AndroidLog, JobRequest, MinimalKernel, SigDelivery};
 
 const MAIN_BIAS: u64 = 0x1000_0000;
 /// Bias do linker64: precisa ser != 0 porque AT_BASE==0 faz o bionic interpretar
@@ -93,12 +94,30 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
                         ctx.set_x0(rv as u64);
                     }
                 }
-                Some(SigDelivery::Ignored) => {}
+                Some(SigDelivery::Ignored) | Some(SigDelivery::Stop(_)) => {}
             }
         }
         if let Some(sig) = terminate {
             kernel.handle_signal_termination(real, sig, &mut runtime.memory);
             let _ = runtime.scheduler.force_exit(real, 128 + sig as i32);
+        }
+    }
+    // Job control (SIGSTOP/SIGTSTP/SIGCONT): o kernel só registra o pedido;
+    // o scheduler para/retoma as threads do processo aqui.
+    for req in kernel.take_job_requests() {
+        match req {
+            JobRequest::Stop(pid) => {
+                for real in kernel.threads_of_pid(pid) {
+                    let _ = runtime.scheduler.stop(real);
+                }
+            }
+            JobRequest::Resume(pid) => {
+                for real in kernel.threads_of_pid(pid) {
+                    if runtime.scheduler.state(real) == Ok(ThreadState::Stopped) {
+                        let _ = runtime.scheduler.resume(real);
+                    }
+                }
+            }
         }
     }
 }
@@ -1713,6 +1732,38 @@ fn syslibs_probe_dlopens_real_system_libraries() {
         )
         .as_bytes()
     );
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn sig6_probe_job_control_stop_cont_wait4() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/sig6_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 46
+        }),
+        "sig6 probe deveria sair com 46 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"cont\ntstp\nign\nsig6 ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

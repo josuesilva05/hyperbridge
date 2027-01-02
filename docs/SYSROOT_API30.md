@@ -663,6 +663,31 @@ com default sem `/dev/__properties__`), `libutils.so` (`androidSetThreadName`
 `unsupported: []`). Toda a carga (realocações, TLS, CFI shadow, constructores
 C++ estáticos, `libc++`/`libc++abi`) roda sem falhas e sem syscalls faltando.
 
+Trigésimo sétimo teste (`sig6_probe_aarch64.elf`): **job control** —
+`SIGSTOP`/`SIGTSTP`/`SIGCONT`, `wait4` com `WUNTRACED`/`WCONTINUED` e `kill`
+entre processos. O kernel ganhou parada por processo (`proc_stops`) e pedidos
+de job control (`JobRequest::Stop/Resume`) que o pump traduz em
+`Scheduler::stop/resume` para todas as threads do pid (`threads_of_pid`); o
+scheduler agora guarda o motivo de espera de threads bloqueadas/esperando que
+são paradas (ao retomar, voltam a `BLOCKED`/`WAITING`, não a `READY`) e
+`force_exit` aceita threads `STOPPED` (SIGKILL em processo parado). `SIGSTOP`
+para sempre (não bloqueável); `SIGTSTP`/`SIGTTIN`/`SIGTTOU` param no default
+(`SIG_IGN`/handler próprio seguem o caminho normal); `SIGCONT` retoma o
+processo, descarta sinais de parada pendentes e notifica `WCONTINUED`.
+`wait4` virou fila de eventos por filho (`ChildExit::{Exited, Signaled,
+Stopped, Continued}`) filtrada por `options`; `kill` agora resolve o processo
+alvo (próprio, filho ou pai) e, para outro processo, aplica job control na
+hora e enfileira o restante como pendente + wake. O probe cobre: filho para
+com SIGSTOP → pai `wait4(WUNTRACED)` vê `WSTOPSIG=19` → `kill(SIGCONT)` →
+`wait4(WCONTINUED)` vê `0xffff` → filho escreve `cont` e sai 5; filho parado
+morto por `SIGKILL` → `wait4` sinalizado 9; SIGTSTP default para (20),
+`SIGCONT` retoma → filho escreve `tstp` e sai 6; filho com `signal(SIGTSTP,
+SIG_IGN)` não para e sai 7 → `"cont\ntstp\nign\nsig6 ok\n"`, exit 46
+(~382 fatias, `unsupported: []`). +1 teste no kernel e +1 no scheduler; de
+quebra `clone` de thread dentro de processo forkado passou a gravar
+`thread_pid` do pid do chamador (antes caía no pid principal) e
+`default_terminates` incluiu SIGKILL (9), que antes não matava via `kill`.
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
