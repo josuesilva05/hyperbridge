@@ -18,7 +18,9 @@
 struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint8_t* mem = nullptr;
     size_t mem_size = 0;
-    uint8_t* const* page_table = nullptr; // [0..entries) leitura; [entries..2*entries) escrita
+    // [0..entries) leitura; [entries..2*entries) escrita; [2*entries..3*entries)
+    // execução (busca de instrução; separada p/ detectar NX).
+    uint8_t* const* page_table = nullptr;
     size_t page_table_entries = 0;
     uint64_t tpidr_el0 = 0;
 
@@ -47,14 +49,16 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     // Fetch de instrução: página ausente vira 0 (opcode indefinido →
     // InterpreterFallback/ExceptionRaised); faults de dados usam os
     // callbacks abaixo com HaltReason::MemoryAbort.
+    const uint8_t* exec_page(uint64_t idx) const {
+        if (page_table == nullptr || idx >= page_table_entries) return nullptr;
+        return page_table[2 * page_table_entries + idx];
+    }
+
     uint8_t fetch_byte(uint64_t vaddr) const {
         vaddr &= 0x00FFFFFFFFFFFFFFull;
         if (page_table != nullptr) {
-            const uint64_t idx = vaddr >> 12;
-            if (idx < page_table_entries) {
-                const uint8_t* page = page_table[idx];
-                if (page != nullptr) return page[vaddr & 0xFFF];
-            }
+            const uint8_t* page = exec_page(vaddr >> 12);
+            if (page != nullptr) return page[vaddr & 0xFFF];
         }
         return in_range(vaddr, 1) ? mem[vaddr] : 0;
     }
@@ -141,9 +145,8 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
             uint8_t b[4];
             for (size_t i = 0; i < 4; ++i) {
                 const uint64_t aa = (a + i) & 0x00FFFFFFFFFFFFFFull;
-                const uint64_t idx = aa >> 12;
-                const uint8_t* pg = idx < page_table_entries ? page_table[idx] : nullptr;
-                if (pg == nullptr) return std::nullopt;
+                const uint8_t* pg = exec_page(aa >> 12);
+                if (pg == nullptr) return std::nullopt; // ausente/PROT_NONE ou NX
                 b[i] = pg[aa & 0xFFF];
             }
             return static_cast<std::uint32_t>(load_le(b, 4));

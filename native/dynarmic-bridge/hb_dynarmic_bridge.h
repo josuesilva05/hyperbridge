@@ -36,10 +36,11 @@ typedef struct HbExclusiveMonitor HbExclusiveMonitor;
 // `monitor` pode ser NULL (monitor próprio por instância) ou um
 // monitor global compartilhado entre instâncias do pool.
 //
-// `page_table` (opcional, pode ser NULL): 2 tabelas contíguas de
-// `1 << (page_table_bits - 12)` ponteiros `void*` cada — leitura e
-// escrita (separate_page_table_for_writes). Entrada não-nula = início
-// da página host (4 KB) daquele vaddr; nula = fallback para callbacks.
+// `page_table` (opcional, pode ser NULL): 3 tabelas contíguas de
+// `1 << (page_table_bits - 12)` ponteiros `void*` cada — leitura,
+// escrita (separate_page_table_for_writes) e execução (busca de
+// instrução; vazia = NX/ausente). Entrada não-nula = início da página
+// host (4 KB) daquele vaddr; nula = fallback para callbacks.
 HbJit* hb_jit_create(void* mem_base, size_t mem_size, HbExclusiveMonitor* monitor, size_t processor_id,
                      void** page_table, size_t page_table_bits);
 void hb_jit_destroy(HbJit* jit);

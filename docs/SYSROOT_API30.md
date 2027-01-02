@@ -728,9 +728,16 @@ mapeado e salto para página `PROT_NONE` com handler `SA_SIGINFO` que confere
 função `on_recover` (que sai 77 se tudo bater). O ponteiro de função é
 `volatile` no probe porque `fn()` com função nula constante é UB e o clang
 `-O2` pode eliminar a chamada. (~412 fatias; o frame `SA_SIGINFO` passou a
-ter `ucontext` real no 39º teste). Limitação restante: executar uma página
-mapeada **sem X** (ex.: `PROT_READ`/`PROT_WRITE`) não é distinguido na page
-table de leitura (que contém páginas R ou X); NX fino fica para depois.
+ter `ucontext` real no 39º teste). A page table do JIT passou a ter **três tabelas**:
+leitura de dados (`prot.read`), escrita (`prot.write`) e **execução**
+(`prot.exec`); `MemoryReadCode` consulta a de execução, então executar uma
+página mapeada **sem X** (ex.: `PROT_READ|PROT_WRITE`) devolve `nullopt` como
+uma página ausente → `NoExecuteFault` → SIGSEGV com `si_code=ACCERR` e
+`si_addr=pc` (caso 10 do probe: `mmap` RW com `ret` gravado dentro, salto e
+handler redirecionando o `pc` para `on_recover` → exit 77; ~420 fatias).
+Páginas X-only (o linker bionic faz `mprotect(PROT_EXEC)`) continuam
+traduzíveis porque entram na tabela de execução; executar em página R sem X
+não é mais confundido com executável.
 
 Trigésimo nono teste (`ucontext_probe_aarch64.elf`): **`ucontext_t` real
 no frame `SA_SIGINFO`**. O frame de sinal cresceu para `0x1400` bytes

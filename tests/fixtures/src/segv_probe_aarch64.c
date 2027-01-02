@@ -267,6 +267,27 @@ void _start(void) {
     if (pid < 0) exit(489);
     expect_exit(77);
 
+    // 10) busca em pagina mapeada RW sem X (NX) -> ACCERR, handler redireciona.
+    pid = fork();
+    if (pid == 0) {
+        if (install_fetch_handler() != 0) _exit(100);
+        unsigned long p = map_anon(PROT_READ | PROT_WRITE);
+        if (p > (unsigned long)-4096) _exit(100);
+        // Instrucao "ret" (0xD65F03C0) em little-endian.
+        unsigned char* code = (unsigned char*)p;
+        code[0] = 0xC0;
+        code[1] = 0x03;
+        code[2] = 0x5F;
+        code[3] = 0xD6;
+        g_expect_code = SEGV_ACCERR;
+        g_expect_addr = p;
+        void (*volatile fn)(void) = (void (*)(void))p;
+        fn();
+        _exit(100);
+    }
+    if (pid < 0) exit(489);
+    expect_exit(77);
+
     out("segv ok\n");
     exit(47);
 }

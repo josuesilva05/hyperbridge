@@ -173,7 +173,7 @@ impl<'m> DynarmicExecutor<'m> {
         if memory.mapped_range().is_none() {
             return Err(CpuError::BackendUnavailable);
         }
-        let mut page_table = vec![0usize; PAGE_TABLE_ENTRIES * 2];
+        let mut page_table = vec![0usize; PAGE_TABLE_ENTRIES * 3];
         let mut mapped_pages = Vec::new();
         populate_page_table(memory, &mut page_table, &mut mapped_pages);
         let generation = memory.generation();
@@ -253,15 +253,18 @@ fn populate_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: 
             continue;
         }
         let host = ptr as usize;
-        // Página executável também entra na tabela de leitura: o fetch de
-        // código do JIT usa a read page table, e páginas X-only (o linker
-        // bionic faz `mprotect(PROT_EXEC)` em código) precisam ser lidas
-        // para tradução (senão o JIT lê zeros → InterpreterFallback).
-        if prot.read || prot.exec {
+        // Três tabelas: leitura de dados, escrita e execução (fetch de
+        // instrução). `MemoryReadCode` da bridge consulta a tabela de
+        // execução, então página mapeada sem X (NX) ou PROT_NONE devolve
+        // nullopt → NoExecuteFault → SIGSEGV (si_code ACCERR).
+        if prot.read {
             page_table[index] = host;
         }
         if prot.write {
             page_table[PAGE_TABLE_ENTRIES + index] = host;
+        }
+        if prot.exec {
+            page_table[PAGE_TABLE_ENTRIES * 2 + index] = host;
         }
         touched.push(index);
     }
@@ -274,6 +277,7 @@ fn refresh_page_table(memory: &GuestMemory, page_table: &mut [usize], touched: &
     for &index in touched.iter() {
         page_table[index] = 0;
         page_table[PAGE_TABLE_ENTRIES + index] = 0;
+        page_table[PAGE_TABLE_ENTRIES * 2 + index] = 0;
     }
     touched.clear();
     populate_page_table(memory, page_table, touched);
