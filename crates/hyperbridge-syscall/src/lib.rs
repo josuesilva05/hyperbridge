@@ -16,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use hyperbridge_core::{
-    GuestCpuContext, GuestThreadId, HostCallRequest, HostError, SyscallRequest,
+    GuestCpuContext, GuestThreadId, HostCallRequest, HostError, PendingOpId, SyscallRequest,
 };
 use hyperbridge_dispatcher::{ExitServices, HostCallDisposition, SyscallDisposition};
 use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
@@ -67,6 +67,7 @@ pub const NR_GETEGID: u64 = 177;
 pub const NR_GETTID: u64 = 178;
 pub const NR_BRK: u64 = 214;
 pub const NR_MUNMAP: u64 = 215;
+pub const NR_CLONE: u64 = 220;
 pub const NR_MREMAP: u64 = 216;
 pub const NR_MMAP: u64 = 222;
 pub const NR_MPROTECT: u64 = 226;
@@ -77,6 +78,7 @@ pub const NR_STATX: u64 = 291;
 pub const ENOENT: u64 = 2;
 pub const EIO: u64 = 5;
 pub const EBADF: u64 = 9;
+pub const EAGAIN: u64 = 11;
 pub const ENOMEM: u64 = 12;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
@@ -108,6 +110,18 @@ struct OpenFile {
     path: PathBuf,
 }
 
+/// Pedido de thread criado por `clone(CLONE_THREAD...)`: o driver do
+/// runtime (que tem o `Scheduler`) deve chamar `Runtime::spawn_thread` com o
+/// contexto do filho e depois `bind_clone(logical_tid, real_id)`.
+#[derive(Debug, Clone)]
+pub struct CloneRequest {
+    /// Tid lógico devolvido ao pai por `clone` e reportado por `gettid`.
+    pub logical_tid: u64,
+    /// Contexto inicial do filho: cópia do pai com `x0 = 0`, `sp = stack`
+    /// e `tpidr_el0 = tls` (CLONE_SETTLS).
+    pub context: GuestCpuContext,
+}
+
 #[derive(Debug)]
 pub struct MinimalKernel {
     pub pid: i32,
@@ -135,6 +149,17 @@ pub struct MinimalKernel {
     /// Reservas `PROT_NONE` ainda sem páginas materiais: `(início, tamanho)`.
     reservations: Vec<(u64, u64)>,
     reserve_next: u64,
+    /// Próximo tid lógico para `clone` (evita colidir com GuestThreadId crus).
+    next_tid: u64,
+    pending_clones: Vec<CloneRequest>,
+    logical_to_real: BTreeMap<u64, GuestThreadId>,
+    real_to_logical: BTreeMap<GuestThreadId, u64>,
+    /// `FUTEX_WAIT`: endereço (sem tag) -> tids lógicos esperando (FIFO).
+    futex_waiters: BTreeMap<u64, Vec<u64>>,
+    /// Tids lógicos a acordar (o driver chama `Scheduler::wake`).
+    wake_requests: Vec<GuestThreadId>,
+    /// `CLONE_CHILD_CLEARTID`: tid lógico -> endereço a zerar/acordar no exit.
+    clear_child_tid: BTreeMap<u64, u64>,
 }
 
 impl Default for MinimalKernel {
@@ -233,6 +258,13 @@ impl MinimalKernel {
             mmap_next: MMAP_START,
             reservations: Vec::new(),
             reserve_next: RESERVE_START,
+            next_tid: 1001,
+            pending_clones: Vec::new(),
+            logical_to_real: BTreeMap::new(),
+            real_to_logical: BTreeMap::new(),
+            futex_waiters: BTreeMap::new(),
+            wake_requests: Vec::new(),
+            clear_child_tid: BTreeMap::new(),
         }
     }
 
@@ -700,6 +732,126 @@ impl MinimalKernel {
         }
     }
 
+    /// Tid lógico da thread: o atribuído por `clone`, ou o GuestThreadId cru
+    /// (thread principal) quando não há binding.
+    pub fn logical_tid(&self, thread_id: GuestThreadId) -> u64 {
+        self.real_to_logical
+            .get(&thread_id)
+            .copied()
+            .unwrap_or_else(|| thread_id.raw())
+    }
+
+    /// Retira os pedidos de `clone` pendentes (o driver deve criar as threads).
+    pub fn take_pending_clones(&mut self) -> Vec<CloneRequest> {
+        std::mem::take(&mut self.pending_clones)
+    }
+
+    /// Liga o tid lógico (devolvido por `clone`) ao GuestThreadId real criado
+    /// pelo scheduler: `gettid`/`set_tid_address` do filho passam a devolver
+    /// o tid lógico e os wakeups de futex o encontram.
+    pub fn bind_clone(&mut self, logical_tid: u64, real: GuestThreadId) {
+        self.logical_to_real.insert(logical_tid, real);
+        self.real_to_logical.insert(real, logical_tid);
+    }
+
+    /// Tids reais a acordar (futuros `Scheduler::wake`), esvazia a fila.
+    pub fn take_wake_requests(&mut self) -> Vec<GuestThreadId> {
+        std::mem::take(&mut self.wake_requests)
+    }
+
+    fn wake_futex(&mut self, key: u64, max: usize) -> usize {
+        let Some(list) = self.futex_waiters.get_mut(&key) else {
+            return 0;
+        };
+        let n = list.len().min(max);
+        let woken: Vec<u64> = list.drain(..n).collect();
+        for logical in woken {
+            let real = self
+                .logical_to_real
+                .get(&logical)
+                .copied()
+                .unwrap_or_else(|| GuestThreadId::from_raw(logical));
+            self.wake_requests.push(real);
+        }
+        n
+    }
+
+    fn futex(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &GuestMemory,
+    ) -> SyscallDisposition {
+        let (uaddr, op, val) = (a[0], a[1], a[2]);
+        let key = untag(uaddr);
+        let cmd = op & 0x7f;
+        match cmd {
+            0 | 9 => {
+                // FUTEX_WAIT / FUTEX_WAIT_BITSET (timeout ignorado).
+                let mut cur = [0u8; 4];
+                if read_guest(memory, key, &mut cur).is_err() {
+                    return err(EFAULT);
+                }
+                if u32::from_le_bytes(cur) != val as u32 {
+                    return err(EAGAIN);
+                }
+                let logical = self.logical_tid(thread_id);
+                self.futex_waiters.entry(key).or_default().push(logical);
+                SyscallDisposition::Block {
+                    token: PendingOpId::from_raw(logical),
+                }
+            }
+            1 | 10 => {
+                // FUTEX_WAKE / FUTEX_WAKE_BITSET
+                let n = self.wake_futex(key, val.min(4096) as usize);
+                ok(n as u64)
+            }
+            _ => err(ENOSYS),
+        }
+    }
+
+    fn clone_thread(
+        &mut self,
+        context: &GuestCpuContext,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        // ABI do clone no arm64 (ver __bionic_clone.S do bionic):
+        // x0=flags, x1=stack, x2=parent_tidptr, x3=tls, x4=child_tidptr.
+        let (flags, stack, parent_tidptr, tls, child_tidptr) = (a[0], a[1], a[2], a[3], a[4]);
+        const CLONE_THREAD: u64 = 0x0001_0000;
+        const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+        const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+        const CLONE_SETTLS: u64 = 0x0008_0000;
+        const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+        // Só threads (clone de processo/fork não é suportado aqui).
+        if flags & CLONE_THREAD == 0 || stack == 0 {
+            return err(ENOSYS);
+        }
+        let logical = self.next_tid;
+        self.next_tid += 1;
+        let mut child = context.clone();
+        child.set_x0(0);
+        child.sp = stack;
+        if flags & CLONE_SETTLS != 0 {
+            child.tpidr_el0 = tls;
+        }
+        if flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
+            let _ = write_guest(memory, parent_tidptr, &(logical as u32).to_le_bytes());
+        }
+        if flags & CLONE_CHILD_SETTID != 0 && child_tidptr != 0 {
+            let _ = write_guest(memory, child_tidptr, &(logical as u32).to_le_bytes());
+        }
+        if flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0 {
+            self.clear_child_tid.insert(logical, child_tidptr);
+        }
+        self.pending_clones.push(CloneRequest {
+            logical_tid: logical,
+            context: child,
+        });
+        ok(logical)
+    }
+
     fn is_reserved(&self, page: u64) -> bool {
         self.reservations
             .iter()
@@ -995,6 +1147,7 @@ impl MinimalKernel {
         &mut self,
         thread_id: GuestThreadId,
         request: SyscallRequest,
+        context: &GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let a = request.args;
@@ -1092,16 +1245,26 @@ impl MinimalKernel {
                 }
                 ok(0)
             }
-            NR_EXIT | NR_EXIT_GROUP => SyscallDisposition::Exit { code: a[0] as i32 },
+            NR_EXIT | NR_EXIT_GROUP => {
+                // CLONE_CHILD_CLEARTID: zera o tid do filho e acorda os
+                // futex_waiters desse endereço (é assim que pthread_join acorda).
+                let logical = self.logical_tid(thread_id);
+                if let Some(addr) = self.clear_child_tid.remove(&logical) {
+                    let _ = write_guest(memory, addr, &[0u8; 4]);
+                    self.wake_futex(untag(addr), usize::MAX);
+                }
+                SyscallDisposition::Exit { code: a[0] as i32 }
+            }
             NR_GETPID => ok(self.pid as u64),
             NR_GETPPID => ok(1),
-            NR_GETTID | NR_SET_TID_ADDRESS => ok(thread_id.raw()),
+            NR_GETTID | NR_SET_TID_ADDRESS => ok(self.logical_tid(thread_id)),
             NR_GETUID | NR_GETEUID => ok(0),
             NR_GETGID | NR_GETEGID => ok(0),
             NR_UNAME => self.uname(a[0], memory),
             NR_GETRANDOM => self.getrandom(a[0], a[1], memory),
             NR_BRK => self.brk(a[0]),
-            NR_FUTEX => err(ENOSYS),
+            NR_FUTEX => self.futex(thread_id, a, memory),
+            NR_CLONE => self.clone_thread(context, a, memory),
             NR_IOCTL => err(ENOTTY),
             _ => {
                 self.unsupported.push(request.number);
@@ -1116,10 +1279,10 @@ impl ExitServices for MinimalKernel {
         &mut self,
         thread_id: GuestThreadId,
         request: SyscallRequest,
-        _context: &mut GuestCpuContext,
+        context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> Result<SyscallDisposition, HostError> {
-        Ok(self.handle(thread_id, request, memory))
+        Ok(self.handle(thread_id, request, context, memory))
     }
 
     fn host_call(
@@ -1536,5 +1699,64 @@ mod tests {
             ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
             -(ENOMEM as i64)
         );
+    }
+
+    #[test]
+    fn clone_and_futex_wait_wake_flow() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        mem.write_u32(0x1000, 2).unwrap();
+
+        // FUTEX_WAIT (valor casa) -> Block com token = tid lógico (cru p/ main).
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 0x80, 2, 0, 0, 0]);
+        let d = k.syscall(tid(1), req, &mut c, &mut mem).unwrap();
+        assert_eq!(
+            d,
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // FUTEX_WAKE(1) acorda o waiter e devolve 1.
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 0x81, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        // FUTEX_WAIT com valor errado -> -EAGAIN.
+        let req = SyscallRequest::new(NR_FUTEX, [0x1000, 0, 9, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EAGAIN as i64)
+        );
+
+        // clone ABI arm64: (flags, stack, parent_tidptr, tls, child_tidptr).
+        c.pc = 0x4000;
+        c.set_x(5, 0x1234);
+        let flags = 0x100u64 | 0x1_0000 | 0x0008_0000 | 0x0010_0000 | 0x0020_0000;
+        let req = SyscallRequest::new(NR_CLONE, [flags, 0x2000, 0x1100, 0x1200, 0x1108, 0]);
+        let logical = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(logical, 1001);
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 1001); // parent_tidptr
+        let reqs = k.take_pending_clones();
+        assert_eq!(reqs.len(), 1);
+        let child = &reqs[0].context;
+        assert_eq!(child.x0(), 0);
+        assert_eq!(child.sp, 0x2000);
+        assert_eq!(child.tpidr_el0, 0x1200);
+        assert_eq!(child.pc, 0x4000);
+        assert_eq!(child.x(5), 0x1234);
+
+        // gettid do filho devolve o tid lógico após bind_clone.
+        let real_child = tid(2);
+        k.bind_clone(logical, real_child);
+        let req = SyscallRequest::new(NR_GETTID, [0; 6]);
+        assert_eq!(
+            ret(k.syscall(real_child, req, &mut c, &mut mem).unwrap()),
+            1001
+        );
+
+        // exit do filho: CLONE_CHILD_CLEARTID zera child_tidptr.
+        let req = SyscallRequest::new(NR_EXIT, [0; 6]);
+        let d = k.syscall(real_child, req, &mut c, &mut mem).unwrap();
+        assert_eq!(d, SyscallDisposition::Exit { code: 0 });
+        assert_eq!(mem.read_u32(0x1108).unwrap(), 0);
     }
 }

@@ -170,6 +170,9 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
     let mut slices = 0u32;
     let mut last_outcome = None;
     loop {
+        if slices >= MAX_SLICES {
+            break;
+        }
         match runtime.run_one_slice(
             &mut executor,
             JitInstanceId::from_raw(1),
@@ -178,14 +181,32 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
         ) {
             Ok(Some(outcome)) => {
                 slices += 1;
-                let done = !matches!(outcome, DispatchOutcome::Ready { .. });
+                // Pump do kernel: cria as threads pedidas por clone() e acorda
+                // os futex_waiters (wake_requests) via Scheduler.
+                for req in kernel.take_pending_clones() {
+                    let real = runtime.spawn_thread(req.context);
+                    kernel.bind_clone(req.logical_tid, real);
+                }
+                for real in kernel.take_wake_requests() {
+                    let _ = runtime.scheduler.wake(real);
+                }
+                // Erro terminal para a thread: para a sonda. `Exited`/`Blocked`
+                // continuam enquanto houver outra thread READY (pthread).
+                let terminal = matches!(
+                    outcome,
+                    DispatchOutcome::Stopped { .. }
+                        | DispatchOutcome::GuestException { .. }
+                        | DispatchOutcome::HostFault { .. }
+                );
                 last_outcome = Some(outcome);
-                if done || slices >= MAX_SLICES {
+                if terminal {
                     break;
                 }
             }
-            other => {
-                eprintln!("run_one_slice => {other:?}");
+            // Nenhuma thread READY (todas saíram ou bloqueadas num deadlock).
+            Ok(None) => break,
+            Err(err) => {
+                eprintln!("run_one_slice => {err:?}");
                 break;
             }
         }
@@ -280,6 +301,41 @@ fn linker64_loads_libc_probe_using_malloc_write_exit() {
         vec![b'A'; 16],
         "write(1, p, 16) via libc deveria emitir 16 'A'"
     );
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn linker64_loads_pthread_probe_with_clone_and_futex() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // pthread_create (clone) + pthread_join (futex no tid do filho, acordado
+    // por CLONE_CHILD_CLEARTID no exit do filho); worker escreve "B".
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/dyn_pthread_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 13
+        }),
+        "probe pthread deveria sair com 13 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"B", "worker deveria ter escrito 'B'");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

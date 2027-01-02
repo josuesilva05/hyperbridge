@@ -23,14 +23,14 @@ Implementado o esqueleto do workspace e o primeiro núcleo executável/testável
 - `tools/elf-inspector` e `tools/opcode-scanner`: relatório de ELF e inventário G0 de features AArch64 (LSE/RCpc/dotprod/FP16/CRC32/JSCVT/PAC/SVE) por máscaras de encoding, com `HWCAP_*` implicados.
 - `tools/unicorn-oracle`: oráculo diferencial (Unicorn) dos fixtures AArch64 — resultados iguais aos do Dynarmic.
 - `assets/aosp-image/manifest.toml` + `tools/aosp-image-prep/verify.ps1`: imagem AOSP arm64 API 30 (G3) / API 36 (referência G5) pinada por tamanho e SHA-1, sem versionar a imagem.
-- `hyperbridge-syscall`: kernel mínimo G1/G3 — `write`/`exit`/`getpid`/…; VFS sobre sysroot (`openat`/`read`/`pread64`/`fstat`/`newfstatat`/`readlinkat`/`/dev/null`/`/proc/self/exe`), `mmap`/`mprotect`/`munmap`/`mremap`, reservas PROT_NONE esparsas, `fcntl`/`dup3`/`writev`/`rt_sigaction`/`statfs`/`fstatfs`/`sched_*`/…; desconhecida → `-ENOSYS`; `svc #1` mínimo: host call id 1 = `log(ptr, len)`. **Sonda G3**: `linker64` + `libc.so` reais (AOSP API 30) carregam um executável dinâmico até o `exit(7)` (`tests/g3_linker_probe.rs`, ver `docs/SYSROOT_API30.md`).
+- `hyperbridge-syscall`: kernel mínimo G1/G3 — `write`/`exit`/`getpid`/…; VFS sobre sysroot (`openat`/`read`/`pread64`/`fstat`/`newfstatat`/`readlinkat`/`/dev/null`/`/proc/self/exe`), `mmap`/`mprotect`/`munmap`/`mremap`, reservas PROT_NONE esparsas, `fcntl`/`dup3`/`writev`/`rt_sigaction`/`statfs`/`fstatfs`/`sched_*`/`clone` (threads)/`futex` (`WAIT`/`WAKE`/`BITSET` + `CLONE_CHILD_CLEARTID`)/…; desconhecida → `-ENOSYS`; `svc #1` mínimo: host call id 1 = `log(ptr, len)`. **Sonda G3**: `linker64` + `libc.so` reais (AOSP API 30) carregam um executável dinâmico até o `exit(7)` (`tests/g3_linker_probe.rs`, ver `docs/SYSROOT_API30.md`).
 - Demais crates (`vfs`, `linker`, `bionic`, `jni`, `java`, `android`, `graphics`, `audio`, `input`, `network`, `workload-ff`): stubs reservados para os gates seguintes.
 
 Backend Dynarmic: fork pinado + bridge C++ com spike de transferência de contexto PASS e FFI Rust sob a feature `dynarmic` (target GNU; ver `native/dynarmic-bridge/README.md`). Ainda não implementado: pool de instâncias/fastmem ligado ao Dynarmic, syscalls reais, loader dinâmico/bionic, GPU/ANGLE.
 
 ## Rodar os testes
 
-Fixtures ARM64 reais em `tests/fixtures/` (`hello_aarch64.elf`, `mem_aarch64.elf`, `dyn_probe_aarch64.elf`, `dyn_libc_probe_aarch64.elf` e `dyn_multi_probe_aarch64.elf` dinâmicos; fontes/comandos em `tests/fixtures/src/`); os testes com Dynarmic ficam atrás da feature `dynarmic` (ver `native/dynarmic-bridge/README.md` para o build nativo). Sonda G3: `cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture` com `HB_AOSP_SYSROOT` (ver `docs/SYSROOT_API30.md`).
+Fixtures ARM64 reais em `tests/fixtures/` (`hello_aarch64.elf`, `mem_aarch64.elf`, `dyn_probe_aarch64.elf`, `dyn_libc_probe_aarch64.elf`, `dyn_multi_probe_aarch64.elf` e `dyn_pthread_probe_aarch64.elf` dinâmicos; fontes/comandos em `tests/fixtures/src/`); os testes com Dynarmic ficam atrás da feature `dynarmic` (ver `native/dynarmic-bridge/README.md` para o build nativo). Sonda G3: `cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture` com `HB_AOSP_SYSROOT` (ver `docs/SYSROOT_API30.md`).
 
 ```powershell
 cargo fmt --all -- --check

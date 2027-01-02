@@ -101,6 +101,19 @@ Terceiro teste (`dyn_multi_probe_aarch64.elf`): **DT_NEEDED múltiplos**
 `libz.so` em runtime, chama a função resolvida por `blr`), imprime a versão
 (`"1.2.11"`) e sai com 11 (~412 fatias, `unsupported: []`).
 
+Quarto teste (`dyn_pthread_probe_aarch64.elf`): **pthread real** —
+`pthread_create` (bionic: futex `startup_handshake_lock` + `clone` com
+`CLONE_VM|THREAD|SETTLS|PARENT_SETTID|CHILD_CLEARTID`) + `pthread_join`
+(`FUTEX_WAIT` no `tid` do filho). Worker escreve `"B"` e retorna; o exit do
+filho zera o `child_tidptr` e acorda o join; o main sai com 13 (~374 fatias,
+`unsupported: []`). Lições: a **ABI do `clone` no arm64** é
+`(flags, stack, parent_tidptr, tls, child_tidptr)` — x3=tls, x4=child_tidptr
+(ver `__bionic_clone.S`); o kernel implementa `clone` (fila de `CloneRequest`
+que o driver da sonda transforma em `spawn_thread` + `bind_clone` p/
+`gettid` lógico) e `futex` (`WAIT`/`WAKE`/`*_BITSET`; waiters acordados via
+`take_wake_requests()` → `Scheduler::wake`); `CLONE_CHILD_CLEARTID` zera o
+endereço e acorda o futex no `exit(93)` do filho.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
