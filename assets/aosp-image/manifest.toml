@@ -1,0 +1,44 @@
+# Manifesto das imagens AOSP arm64 de referência (NÃO versionar as imagens).
+#
+# Fonte oficial (XML do repositório de system images do Android SDK):
+#   https://dl.google.com/android/repository/sys-img/android/sys-img2-3.xml
+# Metadados extraídos em 2027-01-01 (package path, tamanho, SHA-1, arquivo).
+# O arquivo ZIP deve ser baixado de https://dl.google.com/android/repository/sys-img/android/
+# e verificado com tools/aosp-image-prep/verify.ps1 antes de qualquer extração.
+#
+# Licenças: as imagens do Android são Apache-2.0 (NOTICE dentro do ZIP);
+# ficam fora do repositório e não são redistribuídas por este projeto.
+
+[android-30]
+# Alvo principal do G3 (bionic/linker64 reais; hb-elf-test x AOSP API 30).
+package = "system-images;android-30;default;arm64-v8a"
+file = "arm64-v8a-30_r02.zip"
+url = "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-30_r02.zip"
+size = 548363615
+sha1 = "e96298145a5e0bfd6da4816f51b06c520d8dba72"
+release = "r02"
+notes = """
+Imagem AOSP "default" (sem Google APIs/GMS) Android 11 (API 30), arm64-v8a.
+Extrair para um diretório de trabalho fora do repo (ex.: %LOCALAPPDATA%/hyperbridge/aosp-30):
+  system.img (ext4 — montar/extrair com ferramenta de sua escolha; ver build.prop e
+  source.properties dentro do ZIP para versão/ABI), advancedFeatures.ini, NOTICE.txt.
+Sysroot planejado para o G3 (a confirmar no layout real da imagem):
+  system/bin/linker64, system/bin/bootstrap/linker64 (se existir),
+  system/lib64/{libc,libm,libdl,liblog,libz,libstdc++,libc++,libandroid,
+  libnativebridge,libnativeloader,libbase,libutils,libcutils}.so,
+  system/etc/ (fonts/build.prop/permissions), system/apex/com.android.runtime*/ (se aplicável).
+"""
+
+[android-36]
+# Referência para G5 (mesma imagem pinada pelo AXRB direct mode: ART AOSP real).
+package = "system-images;android-36;default;arm64-v8a"
+file = "arm64-v8a-36_r02.zip"
+url = "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-36_r02.zip"
+size = 810736863
+sha1 = "62ad6714df790f89c8a8ad32552ffe20bb16fe87"
+release = "r02"
+notes = """
+Android 16 (API 36) arm64-v8a, AOSP default. Mesmo arquivo/SHA-1 citado em
+docs/PESQUISA_RELACIONADOS.md (AXRB direct mode, docs/direct_mode.md).
+Uso previsto: experimento de ART/Java no Windows (G5), não é alvo do G3.
+"""

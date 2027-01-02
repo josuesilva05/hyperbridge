@@ -21,6 +21,8 @@ Implementado o esqueleto do workspace e o primeiro núcleo executável/testável
 - `hyperbridge-runtime`: composition root mínimo; `run_one_slice`/`run_burst` executam fatias e despacham `ExitReason`s, `load_static_elf` carrega ELF estático.
 - `hyperbridge-elf`: parser ELF64 (cabeçalho, segmentos, seções, `DT_NEEDED`) + loader estático (`PT_LOAD` → `GuestMemory`, BSS zerada, proteções por segmento).
 - `tools/elf-inspector` e `tools/opcode-scanner`: relatório de ELF e inventário G0 de features AArch64 (LSE/RCpc/dotprod/FP16/CRC32/JSCVT/PAC/SVE) por máscaras de encoding, com `HWCAP_*` implicados.
+- `tools/unicorn-oracle`: oráculo diferencial (Unicorn) dos fixtures AArch64 — resultados iguais aos do Dynarmic.
+- `assets/aosp-image/manifest.toml` + `tools/aosp-image-prep/verify.ps1`: imagem AOSP arm64 API 30 (G3) / API 36 (referência G5) pinada por tamanho e SHA-1, sem versionar a imagem.
 - `hyperbridge-syscall`: kernel mínimo G1 — `write`/`exit`/`exit_group`/`getpid`/`gettid`/`uid`/`gid`/`set_tid_address`/`brk`/`uname`/`getrandom`, desconhecida → `-ENOSYS`; `svc #1` mínimo: host call id 1 = `log(ptr, len)`.
 - Demais crates (`vfs`, `linker`, `bionic`, `jni`, `java`, `android`, `graphics`, `audio`, `input`, `network`, `workload-ff`): stubs reservados para os gates seguintes.
 
