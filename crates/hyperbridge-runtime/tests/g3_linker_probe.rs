@@ -78,10 +78,13 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
         }
         let _ = runtime.scheduler.wake(real);
         // Sinal pendente para a thread acordada (kill/tkill cross-thread):
-        // monta o frame no contexto salvo e põe x0 = sig para o handler.
+        // monta o frame no contexto salvo e põe x0 = sig para o handler; se
+        // não houver handler, tenta servir um rt_sigtimedwait bloqueado.
         if let Ok(ctx) = runtime.scheduler.context_mut(real) {
             if let Some(sig) = kernel.try_deliver_pending(real, ctx, &mut runtime.memory) {
                 ctx.set_x0(sig);
+            } else if let Some(rv) = kernel.try_wake_sigwait(real, &mut runtime.memory) {
+                ctx.set_x0(rv as u64);
             }
         }
     }
@@ -1173,6 +1176,41 @@ fn sig3_probe_delivers_signals_to_another_thread() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"sig3 ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn sigwait_probe_tests_sigtimedwait_sigwait_sigsuspend_and_sigqueue() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // sigtimedwait (timeout EAGAIN e acordado por tkill cross-thread),
+    // sigwait, sigsuspend (restaura mascara), sigqueue/sigwaitinfo com
+    // SI_QUEUE/si_value, EINVAL para SIGKILL no set.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/sigwait_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 35
+        }),
+        "sigwait probe deveria sair com 35 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"sigwait ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

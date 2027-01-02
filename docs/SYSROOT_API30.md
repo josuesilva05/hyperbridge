@@ -425,6 +425,33 @@ não roda), a thread acorda, e ao desbloquear o pendente é entregue na hora →
 `"sig3 ok\n"`, exit 34 (~462 fatias, `unsupported: []`). +1 teste unitário no
 kernel.
 
+Vigésimo sexto teste (`sigwait_probe_aarch64.elf`): **espera síncrona de
+sinais**. Kernel ganhou `rt_sigtimedwait` (137: set de sinais, `siginfo_t`
+de 128 B, timeout opcional com o deadline compartilhado → expira `-EAGAIN`;
+SIGKILL/SIGSTOP no set → `EINVAL`; pendente existente consome na hora;
+`SigWaitWaiter` por tid lógico servido por `try_wake_sigwait` chamado pelo
+pump quando o sinal chega por `tkill` cross-thread), `rt_sigsuspend` (133:
+troca a máscara, bloqueia; ao interromper, o `try_deliver_pending` entrega
+com a máscara nova ativa e só então restaura a máscara anterior em
+`sig_suspend_old`), `rt_sigqueueinfo`/`rt_tgsigqueueinfo` (138/240: enfileira
+o `siginfo_t` do usuário — `SI_QUEUE` + `si_value` — por (tid, sinal) em
+`sig_queued`, consumido por `sigwaitinfo`/`sigtimedwait` e, para handlers
+`SA_SIGINFO`, escrito em `frame+0x180`). O `sigwait`/`sigwaitinfo`/
+`sigtimedwait`/`sigsuspend` do bionic passam por essas syscalls. O probe
+cobre: `sigtimedwait` com timeout de 25 ms → `-1/EAGAIN` (tempo real ≥ 20 ms);
+`sigtimedwait({SIGUSR1})` bloqueado e acordado por worker que faz
+`tkill(gettid_main, SIGUSR1)` (handler não roda, `si_signo == SIGUSR1`);
+`sigwait({SIGUSR2}, &sig)` → `0` e `sig == SIGUSR2`; `sigsuspend(vazio)` com
+SIGUSR2 bloqueado antes — worker envia SIGUSR2, handler roda e a máscara
+antiga é restaurada; `sigqueue(getpid, SIGUSR1, 42)` + `sigwaitinfo` →
+`si_code == SI_QUEUE` e `si_value == 42`; `sigtimedwait` com `timespec` zero
+consome pendente com `si_value == 7`; SIGKILL no set → `EINVAL` →
+`"sigwait ok\n"`, exit 35 (~508 fatias, `unsupported: []`). +1 teste
+unitário no kernel. **Lição**: no `sigsuspend`, a máscara antiga costuma
+bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
+nova ativa e restaurar a antiga depois (restaurar antes faz o
+`sig_deliver` re-bloquear o sinal).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

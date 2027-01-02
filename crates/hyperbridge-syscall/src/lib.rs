@@ -66,9 +66,13 @@ pub const NR_KILL: u64 = 129;
 pub const NR_TKILL: u64 = 130;
 pub const NR_TGKILL: u64 = 131;
 pub const NR_SIGALTSTACK: u64 = 132;
+pub const NR_RT_SIGSUSPEND: u64 = 133;
 pub const NR_RT_SIGACTION: u64 = 134;
 pub const NR_RT_SIGPROCMASK: u64 = 135;
 pub const NR_RT_SIGPENDING: u64 = 136;
+pub const NR_RT_SIGTIMEDWAIT: u64 = 137;
+pub const NR_RT_SIGQUEUEINFO: u64 = 138;
+pub const NR_RT_TGSIGQUEUEINFO: u64 = 240;
 pub const NR_RT_SIGRETURN: u64 = 139;
 pub const NR_SOCKET: u64 = 198;
 pub const NR_SOCKETPAIR: u64 = 199;
@@ -110,6 +114,7 @@ pub const NR_STATX: u64 = 291;
 // Erros como retorno negativo (x0 = -errno).
 pub const ENOENT: u64 = 2;
 pub const ESRCH: u64 = 3;
+pub const EINTR: u64 = 4;
 pub const EIO: u64 = 5;
 pub const EBADF: u64 = 9;
 pub const EAGAIN: u64 = 11;
@@ -225,6 +230,16 @@ struct PipeState {
     readers: usize,
     read_waiters: Vec<u64>,
     write_waiters: Vec<u64>,
+}
+
+/// Thread bloqueada em `rt_sigtimedwait`: conjunto de sinais, destino do
+/// `siginfo_t` e deadline (ns monotônicos; `None` = infinito).
+#[derive(Debug)]
+struct SigWaitWaiter {
+    logical: u64,
+    set: u64,
+    info_ptr: u64,
+    deadline_ns: Option<u64>,
 }
 
 /// Destino de um `recvmsg` (scatter pelos iovecs + controle no msghdr).
@@ -673,6 +688,13 @@ pub struct MinimalKernel {
     sig_pending: BTreeMap<u64, u64>,
     /// Pilha alternativa de sinal por tid lógico: (ss_sp, ss_size, flags).
     sig_altstacks: BTreeMap<u64, (u64, u64, u32)>,
+    /// Threads bloqueadas em `rt_sigtimedwait`.
+    sigwait_waiters: Vec<SigWaitWaiter>,
+    /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
+    sig_suspend_old: BTreeMap<u64, u64>,
+    /// `siginfo_t` enfileirado por `rt_sigqueueinfo`/`rt_tgsigqueueinfo`:
+    /// (tid lógico, sinal) -> 128 bytes.
+    sig_queued: BTreeMap<(u64, u64), Vec<u8>>,
     /// Pipes anônimos (`pipe2`): id -> estado.
     pipes: BTreeMap<u64, PipeState>,
     next_pipe_id: u64,
@@ -850,6 +872,9 @@ impl MinimalKernel {
             sig_masks: BTreeMap::new(),
             sig_pending: BTreeMap::new(),
             sig_altstacks: BTreeMap::new(),
+            sigwait_waiters: Vec::new(),
+            sig_suspend_old: BTreeMap::new(),
+            sig_queued: BTreeMap::new(),
             pipes: BTreeMap::new(),
             next_pipe_id: 1,
             pending_pipe_ops: BTreeMap::new(),
@@ -3669,7 +3694,8 @@ impl MinimalKernel {
             .values()
             .flat_map(|e| e.waiters.iter())
             .filter_map(|w| w.deadline_ns);
-        futex.chain(poll).chain(epoll).min()
+        let sigwait = self.sigwait_waiters.iter().filter_map(|w| w.deadline_ns);
+        futex.chain(poll).chain(epoll).chain(sigwait).min()
     }
 
     /// Acorda os waiters de futex cujo deadline já venceu: agenda o wake e
@@ -3721,6 +3747,17 @@ impl MinimalKernel {
                 e.waiters = kept;
             }
         }
+        // rt_sigtimedwait vencidos: retorno -EAGAIN.
+        let mut kept = Vec::new();
+        for w in std::mem::take(&mut self.sigwait_waiters) {
+            if matches!(w.deadline_ns, Some(dl) if dl <= now_ns) {
+                self.wake_with_x0(w.logical, -(EAGAIN as i64));
+                count += 1;
+            } else {
+                kept.push(w);
+            }
+        }
+        self.sigwait_waiters = kept;
         count
     }
 
@@ -4077,6 +4114,12 @@ impl MinimalKernel {
         if write_guest(memory, frame_sp, &frame).is_err() {
             return None;
         }
+        if act.flags & 0x4 != 0 {
+            // Handler SA_SIGINFO: entrega o siginfo enfileirado, se houver.
+            if let Some(info) = self.take_queued_siginfo(logical, sig) {
+                let _ = write_guest(memory, frame_sp + 0x180, &info);
+            }
+        }
         // No arm64 LP64 o bionic não preenche sa_restorer: o kernel supre o
         // restorer padrão: mov x8, #139 (__NR_rt_sigreturn) ; svc #0 ; nop.
         let restorer = if act.restorer != 0 {
@@ -4157,12 +4200,241 @@ impl MinimalKernel {
         if ready == 0 {
             return None;
         }
+        // Interrompeu um `rt_sigsuspend`: entrega com a máscara nova ativa e
+        // restaura a máscara anterior em seguida (a antiga costuma bloquear o
+        // sinal que interrompeu).
+        let suspend_old = self.sig_suspend_old.remove(&logical);
         let sig = ready.trailing_zeros() as u64 + 1;
         {
             let e = self.sig_pending.entry(logical).or_insert(0);
             *e &= !(1u64 << (sig - 1));
         }
-        self.sig_deliver(logical, sig, context, memory)
+        let res = self.sig_deliver(logical, sig, context, memory);
+        if let Some(old) = suspend_old {
+            self.sig_masks.insert(logical, old);
+        }
+        res
+    }
+
+    fn take_queued_siginfo(&mut self, logical: u64, sig: u64) -> Option<Vec<u8>> {
+        self.sig_queued.remove(&(logical, sig))
+    }
+
+    /// Preenche `siginfo_t` (128 bytes) no guest: si_signo, si_errno=0,
+    /// si_code e o restante zerado. Se houver siginfo enfileirado por
+    /// rt_sigqueueinfo para (tid, sinal), usa-o integralmente.
+    fn write_siginfo(
+        &mut self,
+        memory: &mut GuestMemory,
+        logical: u64,
+        info_ptr: u64,
+        sig: u64,
+        code: i32,
+    ) -> bool {
+        let mut buf = self.take_queued_siginfo(logical, sig).unwrap_or_else(|| {
+            let mut b = vec![0u8; 128];
+            b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b
+        });
+        if buf.len() < 128 {
+            buf.resize(128, 0);
+        }
+        if info_ptr == 0 {
+            return true;
+        }
+        write_guest(memory, untag(info_ptr), &buf).is_ok()
+    }
+
+    /// Serve um `rt_sigtimedwait` bloqueado da thread se já houver sinal
+    /// pendente dentro do `set`: devolve `Some(sig)` (o driver põe x0 = sig)
+    /// preenchendo o `siginfo_t`, ou `Some(-EFAULT)`; `None` se nada pendente.
+    pub fn try_wake_sigwait(
+        &mut self,
+        thread_id: GuestThreadId,
+        memory: &mut GuestMemory,
+    ) -> Option<i64> {
+        let logical = self.logical_tid(thread_id);
+        let pos = self
+            .sigwait_waiters
+            .iter()
+            .position(|w| w.logical == logical)?;
+        let set = self.sigwait_waiters[pos].set;
+        let info_ptr = self.sigwait_waiters[pos].info_ptr;
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & set;
+        if pend == 0 {
+            return None;
+        }
+        let sig = pend.trailing_zeros() as u64 + 1;
+        {
+            let e = self.sig_pending.entry(logical).or_insert(0);
+            *e &= !(1u64 << (sig - 1));
+        }
+        self.sigwait_waiters.swap_remove(pos);
+        if !self.write_siginfo(memory, logical, info_ptr, sig, 0) {
+            return Some(-(EFAULT as i64));
+        }
+        Some(sig as i64)
+    }
+
+    /// `rt_sigtimedwait(set, info, timeout, sigsetsize)`: espera um sinal do
+    /// conjunto (pendente ou futuro). Timeout expira com `-EAGAIN`.
+    fn rt_sigtimedwait(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (set_ptr, info_ptr, tmo_ptr, sigsetsize) = (a[0], a[1], a[2], a[3]);
+        if sigsetsize != 8 {
+            return err(EINVAL);
+        }
+        if set_ptr == 0 {
+            return err(EFAULT);
+        }
+        let mut sb = [0u8; 8];
+        if read_guest(memory, untag(set_ptr), &mut sb).is_err() {
+            return err(EFAULT);
+        }
+        let set = u64::from_le_bytes(sb);
+        if set & ((1u64 << 8) | (1u64 << 18)) != 0 {
+            return err(EINVAL); // SIGKILL/SIGSTOP não podem ser esperados
+        }
+        let logical = self.logical_tid(thread_id);
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & set;
+        if pend != 0 {
+            let sig = pend.trailing_zeros() as u64 + 1;
+            {
+                let e = self.sig_pending.entry(logical).or_insert(0);
+                *e &= !(1u64 << (sig - 1));
+            }
+            if !self.write_siginfo(memory, logical, info_ptr, sig, 0) {
+                return err(EFAULT);
+            }
+            return ok(sig);
+        }
+        let now = self.now_ns();
+        let deadline_ns = if tmo_ptr == 0 {
+            None
+        } else {
+            let ns = match Self::read_timespec_ns(memory, tmo_ptr) {
+                Ok(ns) => ns,
+                Err(e) => return err(e),
+            };
+            if ns == 0 {
+                return err(EAGAIN);
+            }
+            Some(now.saturating_add(ns))
+        };
+        self.sigwait_waiters.push(SigWaitWaiter {
+            logical,
+            set,
+            info_ptr,
+            deadline_ns,
+        });
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `rt_sigsuspend(mask, sigsetsize)`: troca a máscara e suspende até um
+    /// sinal ser entregue (a máscara anterior é restaurada na entrega).
+    fn rt_sigsuspend(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (set_ptr, sigsetsize) = (a[0], a[1]);
+        if sigsetsize != 8 {
+            return err(EINVAL);
+        }
+        if set_ptr == 0 {
+            return err(EFAULT);
+        }
+        let mut sb = [0u8; 8];
+        if read_guest(memory, untag(set_ptr), &mut sb).is_err() {
+            return err(EFAULT);
+        }
+        let new = u64::from_le_bytes(sb) & !((1u64 << 8) | (1u64 << 18));
+        let logical = self.logical_tid(thread_id);
+        let old = self.sig_masks.get(&logical).copied().unwrap_or(0);
+        self.sig_masks.insert(logical, new);
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0) & !new;
+        if pend != 0 {
+            let sig = pend.trailing_zeros() as u64 + 1;
+            {
+                let e = self.sig_pending.entry(logical).or_insert(0);
+                *e &= !(1u64 << (sig - 1));
+            }
+            // Entrega com a máscara nova ativa; restaura a antiga em seguida
+            // (o handler já roda com a máscara anterior).
+            let delivered = self.sig_deliver(logical, sig, context, memory);
+            self.sig_masks.insert(logical, old);
+            if let Some(s) = delivered {
+                return ok(s);
+            }
+            return err(EINTR);
+        }
+        self.sig_suspend_old.insert(logical, old);
+        SyscallDisposition::Block {
+            token: PendingOpId::from_raw(logical),
+        }
+    }
+
+    /// `rt_sigqueueinfo(pid, sig, info)` / `rt_tgsigqueueinfo(tgid, tid, sig,
+    /// info)`: enfileira um `siginfo_t` (ex.: `SI_QUEUE` + `si_value`) para o
+    /// alvo; entrega pendente/imediata como `kill`/`tkill` (só o próprio pid).
+    #[allow(clippy::too_many_arguments)]
+    fn sigqueueinfo(
+        &mut self,
+        thread_id: GuestThreadId,
+        target_tid: u64,
+        pid_check: Option<u64>,
+        sig: u64,
+        info_ptr: u64,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if sig > 64 {
+            return err(EINVAL);
+        }
+        if let Some(pid) = pid_check {
+            if pid > 0 && pid != self.pid as u64 {
+                return err(ESRCH);
+            }
+        }
+        if sig == 0 {
+            return ok(0);
+        }
+        let logical = self.logical_tid(thread_id);
+        let target = if target_tid == 0 { logical } else { target_tid };
+        if info_ptr != 0 {
+            let mut buf = vec![0u8; 128];
+            if read_guest(memory, untag(info_ptr), &mut buf).is_err() {
+                return err(EFAULT);
+            }
+            self.sig_queued.insert((target, sig), buf);
+        }
+        if target == logical {
+            match self.sig_deliver(logical, sig, context, memory) {
+                Some(s) => ok(s),
+                None => ok(0),
+            }
+        } else {
+            let e = self.sig_pending.entry(target).or_insert(0);
+            *e |= 1u64 << (sig - 1);
+            let real = self
+                .logical_to_real
+                .get(&target)
+                .copied()
+                .unwrap_or_else(|| GuestThreadId::from_raw(target));
+            if !self.wake_requests.contains(&real) {
+                self.wake_requests.push(real);
+            }
+            ok(0)
+        }
     }
 
     /// `tgkill(tgid, tid, sig)`.
@@ -4875,6 +5147,14 @@ impl MinimalKernel {
             NR_GETRUSAGE => self.getrusage(a[1], memory),
             NR_RT_SIGPROCMASK => self.rt_sigprocmask(thread_id, a, context, memory),
             NR_RT_SIGPENDING => self.rt_sigpending(thread_id, a, memory),
+            NR_RT_SIGTIMEDWAIT => self.rt_sigtimedwait(thread_id, a, memory),
+            NR_RT_SIGSUSPEND => self.rt_sigsuspend(thread_id, a, context, memory),
+            NR_RT_SIGQUEUEINFO => {
+                self.sigqueueinfo(thread_id, 0, Some(a[0]), a[1], a[2], context, memory)
+            }
+            NR_RT_TGSIGQUEUEINFO => {
+                self.sigqueueinfo(thread_id, a[1], Some(a[0]), a[2], a[3], context, memory)
+            }
             NR_RT_SIGACTION => self.rt_sigaction(a, memory),
             NR_TGKILL => self.tgkill(thread_id, a, context, memory),
             NR_TKILL => self.tkill(thread_id, a, context, memory),
@@ -6437,5 +6717,106 @@ mod tests {
         let req = SyscallRequest::new(NR_RT_SIGPENDING, [0x1120, 8, 0, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 0);
         assert_eq!(mem.read_u64(0x1120).unwrap(), 1u64 << 11);
+    }
+
+    #[test]
+    fn sigtimedwait_sigsuspend_and_sigqueue_state() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        k.bind_clone(1001, tid(2)); // "outra thread" p/ tkill cross-thread
+        let mut c = ctx();
+        // Handler de SIGUSR1 (10) em 0x4000.
+        mem.write_bytes(0x1020, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1028, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1030, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [10, 0x1020, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // rt_sigtimedwait({SIGUSR1}, info=0x1100, tmo=10ms) -> Block token 1.
+        mem.write_bytes(0x1040, &(1u64 << 9).to_le_bytes()).unwrap();
+        mem.write_bytes(0x1050, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1058, &10_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGTIMEDWAIT, [0x1040, 0x1100, 0x1050, 8, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        // tkill(1, SIGUSR1) da "outra thread" (tid 2, lógica 1001): pendente
+        // na tid 1 + wake; o waiter de sigtimedwait recebe o sinal.
+        let req = SyscallRequest::new(NR_TKILL, [1, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.try_wake_sigwait(tid(1), &mut mem), Some(10));
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 10);
+        assert_eq!(k.try_wake_sigwait(tid(1), &mut mem), None);
+
+        // Timeout de 5 ms sem sinal -> expira com -EAGAIN.
+        mem.write_bytes(0x1048, &(1u64 << 11).to_le_bytes())
+            .unwrap();
+        mem.write_bytes(0x1050, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1058, &5_000_000u64.to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGTIMEDWAIT, [0x1048, 0x1100, 0x1050, 8, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        let dl = k.next_wait_deadline().expect("deadline do sigtimedwait");
+        assert_eq!(k.expire_futex_waits(dl), 1);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(-(EAGAIN as i64)));
+
+        // Bloqueia SIGUSR1 na tid 1; rt_tgsigqueueinfo(self, 1, SIGUSR1, info
+        // com si_value=42 em +24) -> pendente; sigtimedwait com pendente
+        // devolve o siginfo enfileirado.
+        mem.write_bytes(0x1040, &(1u64 << 9).to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0x1040, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        mem.write_bytes(0x1300, &[0u8; 128]).unwrap();
+        mem.write_bytes(0x1300, &10i32.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1308, &(-1i32).to_le_bytes()).unwrap(); // SI_QUEUE
+        mem.write_bytes(0x1318, &42i32.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_TGSIGQUEUEINFO, [1000, 1, 10, 0x1300, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_RT_SIGTIMEDWAIT, [0x1040, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 10);
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 10);
+        assert_eq!(mem.read_u32(0x1108).unwrap() as i32, -1);
+        assert_eq!(mem.read_u32(0x1118).unwrap(), 42);
+
+        // rt_sigsuspend(mask vazio): bloqueia; tkill da outra thread entrega
+        // com a máscara nova e restaura a antiga (SIGUSR1 bloqueado).
+        mem.write_bytes(0x1060, &0u64.to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGSUSPEND, [0x1060, 8, 0, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        let req = SyscallRequest::new(NR_TKILL, [1, 10, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        let mut tctx = ctx();
+        tctx.pc = 0x1234;
+        tctx.sp = 0x80F00;
+        assert_eq!(k.try_deliver_pending(tid(1), &mut tctx, &mut mem), Some(10));
+        assert_eq!(tctx.pc, 0x4000);
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0, 0x1600, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_ne!(mem.read_u64(0x1600).unwrap() & (1u64 << 9), 0);
+        // SIGKILL no set de sigtimedwait -> -EINVAL.
+        mem.write_bytes(0x1048, &(1u64 << 8).to_le_bytes()).unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGTIMEDWAIT, [0x1048, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EINVAL as i64)
+        );
     }
 }
