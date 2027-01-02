@@ -1,30 +1,60 @@
-//! Serviço mínimo de syscalls Linux/Android AArch64 (G1).
+//! Serviço mínimo de syscalls Linux/Android AArch64 (G1/G3 inicial).
 //!
-//! Implementa o subconjunto necessário para o critério de saída do G1
-//! (`write`/`exit` + identidade de processo/thread + `brk`/`uname`/
-//! `getrandom` para não travar binários de teste). A ABI completa
-//! (~150–200 syscalls), fds, VFS e threads reais ficam para G2/G3
-//! (`hb-kernel`). Syscall desconhecida responde `-ENOSYS`, nunca derruba
-//! a thread em silêncio.
+//! G1: `write`/`exit` + identidade de processo/thread + `brk`/`uname`/
+//! `getrandom`. G3 (em andamento): subconjunto de arquivo/memória para o
+//! `linker64` do AOSP — `openat`/`read`/`pread64`/`close`/`lseek`/`fstat`/
+//! `newfstatat`/`readlinkat` sobre um sysroot host (`/system/...`), e
+//! `mmap`/`munmap`/`mprotect` no `GuestMemory`. Syscall desconhecida
+//! responde `-ENOSYS` e fica registrada em `unsupported` — nunca derruba a
+//! thread em silêncio.
 
 #![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 
 use hyperbridge_core::{
     GuestCpuContext, GuestThreadId, HostCallRequest, HostError, SyscallRequest,
 };
 use hyperbridge_dispatcher::{ExitServices, HostCallDisposition, SyscallDisposition};
+use hyperbridge_memory::{GuestMemory, PageProtection, PAGE_SIZE};
 
 /// `svc #1` — HLE de libs de vendor (proposta §3.5). Id 1: `log(ptr, len)`
 /// lê `len` bytes da memória guest e anexa a `MinimalKernel::hle_logs`.
 pub const HLE_HOST_LOG: u32 = 1;
-use hyperbridge_memory::GuestMemory;
 
 // Números da ABI Linux aarch64 (asm-generic/unistd.h).
+pub const NR_DUP: u64 = 23;
+pub const NR_DUP3: u64 = 24;
+pub const NR_FCNTL: u64 = 25;
+pub const NR_IOCTL: u64 = 29;
+pub const NR_FACCESSAT: u64 = 48;
+pub const NR_OPENAT: u64 = 56;
+pub const NR_CLOSE: u64 = 57;
+pub const NR_LSEEK: u64 = 62;
+pub const NR_READ: u64 = 63;
 pub const NR_WRITE: u64 = 64;
+pub const NR_WRITEV: u64 = 66;
+pub const NR_PREAD64: u64 = 67;
+pub const NR_READLINKAT: u64 = 78;
+pub const NR_NEWFSTATAT: u64 = 79;
+pub const NR_FSTAT: u64 = 80;
 pub const NR_EXIT: u64 = 93;
 pub const NR_EXIT_GROUP: u64 = 94;
 pub const NR_SET_TID_ADDRESS: u64 = 96;
+pub const NR_FUTEX: u64 = 98;
+pub const NR_SET_ROBUST_LIST: u64 = 99;
+pub const NR_CLOCK_GETTIME: u64 = 113;
+pub const NR_SCHED_GETSCHEDULER: u64 = 120;
+pub const NR_SIGALTSTACK: u64 = 132;
+pub const NR_RT_SIGACTION: u64 = 134;
+pub const NR_RT_SIGPROCMASK: u64 = 135;
+pub const NR_SOCKET: u64 = 198;
 pub const NR_UNAME: u64 = 160;
+pub const NR_PRCTL: u64 = 167;
+pub const NR_GETTIMEOFDAY: u64 = 169;
 pub const NR_GETPID: u64 = 172;
 pub const NR_GETPPID: u64 = 173;
 pub const NR_GETUID: u64 = 174;
@@ -33,19 +63,44 @@ pub const NR_GETGID: u64 = 176;
 pub const NR_GETEGID: u64 = 177;
 pub const NR_GETTID: u64 = 178;
 pub const NR_BRK: u64 = 214;
+pub const NR_MUNMAP: u64 = 215;
+pub const NR_MMAP: u64 = 222;
+pub const NR_MPROTECT: u64 = 226;
 pub const NR_GETRANDOM: u64 = 278;
+pub const NR_STATX: u64 = 291;
 
 // Erros como retorno negativo (x0 = -errno).
-pub const EFAULT: u64 = 14;
+pub const ENOENT: u64 = 2;
+pub const EIO: u64 = 5;
 pub const EBADF: u64 = 9;
+pub const ENOMEM: u64 = 12;
+pub const EACCES: u64 = 13;
+pub const EFAULT: u64 = 14;
+pub const EINVAL: u64 = 22;
+pub const ENOTTY: u64 = 25;
 pub const ENOSYS: u64 = 38;
 
+const AT_FDCWD: u64 = (-100i64) as u64;
 const MAX_IO_BYTES: usize = 1 << 20;
+const MAX_PATH: usize = 512;
 const UTS_FIELD_LEN: usize = 65;
 const UTS_ENTRIES: [&str; 6] = ["Linux", "hyperbridge", "5.10.0", "#1", "aarch64", "(none)"];
 const BRK_LIMIT: u64 = 0x7000_0000;
+/// Faixa de endereços que o `mmap` usa (abaixo do espaço de 1 GiB da page
+/// table do `DynarmicExecutor`).
+const MMAP_START: u64 = 0x2000_0000;
+const MMAP_LIMIT: u64 = 0x4000_0000;
+const STAT_SIZE: usize = 128;
+const PAGE_MASK: u64 = PAGE_SIZE - 1;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct OpenFile {
+    file: File,
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+#[derive(Debug)]
 pub struct MinimalKernel {
     pub pid: i32,
     /// Saída capturada de `write(1, ...)`.
@@ -60,7 +115,15 @@ pub struct MinimalKernel {
     pub hle_logs: Vec<Vec<u8>>,
     /// Ids de host call (`svc #1`) não implementados.
     pub unsupported_host_calls: Vec<u32>,
+    /// Log opcional de syscalls (número + args) p/ depuração de bring-up.
+    pub call_log: Vec<(u64, [u64; 6])>,
+    /// Quando `true`, registra cada syscall em `call_log`.
+    pub trace_calls: bool,
     rng_state: u64,
+    sysroot: Option<PathBuf>,
+    files: BTreeMap<u64, OpenFile>,
+    next_fd: u64,
+    mmap_next: u64,
 }
 
 impl Default for MinimalKernel {
@@ -81,6 +144,37 @@ fn ok(value: u64) -> SyscallDisposition {
     }
 }
 
+fn read_c_string(memory: &GuestMemory, addr: u64, max: usize) -> Option<String> {
+    let mut out = Vec::new();
+    for i in 0..max as u64 {
+        let mut b = [0u8; 1];
+        memory.read_bytes(addr.checked_add(i)?, &mut b).ok()?;
+        if b[0] == 0 {
+            break;
+        }
+        out.push(b[0]);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn fill_stat(meta: &std::fs::Metadata, out: &mut [u8; STAT_SIZE]) {
+    out.fill(0);
+    let is_dir = meta.is_dir();
+    let mode: u32 = if is_dir { 0o040755 } else { 0o100755 };
+    let size = meta.len() as i64;
+    let blocks = (size + 511) / 512;
+    const MTIME: i64 = 1_700_000_000;
+    out[8..16].copy_from_slice(&1u64.to_le_bytes()); // st_ino
+    out[16..20].copy_from_slice(&mode.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
+    out[48..56].copy_from_slice(&size.to_le_bytes());
+    out[56..60].copy_from_slice(&(PAGE_SIZE as i32).to_le_bytes()); // st_blksize
+    out[64..72].copy_from_slice(&blocks.to_le_bytes());
+    out[72..80].copy_from_slice(&MTIME.to_le_bytes()); // st_atime
+    out[88..96].copy_from_slice(&MTIME.to_le_bytes()); // st_mtime
+    out[104..112].copy_from_slice(&MTIME.to_le_bytes()); // st_ctime
+}
+
 impl MinimalKernel {
     pub fn new() -> Self {
         Self {
@@ -91,7 +185,82 @@ impl MinimalKernel {
             unsupported: Vec::new(),
             hle_logs: Vec::new(),
             unsupported_host_calls: Vec::new(),
+            call_log: Vec::new(),
+            trace_calls: false,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            sysroot: None,
+            files: BTreeMap::new(),
+            next_fd: 3,
+            mmap_next: MMAP_START,
+        }
+    }
+
+    /// Define o diretório host que representa `/` para `openat`/`fstat`/
+    /// `readlinkat` (ex.: `<...>/aosp-30/sysroot`).
+    pub fn with_sysroot(mut self, root: impl Into<PathBuf>) -> Self {
+        self.sysroot = Some(root.into());
+        self
+    }
+
+    /// Resolve um caminho guest absoluto (ou relativo a um fd de diretório
+    /// aberto) dentro do sysroot. Rejeita `..` e barras invertidas.
+    fn resolve_guest_path(&self, dirfd: u64, path: &str) -> Option<PathBuf> {
+        let root = self.sysroot.as_ref()?;
+        let rel: &str = if let Some(stripped) = path.strip_prefix('/') {
+            stripped
+        } else if dirfd == AT_FDCWD {
+            return None;
+        } else {
+            // Suporte simples: fd aberto aponta p/ arquivo/diretório real.
+            let of = self.files.get(&dirfd)?;
+            let mut base = of.path.clone();
+            if base.is_file() {
+                base.pop();
+            }
+            let mut out = base;
+            for comp in path.split('/') {
+                if comp.is_empty() || comp == "." {
+                    continue;
+                }
+                if comp == ".." || comp.contains('\\') {
+                    return None;
+                }
+                out.push(comp);
+            }
+            return Some(out);
+        };
+        let mut out = root.clone();
+        for comp in rel.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." || comp.contains('\\') {
+                return None;
+            }
+            out.push(comp);
+        }
+        Some(out)
+    }
+
+    fn write_bytes(&mut self, fd: u64, data: &[u8]) -> SyscallDisposition {
+        match fd {
+            1 => {
+                self.stdout.extend_from_slice(data);
+                ok(data.len() as u64)
+            }
+            2 => {
+                self.stderr.extend_from_slice(data);
+                ok(data.len() as u64)
+            }
+            other => {
+                let Some(of) = self.files.get_mut(&other) else {
+                    return err(EBADF);
+                };
+                match Write::write(&mut of.file, data) {
+                    Ok(n) => ok(n as u64),
+                    Err(_) => err(EIO),
+                }
+            }
         }
     }
 
@@ -99,7 +268,7 @@ impl MinimalKernel {
         if count == 0 {
             return ok(0);
         }
-        if fd != 1 && fd != 2 {
+        if fd != 1 && fd != 2 && !self.files.contains_key(&fd) {
             return err(EBADF);
         }
         let len = count.min(MAX_IO_BYTES as u64) as usize;
@@ -107,12 +276,37 @@ impl MinimalKernel {
         if memory.read_bytes(buf, &mut data).is_err() {
             return err(EFAULT);
         }
-        if fd == 1 {
-            self.stdout.extend_from_slice(&data);
-        } else {
-            self.stderr.extend_from_slice(&data);
+        self.write_bytes(fd, &data)
+    }
+
+    fn writev(
+        &mut self,
+        fd: u64,
+        iov: u64,
+        iovcnt: u64,
+        memory: &GuestMemory,
+    ) -> SyscallDisposition {
+        let cnt = iovcnt.min(64) as usize;
+        let mut data = Vec::new();
+        for i in 0..cnt {
+            let base = iov + (i * 16) as u64;
+            let Some(iov_base) = memory.read_u64(base).ok() else {
+                return err(EFAULT);
+            };
+            let Some(iov_len) = memory.read_u64(base + 8).ok() else {
+                return err(EFAULT);
+            };
+            let take = (iov_len as usize).min(MAX_IO_BYTES.saturating_sub(data.len()));
+            if take == 0 {
+                continue;
+            }
+            let start = data.len();
+            data.resize(start + take, 0);
+            if memory.read_bytes(iov_base, &mut data[start..]).is_err() {
+                return err(EFAULT);
+            }
         }
-        ok(len as u64)
+        self.write_bytes(fd, &data)
     }
 
     fn uname(&self, addr: u64, memory: &mut GuestMemory) -> SyscallDisposition {
@@ -153,6 +347,453 @@ impl MinimalKernel {
         ok(self.brk)
     }
 
+    fn openat(
+        &mut self,
+        dirfd: u64,
+        pathname: u64,
+        flags: u64,
+        memory: &GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let accmode = flags & 3; // 0=RDONLY, 1=WRONLY, 2=RDWR
+        let is_path = flags & 0o10000000 != 0; // O_PATH
+        let create = flags & 0o100 != 0;
+        // Dispositivo nulo: o linker abre /dev/null (ou o alias selinux) O_RDWR.
+        if path == "/dev/null" || path == "/sys/fs/selinux/null" {
+            let dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(dev) else {
+                return err(ENOENT);
+            };
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(
+                fd,
+                OpenFile {
+                    file,
+                    path: PathBuf::from(&path),
+                },
+            );
+            return ok(fd);
+        }
+        let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
+            return err(ENOENT);
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(accmode == 0 || accmode == 2 || is_path);
+        if accmode == 1 || accmode == 2 {
+            opts.write(true);
+        }
+        if create {
+            opts.write(true).create(true);
+        }
+        let file = match opts.open(&host_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return match e.kind() {
+                    std::io::ErrorKind::NotFound => err(ENOENT),
+                    std::io::ErrorKind::PermissionDenied => err(EACCES),
+                    _ => err(EIO),
+                }
+            }
+        };
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.files.insert(
+            fd,
+            OpenFile {
+                file,
+                path: host_path,
+            },
+        );
+        ok(fd)
+    }
+
+    fn fcntl(&mut self, fd: u64, cmd: u64, arg: u64) -> SyscallDisposition {
+        let is_open = fd <= 2 || self.files.contains_key(&fd);
+        if !is_open {
+            return err(EBADF);
+        }
+        match cmd {
+            0 | 1030 => {
+                // F_DUPFD / F_DUPFD_CLOEXEC
+                let new_fd = self.next_fd.max(arg);
+                if let Some(of) = self.files.get(&fd) {
+                    let (Ok(clone), path) = (of.file.try_clone(), of.path.clone()) else {
+                        return err(EIO);
+                    };
+                    self.files.insert(new_fd, OpenFile { file: clone, path });
+                }
+                self.next_fd = new_fd + 1;
+                ok(new_fd)
+            }
+            1 => ok(0), // F_GETFD
+            2 => ok(0), // F_SETFD
+            3 => {
+                // F_GETFL: std fds em O_RDWR; arquivos abertos como O_RDONLY
+                if fd <= 2 && !self.files.contains_key(&fd) {
+                    ok(2)
+                } else {
+                    ok(0)
+                }
+            }
+            4 => ok(0), // F_SETFL
+            _ => ok(0),
+        }
+    }
+
+    fn dup3(&mut self, oldfd: u64, newfd: u64, _flags: u64) -> SyscallDisposition {
+        if oldfd == newfd {
+            return err(EINVAL);
+        }
+        if let Some(of) = self.files.get(&oldfd) {
+            let (Ok(clone), path) = (of.file.try_clone(), of.path.clone()) else {
+                return err(EIO);
+            };
+            self.files.insert(newfd, OpenFile { file: clone, path });
+            return ok(newfd);
+        }
+        if oldfd <= 2 {
+            // std fd não-file (console): só aceita o número como "aberto"
+            return ok(newfd);
+        }
+        err(EBADF)
+    }
+
+    fn close(&mut self, fd: u64) -> SyscallDisposition {
+        match self.files.remove(&fd) {
+            Some(_) => ok(0),
+            None => {
+                if fd <= 2 {
+                    ok(0)
+                } else {
+                    err(EBADF)
+                }
+            }
+        }
+    }
+
+    fn read_common(
+        &mut self,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        offset: Option<u64>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let len = count.min(MAX_IO_BYTES as u64) as usize;
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        if let Some(off) = offset {
+            if of.file.seek(SeekFrom::Start(off)).is_err() {
+                return err(EINVAL);
+            }
+        }
+        let mut data = vec![0u8; len];
+        let n = match of.file.read(&mut data) {
+            Ok(n) => n,
+            Err(_) => return err(EINVAL),
+        };
+        if n > 0 && memory.write_bytes(buf, &data[..n]).is_err() {
+            return err(EFAULT);
+        }
+        ok(n as u64)
+    }
+
+    fn lseek(&mut self, fd: u64, offset: u64, whence: u64) -> SyscallDisposition {
+        let Some(of) = self.files.get_mut(&fd) else {
+            return err(EBADF);
+        };
+        let pos = match whence {
+            0 => offset as i64, // SEEK_SET
+            1 => {
+                let cur = match of.file.stream_position() {
+                    Ok(p) => p as i64,
+                    Err(_) => return err(EINVAL),
+                };
+                cur + offset as i64
+            }
+            2 => {
+                let end = match of.file.seek(SeekFrom::End(0)) {
+                    Ok(p) => p as i64,
+                    Err(_) => return err(EINVAL),
+                };
+                end + offset as i64
+            }
+            _ => return err(EINVAL),
+        };
+        if pos < 0 || of.file.seek(SeekFrom::Start(pos as u64)).is_err() {
+            return err(EINVAL);
+        }
+        ok(pos as u64)
+    }
+
+    fn fstat(&self, fd: u64, statbuf: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let Some(of) = self.files.get(&fd) else {
+            return err(EBADF);
+        };
+        let Ok(meta) = of.file.metadata() else {
+            return err(EBADF);
+        };
+        let mut out = [0u8; STAT_SIZE];
+        fill_stat(&meta, &mut out);
+        if memory.write_bytes(statbuf, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn newfstatat(
+        &self,
+        dirfd: u64,
+        pathname: u64,
+        statbuf: u64,
+        flags: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        // /proc sintético: /proc/self/exe -> linker64 do sysroot; /proc/self/fd/N -> arquivo do fd.
+        let meta = if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
+            let Some(root) = &self.sysroot else {
+                return err(ENOENT);
+            };
+            std::fs::metadata(root.join("system").join("bin").join("linker64"))
+        } else if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
+            match rest.parse::<u64>().ok().and_then(|fd| self.files.get(&fd)) {
+                Some(of) => of.file.metadata(),
+                None => return err(ENOENT),
+            }
+        } else {
+            let Some(host_path) = self.resolve_guest_path(dirfd, &path) else {
+                return err(ENOENT);
+            };
+            if flags & 0x100 != 0 {
+                // AT_SYMLINK_NOFOLLOW: sysroot host não tem symlinks.
+                std::fs::symlink_metadata(&host_path)
+            } else {
+                std::fs::metadata(&host_path)
+            }
+        };
+        let Ok(meta) = meta else {
+            return err(ENOENT);
+        };
+        let mut out = [0u8; STAT_SIZE];
+        fill_stat(&meta, &mut out);
+        if memory.write_bytes(statbuf, &out).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    fn readlinkat(
+        &self,
+        dirfd: u64,
+        pathname: u64,
+        buf: u64,
+        bufsiz: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        let target: Option<String> = match path.as_str() {
+            "/proc/self/exe" => Some("/system/bin/linker64".to_string()),
+            _ => {
+                if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
+                    rest.parse::<u64>()
+                        .ok()
+                        .and_then(|fd| self.files.get(&fd))
+                        .map(|of| "/".to_string() + &of.path.to_string_lossy().replace('\\', "/"))
+                } else {
+                    // Host não tem symlink; devolve EINVAL se existir, ENOENT se não.
+                    let host = self.resolve_guest_path(dirfd, &path);
+                    match host {
+                        Some(p) if p.exists() => return err(EINVAL),
+                        _ => None,
+                    }
+                }
+            }
+        };
+        let Some(target) = target else {
+            return err(ENOENT);
+        };
+        let bytes = target.as_bytes();
+        let n = bytes.len().min(bufsiz as usize);
+        if memory.write_bytes(buf, &bytes[..n]).is_err() {
+            return err(EFAULT);
+        }
+        ok(n as u64)
+    }
+
+    fn faccessat(&self, dirfd: u64, pathname: u64, memory: &GuestMemory) -> SyscallDisposition {
+        let Some(path) = read_c_string(memory, pathname, MAX_PATH) else {
+            return err(EFAULT);
+        };
+        match self.resolve_guest_path(dirfd, &path) {
+            Some(p) if p.exists() => ok(0),
+            _ => err(ENOENT),
+        }
+    }
+
+    fn mmap(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (addr, len, prot, flags, fd, offset) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+        if len == 0 || len > (1 << 30) {
+            return err(EINVAL);
+        }
+        let len = (len + PAGE_MASK) & !PAGE_MASK;
+        let protection = PageProtection::new(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+        let map_fixed = flags & 0x10 != 0;
+        let anon = flags & 0x20 != 0;
+        let target = if map_fixed {
+            let base = addr & !PAGE_MASK;
+            if base == 0 {
+                return err(EINVAL);
+            }
+            base
+        } else {
+            let base = self.mmap_next;
+            let Some(next) = base.checked_add(len) else {
+                return err(ENOMEM);
+            };
+            if next > MMAP_LIMIT {
+                return err(ENOMEM);
+            }
+            self.mmap_next = next;
+            base
+        };
+        if target < 0x1_0000 || target.checked_add(len).is_none_or(|e| e > MMAP_LIMIT) {
+            return err(ENOMEM);
+        }
+        // MAP_FIXED substitui páginas existentes no intervalo.
+        let mut page = target;
+        while page < target + len {
+            if memory.is_mapped(page) {
+                let _ = memory.unmap(page, PAGE_SIZE);
+            }
+            page += PAGE_SIZE;
+        }
+        if !anon && fd as i64 >= 0 {
+            let Some(of) = self.files.get_mut(&fd) else {
+                return err(EBADF);
+            };
+            if of.file.seek(SeekFrom::Start(offset)).is_err() {
+                return err(EINVAL);
+            }
+            if let Err(e) = memory.map_zeroed(target, len, protection) {
+                return match e {
+                    hyperbridge_memory::MemoryError::AlreadyMapped { .. } => err(ENOMEM),
+                    _ => err(EINVAL),
+                };
+            }
+            if protection != PageProtection::ALL {
+                let _ = memory.protect(target, len, PageProtection::ALL);
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut done = 0usize;
+            let total = len as usize;
+            while done < total {
+                let want = (total - done).min(buf.len());
+                match of.file.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if memory.write_bytes(target + done as u64, &buf[..n]).is_err() {
+                            break;
+                        }
+                        done += n;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = memory.protect(target, len, protection);
+            return ok(target);
+        }
+        if let Err(e) = memory.map_zeroed(target, len, protection) {
+            return match e {
+                hyperbridge_memory::MemoryError::AlreadyMapped { .. } => err(ENOMEM),
+                _ => err(EINVAL),
+            };
+        }
+        ok(target)
+    }
+
+    fn munmap(&mut self, addr: u64, len: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        if addr & PAGE_MASK != 0 || len == 0 {
+            return err(EINVAL);
+        }
+        let len = (len + PAGE_MASK) & !PAGE_MASK;
+        let first = addr & !PAGE_MASK;
+        let mut page = first;
+        while page < first + len {
+            if memory.is_mapped(page) {
+                let _ = memory.unmap(page, PAGE_SIZE);
+            }
+            page += PAGE_SIZE;
+        }
+        ok(0)
+    }
+
+    fn mprotect(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        if addr & PAGE_MASK != 0 {
+            return err(EINVAL);
+        }
+        if len == 0 {
+            return ok(0);
+        }
+        let len = (len + PAGE_MASK) & !PAGE_MASK;
+        let protection = PageProtection::new(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0);
+        // Aplica em subintervalos mapeados (buracos são ignorados).
+        let mut cursor = addr;
+        while cursor < addr + len {
+            if memory.protection(cursor).is_some() {
+                let run_start = cursor;
+                while cursor < addr + len && memory.protection(cursor).is_some() {
+                    cursor += PAGE_SIZE;
+                }
+                if memory
+                    .protect(run_start, cursor - run_start, protection)
+                    .is_err()
+                {
+                    return err(ENOMEM);
+                }
+            } else {
+                cursor += PAGE_SIZE;
+            }
+        }
+        ok(0)
+    }
+
+    fn prctl(&self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        match a[0] {
+            15 => ok(0), // PR_SET_NAME
+            16 => {
+                let mut name = [0u8; 16];
+                name[..9].copy_from_slice(b"linker64\0");
+                if memory.write_bytes(a[1], &name).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            _ => ok(0),
+        }
+    }
+
+    fn rt_sigprocmask(&self, oldset: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        if oldset != 0 && memory.write_bytes(oldset, &[0u8; 8]).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
     fn handle(
         &mut self,
         thread_id: GuestThreadId,
@@ -160,8 +801,72 @@ impl MinimalKernel {
         memory: &mut GuestMemory,
     ) -> SyscallDisposition {
         let a = request.args;
+        if self.trace_calls {
+            self.call_log.push((request.number, a));
+        }
         match request.number {
             NR_WRITE => self.write(a[0], a[1], a[2], memory),
+            NR_WRITEV => self.writev(a[0], a[1], a[2], memory),
+            NR_READ => self.read_common(a[0], a[1], a[2], None, memory),
+            NR_PREAD64 => self.read_common(a[0], a[1], a[2], Some(a[3]), memory),
+            NR_OPENAT => self.openat(a[0], a[1], a[2], memory),
+            NR_CLOSE => self.close(a[0]),
+            NR_FCNTL => self.fcntl(a[0], a[1], a[2]),
+            NR_DUP3 => self.dup3(a[0], a[1], a[2]),
+            NR_DUP => {
+                let n = self.next_fd;
+                match self.dup3(a[0], n, 0) {
+                    SyscallDisposition::Complete { return_value } if return_value == n => {
+                        self.next_fd += 1;
+                        ok(n)
+                    }
+                    other => other,
+                }
+            }
+            NR_LSEEK => self.lseek(a[0], a[1], a[2]),
+            NR_FSTAT => self.fstat(a[0], a[1], memory),
+            NR_NEWFSTATAT => self.newfstatat(a[0], a[1], a[2], a[3], memory),
+            NR_READLINKAT => self.readlinkat(a[0], a[1], a[2], a[3], memory),
+            NR_FACCESSAT => self.faccessat(a[0], a[1], memory),
+            NR_MMAP => self.mmap(a, memory),
+            NR_MUNMAP => self.munmap(a[0], a[1], memory),
+            NR_MPROTECT => self.mprotect(a[0], a[1], a[2], memory),
+            NR_PRCTL => self.prctl(a, memory),
+            NR_RT_SIGPROCMASK => self.rt_sigprocmask(a[2], memory),
+            NR_RT_SIGACTION => {
+                // oldact (a[2]) = struct kernel_sigaction de 32 bytes; devolve "SIG_DFL".
+                if a[2] != 0 && memory.write_bytes(a[2], &[0u8; 32]).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            NR_SIGALTSTACK => {
+                // ss_sp(0), ss_flags(8), ss_size(16) — devolve "desabilitado".
+                if a[1] != 0 && memory.write_bytes(a[1], &[0u8; 24]).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            NR_SCHED_GETSCHEDULER => ok(0), // SCHED_OTHER
+            NR_SOCKET => err(EACCES),       // sem netd/logd no G3 inicial
+            NR_SET_ROBUST_LIST => ok(0),
+            NR_CLOCK_GETTIME => {
+                let out = [0u8; 16];
+                if memory.write_bytes(a[1], &out).is_err() {
+                    return err(EFAULT);
+                }
+                ok(0)
+            }
+            NR_GETTIMEOFDAY => {
+                let out = [0u8; 16];
+                if memory.write_bytes(a[0], &out).is_err() {
+                    return err(EFAULT);
+                }
+                if a[1] != 0 {
+                    let _ = memory.write_bytes(a[1], &[0u8; 8]);
+                }
+                ok(0)
+            }
             NR_EXIT | NR_EXIT_GROUP => SyscallDisposition::Exit { code: a[0] as i32 },
             NR_GETPID => ok(self.pid as u64),
             NR_GETPPID => ok(1),
@@ -171,8 +876,10 @@ impl MinimalKernel {
             NR_UNAME => self.uname(a[0], memory),
             NR_GETRANDOM => self.getrandom(a[0], a[1], memory),
             NR_BRK => self.brk(a[0]),
-            other => {
-                self.unsupported.push(other);
+            NR_FUTEX => err(ENOSYS),
+            NR_IOCTL => err(ENOTTY),
+            _ => {
+                self.unsupported.push(request.number);
                 err(ENOSYS)
             }
         }
@@ -430,5 +1137,141 @@ mod tests {
         };
         assert_eq!(decode_return(return_value), -(ENOSYS as i64));
         assert_eq!(k.unsupported, vec![999]);
+    }
+
+    fn temp_sysroot(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("hb-vfs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("system/bin")).unwrap();
+        std::fs::write(root.join("system/bin/linker64"), b"ELF-LINKER-DATA").unwrap();
+        root
+    }
+
+    #[test]
+    fn vfs_openat_read_pread_fstat_readlink_and_errors() {
+        let root = temp_sysroot("vfs");
+        let mut mem = GuestMemory::new();
+        mem.map_zeroed(0x1000, 0x3000, PageProtection::ALL).unwrap();
+        let mut k = MinimalKernel::new().with_sysroot(&root);
+        let mut c = ctx();
+        mem.write_bytes(0x1000, b"/system/bin/linker64\0").unwrap();
+
+        // openat O_RDONLY
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(fd, 3);
+
+        // read 4 bytes
+        let req = SyscallRequest::new(NR_READ, [fd, 0x2000, 4, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 4);
+        let mut buf = [0u8; 4];
+        mem.read_bytes(0x2000, &mut buf).unwrap();
+        assert_eq!(&buf, b"ELF-");
+
+        // pread64 em offset 4 ("LINKER")
+        let req = SyscallRequest::new(NR_PREAD64, [fd, 0x2100, 6, 4, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        let mut buf6 = [0u8; 6];
+        mem.read_bytes(0x2100, &mut buf6).unwrap();
+        assert_eq!(&buf6, b"LINKER");
+
+        // fstat: tamanho em 0x2200+48, modo regular em +16
+        let req = SyscallRequest::new(NR_FSTAT, [fd, 0x2200, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let mut stat = [0u8; STAT_SIZE];
+        mem.read_bytes(0x2200, &mut stat).unwrap();
+        let size = i64::from_le_bytes(stat[48..56].try_into().unwrap());
+        let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+        assert_eq!(size, 15);
+        assert_eq!(mode & 0o170000, 0o100000);
+
+        // readlinkat /proc/self/exe
+        mem.write_bytes(0x2300, b"/proc/self/exe\0").unwrap();
+        let req = SyscallRequest::new(NR_READLINKAT, [AT_FDCWD, 0x2300, 0x2400, 64, 0, 0]);
+        let n = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as usize;
+        let mut link = vec![0u8; n];
+        mem.read_bytes(0x2400, &mut link).unwrap();
+        assert_eq!(&link, b"/system/bin/linker64");
+
+        // caminho inexistente e traversal -> -ENOENT
+        mem.write_bytes(0x2500, b"/system/bin/nope\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x2500, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOENT as i64)
+        );
+        mem.write_bytes(0x2600, b"/../escape\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x2600, 0, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(ENOENT as i64)
+        );
+
+        // close e close duplicado
+        assert_eq!(
+            ret(k
+                .syscall(
+                    tid(1),
+                    SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]),
+                    &mut c,
+                    &mut mem
+                )
+                .unwrap()),
+            0
+        );
+        assert_eq!(
+            ret(k
+                .syscall(
+                    tid(1),
+                    SyscallRequest::new(NR_CLOSE, [fd, 0, 0, 0, 0, 0]),
+                    &mut c,
+                    &mut mem
+                )
+                .unwrap()),
+            -(EBADF as i64)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mmap_anon_file_backed_mprotect_and_munmap() {
+        let root = temp_sysroot("mmap");
+        std::fs::write(root.join("system/data.bin"), b"ABCDEFGH").unwrap();
+        let mut mem = GuestMemory::new();
+        mem.map_zeroed(0x1000, 0x1000, PageProtection::ALL).unwrap();
+        let mut k = MinimalKernel::new().with_sysroot(&root);
+        let mut c = ctx();
+
+        // anon RW: mmap(NULL, 0x2000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        let req = SyscallRequest::new(NR_MMAP, [0, 0x2000, 3, 0x22, (-1i64) as u64, 0]);
+        let addr = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        assert_eq!(addr, MMAP_START);
+        assert_eq!(mem.protection(addr), Some(PageProtection::READ_WRITE));
+        mem.write_bytes(addr, b"hi").unwrap();
+
+        // mprotect R-- no primeiro página
+        let req = SyscallRequest::new(NR_MPROTECT, [addr, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.protection(addr), Some(PageProtection::READ));
+        assert!(mem.write_bytes(addr, b"x").is_err());
+
+        // munmap 0x2000
+        let req = SyscallRequest::new(NR_MUNMAP, [addr, 0x2000, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert!(!mem.is_mapped(addr));
+
+        // file-backed: open /system/data.bin -> mmap 8 bytes PROT_READ MAP_PRIVATE
+        mem.write_bytes(0x1000, b"/system/data.bin\0").unwrap();
+        let req = SyscallRequest::new(NR_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let req = SyscallRequest::new(NR_MMAP, [0, 8, 1, 0x02, fd, 0]);
+        let mapped = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()) as u64;
+        let mut got = [0u8; 8];
+        mem.read_bytes(mapped, &mut got).unwrap();
+        assert_eq!(&got, b"ABCDEFGH");
+        assert_eq!(mem.protection(mapped), Some(PageProtection::READ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

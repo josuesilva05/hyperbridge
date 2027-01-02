@@ -10,7 +10,7 @@
 
 pub mod loader;
 
-pub use loader::{load_static, LoadError};
+pub use loader::{load_at, load_static, LoadError};
 
 use std::fmt;
 

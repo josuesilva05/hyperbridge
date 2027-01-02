@@ -76,11 +76,44 @@ recurso além do v8.0 é `CRC32` (obrigatório no v8.0, HWCAP_CRC32). HWCAP
 honesto do baseline: `CRC32` (demais bits 0) até aparecer algum `.so` real
 do workload usando extensões.
 
-## 5. Próximos passos do G3
-1. Carregar `linker64` no Dynarmic (ELF DYN/PIE, entry `0x4cd40`) com um
-   sysroot virtual `/system/...` apontando para a pasta extraída; o `PT_INTERP`
-   de um binário dinâmico NDK é `/system/bin/linker64`.
-2. Primeiras syscalls que o linker usa (ler o syscall log com o scanner de
-   tracing): `openat/read/fstat/mmap/mprotect/close/...`.
+## 5. Sonda G3 — `linker64` real no Dynarmic (em andamento)
+
+Teste-sonda: `crates/hyperbridge-runtime/tests/g3_linker_probe.rs` (pulado se
+`HB_AOSP_SYSROOT` não estiver definido). Carrega `linker64` em bias
+`0x3000_0000`, o fixture dinâmico `tests/fixtures/dyn_probe_aarch64.elf`
+(`PT_INTERP=/system/bin/linker64`, `DT_NEEDED=libc.so`, `_start`: `exit(7)`)
+em `0x1000_0000`, monta pilha estilo Linux em `0x3FFF_1F00` (argc/argv/envp e
+**auxv logo após o envp**, que é como o bionic o localiza; `AT_BASE=LINKER_BIAS`
+— com `AT_BASE=0` o bionic assume "linker rodando sozinho" e não faz a
+self-relocation).
+
+```powershell
+$env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
+$env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"
+$env:HB_AOSP_SYSROOT="$env:LOCALAPPDATA\hyperbridge\aosp-30\sysroot"
+cargo test -p hyperbridge-runtime --features dynarmic --test g3_linker_probe -- --nocapture
+```
+
+O que já funciona (sonda chega a ~81 fatias de `svc`, sem `unsupported`):
+- self-relocation do linker e resolução dos **ifuncs** (`IRELATIVE`/`.rela.iplt`,
+  inclusive `strlen` via GOT);
+- `getpid`, `mmap` anônimo/file-backed, `mprotect`, `munmap`, `openat` (sysroot
+  + `/dev/null`), `read`/`pread64`/`write`/`writev`, `close`, `lseek`, `fstat`/
+  `newfstatat`, `readlinkat`/`fstat` sintéticos para `/proc/self/exe` e
+  `/proc/self/fd/N`, `fcntl` (`GETFL`/`GETFD`/`F_SETFD`/dup), `dup3`, `prctl`,
+  `rt_sigaction`/`rt_sigprocmask`/`sigaltstack`, `clock_gettime`/`gettimeofday`,
+  `sched_getscheduler`, `faccessat`;
+- `GuestMemory` ganhou contador de geração: o `DynarmicExecutor` reconstrói a
+  page table quando `mmap`/`mprotect`/`unmap` mudam o mapa durante a execução.
+
+Ponto atual de falha: após carregar config/namespace (`(default)`) e mapear a
+primeira lib, há um salto para `pc=0` (`InterpreterFallback` em 0) — em
+investigação. A sonda ainda não chega ao `_start` do probe.
+
+## 6. Próximos passos do G3
+1. Investigar o salto para `pc=0` após a criação do namespace (provável ponteiro
+   de função de `soinfo`/constructor não inicializado no nosso setup de auxv).
+2. Completar o carregamento de `libc.so` (leitura de `ld.config`, relocação,
+   `.init_array`) até o `_start` do `dyn_probe_aarch64.elf` rodar e sair 7.
 3. `/proc/self/maps` dinâmico e `DT_NEEDED` recursivo (`libc.so`, `libm.so`,
-   `libdl.so`).
+   `libdl.so`); `futex` real para `pthread`.

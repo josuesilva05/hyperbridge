@@ -84,17 +84,30 @@ fn protection_of(flags: u32) -> PageProtection {
     PageProtection::new(flags & PF_R != 0, flags & PF_W != 0, flags & PF_X != 0)
 }
 
-/// Carrega o ELF de `data` em `memory` e devolve o endereço de entrada.
-///
-/// Em caso de erro no meio, páginas já mapeadas permanecem mapeadas
-/// (o chamador descarta a `GuestMemory` inteira em caso de falha de load,
-/// que é o modelo do spike G1).
+/// Carrega o ELF de `data` em `memory` (load bias 0 = endereços do arquivo)
+/// e devolve o endereço de entrada.
 pub fn load_static(memory: &mut GuestMemory, data: &[u8]) -> Result<u64, LoadError> {
+    load_at(memory, data, 0)
+}
+
+/// Carrega o ELF de `data` com um *load bias* (base para PIE/DYN: cada
+/// `p_vaddr` vira `bias + p_vaddr`) e devolve a entrada efetiva.
+/// `bias` deve ser múltiplo de página; 0 equivale a `load_static`.
+pub fn load_at(memory: &mut GuestMemory, data: &[u8], bias: u64) -> Result<u64, LoadError> {
     let elf = ElfInfo::parse(data)?;
-    load_parsed(memory, data, &elf)
+    load_parsed_at(memory, data, &elf, bias)
 }
 
 pub fn load_parsed(memory: &mut GuestMemory, data: &[u8], elf: &ElfInfo) -> Result<u64, LoadError> {
+    load_parsed_at(memory, data, elf, 0)
+}
+
+pub fn load_parsed_at(
+    memory: &mut GuestMemory,
+    data: &[u8],
+    elf: &ElfInfo,
+    bias: u64,
+) -> Result<u64, LoadError> {
     struct Segment {
         vaddr: u64,
         offset: u64,
@@ -126,8 +139,15 @@ pub fn load_parsed(memory: &mut GuestMemory, data: &[u8], elf: &ElfInfo) -> Resu
                 filesz: seg.filesz,
             });
         }
+        let vaddr = bias
+            .checked_add(seg.vaddr)
+            .ok_or(LoadError::InvalidSegment {
+                vaddr: seg.vaddr,
+                filesz: seg.filesz,
+                memsz: seg.memsz,
+            })?;
         segments.push(Segment {
-            vaddr: seg.vaddr,
+            vaddr,
             offset: seg.offset,
             filesz: seg.filesz,
             memsz: seg.memsz,
@@ -179,7 +199,12 @@ pub fn load_parsed(memory: &mut GuestMemory, data: &[u8], elf: &ElfInfo) -> Resu
         memory.protect(first, len, protection_of(seg.flags))?;
     }
 
-    Ok(elf.entry)
+    bias.checked_add(elf.entry)
+        .ok_or(LoadError::InvalidSegment {
+            vaddr: elf.entry,
+            filesz: 0,
+            memsz: 0,
+        })
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
     uint32_t last_svc = 0;
     uint32_t fallback_count = 0;
     uint64_t exception_pc = 0;
+    uint64_t fallback_pc = 0;
 
     // Acesso ao buffer fora dos callbacks (testes/spike preenchem código).
     uint8_t* ptr(uint64_t vaddr) { return mem + vaddr; }
@@ -130,8 +131,8 @@ struct GuestCallbacks final : Dynarmic::A64::UserCallbacks {
         return true;
     }
     void InterpreterFallback(Dynarmic::A64::VAddr pc, size_t num_instructions) override {
-        (void)pc;
         (void)num_instructions;
+        fallback_pc = pc;
         ++fallback_count;
         if (jit) jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
     }
@@ -260,5 +261,6 @@ void hb_jit_invalidate_range(HbJit* hb, uint64_t addr, size_t len) {
 uint32_t hb_jit_last_svc(const HbJit* jit) { return jit->callbacks.last_svc; }
 uint32_t hb_jit_fallback_count(const HbJit* jit) { return jit->callbacks.fallback_count; }
 uint64_t hb_jit_exception_pc(const HbJit* jit) { return jit->callbacks.exception_pc; }
+uint64_t hb_jit_fallback_pc(const HbJit* jit) { return jit->callbacks.fallback_pc; }
 
 } // extern "C"

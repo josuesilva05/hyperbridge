@@ -68,6 +68,7 @@ extern "C" {
     fn hb_jit_run(jit: *mut c_void, ticks: u64) -> u32;
     fn hb_jit_last_svc(jit: *const c_void) -> u32;
     fn hb_jit_exception_pc(jit: *const c_void) -> u64;
+    fn hb_jit_fallback_pc(jit: *const c_void) -> u64;
 }
 
 fn to_hb(ctx: &GuestCpuContext) -> HbGuestContext {
@@ -131,6 +132,7 @@ impl Drop for DynarmicMonitor {
 pub struct DynarmicExecutor<'m> {
     jit: *mut c_void,
     page_table: Vec<usize>,
+    generation: u64,
     _monitor: PhantomData<Option<&'m DynarmicMonitor>>,
 }
 
@@ -141,9 +143,10 @@ impl<'m> DynarmicExecutor<'m> {
     /// das páginas host; entradas nulas/misalinhadas caem nos callbacks
     /// da bridge, que consultam a mesma page table.
     ///
-    /// O ponteiro de cada página é capturado na criação: `unmap` +
-    /// `map_zeroed` no mesmo endereço com o executor vivo exige recriá-lo
-    /// (limitação do spike G1; o mapa é estático após o load).
+    /// `map_zeroed`/`unmap`/`protect` no `GuestMemory` incrementam a
+    /// geração; `run_slice` reconstrói a page table quando ela muda
+    /// (ex.: `mmap` do guest). Remapear o mesmo endereço troca o
+    /// ponteiro da página — a reconstrução cobre isso também.
     pub fn new(
         memory: &GuestMemory,
         monitor: Option<&'m DynarmicMonitor>,
@@ -153,6 +156,7 @@ impl<'m> DynarmicExecutor<'m> {
         }
         let mut page_table = vec![0usize; PAGE_TABLE_ENTRIES * 2];
         fill_page_table(memory, &mut page_table);
+        let generation = memory.generation();
         let monitor_ptr = monitor.map_or(std::ptr::null_mut(), |m| m.ptr);
         let jit = unsafe {
             hb_jit_create(
@@ -170,6 +174,7 @@ impl<'m> DynarmicExecutor<'m> {
         Ok(Self {
             jit,
             page_table,
+            generation,
             _monitor: PhantomData,
         })
     }
@@ -223,11 +228,16 @@ impl CpuExecutor for DynarmicExecutor<'_> {
     fn run_slice(
         &mut self,
         execution: &mut GuestExecution,
-        _memory: &mut GuestMemory,
+        memory: &mut GuestMemory,
         slice: TimeSlice,
     ) -> Result<ExitReason, CpuError> {
         if slice.ticks == 0 {
             return Err(CpuError::InvalidTimeSlice);
+        }
+        if memory.generation() != self.generation {
+            self.page_table.fill(0);
+            fill_page_table(memory, &mut self.page_table);
+            self.generation = memory.generation();
         }
         let hb_ctx = to_hb(&execution.context);
         unsafe { hb_jit_load_context(self.jit, &hb_ctx) };
@@ -265,9 +275,10 @@ impl CpuExecutor for DynarmicExecutor<'_> {
                 }),
             }
         } else if halt & HALT_USER2 != 0 {
+            let pc = unsafe { hb_jit_fallback_pc(self.jit) };
             ExitReason::GuestException(GuestException::Unhandled {
-                pc: saved_ctx.pc,
-                message: "dynarmic InterpreterFallback (opcode não traduzido)".to_string(),
+                pc,
+                message: format!("dynarmic InterpreterFallback (opcode não traduzido) em {pc:#x}"),
             })
         } else if halt & HALT_USER3 != 0 {
             let pc = unsafe { hb_jit_exception_pc(self.jit) };
@@ -296,6 +307,28 @@ mod tests {
             mem.write_u32(*addr, *word).unwrap();
         }
         mem
+    }
+
+    #[test]
+    fn page_table_is_rebuilt_when_memory_mapping_changes() {
+        // ldr x4,[x5] ; svc #0 — x5=0x3000 só é mapeado DEPOIS de criar o executor.
+        let mut mem = setup_memory(&[(0x1000, 0xF940_00A4), (0x1004, 0xD400_0001)]);
+        let mut ctx = GuestCpuContext::with_pc(0x1000);
+        ctx.set_x(4, 0);
+        ctx.set_x(5, 0x3000);
+        ctx.set_x(8, 1);
+        let mut exec = DynarmicExecutor::new(&mem, None).unwrap();
+        let mut execution = GuestExecution::new(GuestThreadId::from_raw(1), ctx);
+
+        mem.map_zeroed(0x3000, 4096, PageProtection::READ_WRITE)
+            .unwrap();
+        mem.write_u64(0x3000, 1234).unwrap();
+        let reason = exec
+            .run_slice(&mut execution, &mut mem, TimeSlice::new(1000))
+            .unwrap();
+        assert!(matches!(reason, ExitReason::Syscall(_)));
+        assert_eq!(execution.context.x(4), 1234);
+        assert_eq!(execution.context.pc, 0x1008);
     }
 
     #[test]

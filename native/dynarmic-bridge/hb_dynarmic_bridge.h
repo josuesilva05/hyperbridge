@@ -61,6 +61,7 @@ void hb_jit_invalidate_range(HbJit* jit, uint64_t addr, size_t len);
 uint32_t hb_jit_last_svc(const HbJit* jit);       // imm do último SVC (0 se nenhum)
 uint32_t hb_jit_fallback_count(const HbJit* jit); // nº de InterpreterFallback
 uint64_t hb_jit_exception_pc(const HbJit* jit);   // último ExceptionRaised (0 se nenhum)
+uint64_t hb_jit_fallback_pc(const HbJit* jit);    // PC do último InterpreterFallback (0 se nenhum)
 
 #ifdef __cplusplus
 }

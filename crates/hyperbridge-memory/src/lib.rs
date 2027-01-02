@@ -101,11 +101,20 @@ impl Page {
 #[derive(Debug, Default)]
 pub struct GuestMemory {
     pages: BTreeMap<u64, Page>,
+    generation: u64,
 }
 
 impl GuestMemory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Contador incrementado a cada mudança de mapa/permissões
+    /// (`map_zeroed`, `unmap`, `protect`). Consumidores que derivam
+    /// estruturas do mapa (ex.: page table do JIT) usam para saber
+    /// quando reconstruir. `write_bytes` não altera a geração.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn validate_region(addr: u64, size: u64) -> Result<u64, MemoryError> {
@@ -144,6 +153,7 @@ impl GuestMemory {
             self.pages.insert(cursor, Page::zeroed(protection));
             cursor += PAGE_SIZE;
         }
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -154,6 +164,7 @@ impl GuestMemory {
         for key in keys {
             self.pages.remove(&key);
         }
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -175,6 +186,7 @@ impl GuestMemory {
         for (_, page) in self.pages.range_mut(addr..end) {
             page.protection = protection;
         }
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
