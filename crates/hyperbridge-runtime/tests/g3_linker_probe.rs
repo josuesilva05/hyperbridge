@@ -18,7 +18,7 @@ use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
 use hyperbridge_dispatcher::DispatchOutcome;
 use hyperbridge_memory::PageProtection;
 use hyperbridge_runtime::Runtime;
-use hyperbridge_syscall::{MinimalKernel, SigDelivery};
+use hyperbridge_syscall::{AndroidLog, MinimalKernel, SigDelivery};
 
 const MAIN_BIAS: u64 = 0x1000_0000;
 /// Bias do linker64: precisa ser != 0 porque AT_BASE==0 faz o bionic interpretar
@@ -56,6 +56,8 @@ struct ProbeOutput {
     unsupported: Vec<u64>,
     tid: GuestThreadId,
     exit_code: Option<i32>,
+    log_raw: Vec<Vec<u8>>,
+    logs: Vec<AndroidLog>,
 }
 
 fn sysroot_from_env() -> Option<PathBuf> {
@@ -402,6 +404,8 @@ fn run_dynamic_probe(root: &Path, probe: &[u8]) -> ProbeOutput {
         unsupported: kernel.unsupported,
         tid,
         exit_code,
+        log_raw: kernel.android_log_raw.clone(),
+        logs: kernel.android_logs.clone(),
     }
 }
 
@@ -1566,6 +1570,75 @@ fn proc4_probe_child_execve_dynamic_and_per_process_mm_arenas() {
         "syscalls não implementadas: {:?}",
         out.unsupported
     );
+}
+
+#[test]
+fn log_probe_liblog_captures_android_log_messages() {
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // liblog.so real: dlopen + __android_log_write/__android_log_print/
+    // __android_log_buf_write → socket AF_UNIX dgram conectado ao logd
+    // virtual do kernel (/dev/socket/logdw).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/log_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?} logs={}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        out.log_raw.len()
+    );
+    for (i, m) in out.log_raw.iter().enumerate() {
+        let hex: String = m.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("log[{i}] len={} hex={hex}", m.len());
+    }
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 44
+        }),
+        "log probe deveria sair com 44 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"log ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+    assert_eq!(out.log_raw.len(), 3, "três chamadas de log → 3 datagramas");
+    assert_eq!(out.logs.len(), 3, "mensagens parseadas: {:?}", out.logs);
+    assert_eq!(
+        out.logs[0],
+        AndroidLog {
+            id: 0,
+            priority: 4,
+            pid: 1000,
+            sec: out.logs[0].sec,
+            nsec: out.logs[0].nsec,
+            tag: "hbtag".to_string(),
+            message: "hello log".to_string(),
+        }
+    );
+    assert_eq!(out.logs[1].tag, "hbtag");
+    assert_eq!(out.logs[1].priority, 5);
+    assert_eq!(out.logs[1].message, "value=42");
+    assert_eq!(out.logs[2].id, 3);
+    assert_eq!(out.logs[2].priority, 6);
+    assert_eq!(out.logs[2].tag, "hbbuf");
+    assert_eq!(out.logs[2].message, "system msg");
+    assert!(out.logs[0].sec >= 1_700_000_000);
+    assert!(out
+        .log_raw
+        .iter()
+        .any(|m| contains(m, b"hbtag") && contains(m, b"hello log")));
 }
 
 #[test]

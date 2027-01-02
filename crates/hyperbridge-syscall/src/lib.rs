@@ -380,6 +380,9 @@ struct SocketState {
     inet_bound: Option<(u32, u16)>,
     /// Peer AF_INET conectado (UDP: destino do connect; TCP: extremo aceito).
     inet_peer: Option<(u32, u16)>,
+    /// Conectado ao `logd` virtual (`/dev/socket/logdw`): escritas viram
+    /// registros em `android_log_raw`.
+    logd: bool,
 }
 
 /// Processo filho criado por `clone` fork-like: pai (pid lógico).
@@ -756,6 +759,49 @@ impl Default for ProcMm {
     }
 }
 
+/// Mensagem de log Android capturada do `logd` virtual (`/dev/socket/logdw`).
+/// Layout do datagrama (API 30, little-endian): `id u8`, `pid u16`,
+/// `sec u32`, `nsec u32`, `priority u8`, `tag NUL`, `mensagem NUL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidLog {
+    pub id: u8,
+    pub priority: u8,
+    pub pid: u16,
+    pub sec: u32,
+    pub nsec: u32,
+    pub tag: String,
+    pub message: String,
+}
+
+fn parse_android_log(data: &[u8]) -> Option<AndroidLog> {
+    if data.len() < 12 {
+        return None;
+    }
+    let id = data[0];
+    let pid = u16::from_le_bytes([data[1], data[2]]);
+    let sec = u32::from_le_bytes(data[3..7].try_into().unwrap());
+    let nsec = u32::from_le_bytes(data[7..11].try_into().unwrap());
+    let priority = data[11];
+    let rest = &data[12..];
+    let tag_end = rest.iter().position(|&c| c == 0)?;
+    let tag = String::from_utf8_lossy(&rest[..tag_end]).into_owned();
+    let msg_bytes = &rest[tag_end + 1..];
+    let msg_end = msg_bytes
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(msg_bytes.len());
+    let message = String::from_utf8_lossy(&msg_bytes[..msg_end]).into_owned();
+    Some(AndroidLog {
+        id,
+        priority,
+        pid,
+        sec,
+        nsec,
+        tag,
+        message,
+    })
+}
+
 #[derive(Debug)]
 pub struct MinimalKernel {
     pub pid: i32,
@@ -820,6 +866,10 @@ pub struct MinimalKernel {
     fork_snapshots: BTreeMap<u64, GuestMemory>,
     /// Escritas adiadas por tid logico (destino em outro processo).
     pending_writes: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
+    /// Datagramas crus enviados ao `logd` virtual (`/dev/socket/logdw`).
+    pub android_log_raw: Vec<Vec<u8>>,
+    /// Mensagens de log Android parseadas do `logd` virtual.
+    pub android_logs: Vec<AndroidLog>,
     /// Primeiro sinal fatal entregue (tid lógico, sinal) — diagnóstico.
     terminated_by_signal: Option<(u64, u64)>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
@@ -1208,6 +1258,8 @@ impl MinimalKernel {
             wait_waiters: Vec::new(),
             fork_snapshots: BTreeMap::new(),
             pending_writes: BTreeMap::new(),
+            android_log_raw: Vec::new(),
+            android_logs: Vec::new(),
             terminated_by_signal: None,
             sig_suspend_old: BTreeMap::new(),
             sig_pending_info: BTreeMap::new(),
@@ -2623,6 +2675,7 @@ impl MinimalKernel {
                 inet,
                 inet_bound: None,
                 inet_peer: None,
+                logd: false,
             },
         );
         let fd = self.next_fd;
@@ -2794,6 +2847,7 @@ impl MinimalKernel {
             inet: false,
             inet_bound: None,
             inet_peer: None,
+            logd: false,
         };
         self.sockets.insert(sa, mk(p_ba, p_ab));
         self.sockets.insert(sb, mk(p_ab, p_ba));
@@ -3204,6 +3258,7 @@ impl MinimalKernel {
                 inet: true,
                 inet_bound: Some(listener_addr),
                 inet_peer: Some(client_addr),
+                logd: false,
             },
         );
         if let Some(st) = self.sockets.get_mut(&id) {
@@ -3243,6 +3298,15 @@ impl MinimalKernel {
             Ok(None) => return err(EINVAL),
             Err(e) => return err(e),
         };
+        // logd virtual: aceita datagramas de log em /dev/socket/logdw.
+        if datagram && Self::is_logd_path(&key) {
+            let Some(st) = self.sockets.get_mut(&id) else {
+                return err(EBADF);
+            };
+            st.logd = true;
+            st.bound_path = Some(key);
+            return ok(0);
+        }
         let Some(&target_id) = self.unix_bindings.get(&key) else {
             return err(ENOENT);
         };
@@ -3316,6 +3380,7 @@ impl MinimalKernel {
                 inet: false,
                 inet_bound: None,
                 inet_peer: None,
+                logd: false,
             },
         );
         {
@@ -3529,6 +3594,11 @@ impl MinimalKernel {
         let Some(st) = self.sockets.get(&id) else {
             return err(EBADF);
         };
+        if datagram && st.logd {
+            let n = data.len() as u64;
+            self.record_android_log(data);
+            return ok(n);
+        }
         let (tx, write_closed) = (st.tx_pipe, st.write_closed);
         if write_closed {
             return err(EPIPE);
@@ -3644,6 +3714,19 @@ impl MinimalKernel {
         ok(data.len() as u64)
     }
 
+    /// Caminhos do `logd` virtual (socket de datagramas de log do Android).
+    fn is_logd_path(key: &str) -> bool {
+        key == "/dev/socket/logdw" || key == "/dev/socket/logd"
+    }
+
+    /// Registra um datagrama enviado ao `logd` virtual (cru + parseado).
+    fn record_android_log(&mut self, data: Vec<u8>) {
+        if let Some(log) = parse_android_log(&data) {
+            self.android_logs.push(log);
+        }
+        self.android_log_raw.push(data);
+    }
+
     /// Entrega um datagrama ao socket dgram vinculado a `key`.
     fn dgram_send_key(
         &mut self,
@@ -3658,6 +3741,10 @@ impl MinimalKernel {
         }
         if data.len() + 4 > PIPE_CAP {
             return err(EMSGSIZE);
+        }
+        if Self::is_logd_path(key) {
+            self.record_android_log(data.to_vec());
+            return ok(data.len() as u64);
         }
         let Some(&tid) = self.unix_bindings.get(key) else {
             return err(ENOENT);
@@ -9041,6 +9128,58 @@ mod tests {
         assert_eq!(&sb[4..8], &0x7F00_0001u32.to_be_bytes());
         let sport2 = u16::from_be_bytes([sb[2], sb[3]]);
         assert!(sport2 >= 49152 && sport2 != uport);
+    }
+
+    #[test]
+    fn logd_virtual_captures_android_log_datagrams() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC, 0) -> fd.
+        let req = SyscallRequest::new(NR_SOCKET, [1, 2 | 0x80000, 0, 0, 0, 0]);
+        let fd = ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap());
+        assert!(fd >= 3);
+        // sockaddr_un "/dev/socket/logdw" em 0x1200.
+        let path = b"/dev/socket/logdw";
+        mem.write_bytes(0x1200, &1u16.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1202, path).unwrap();
+        mem.write_bytes(0x1202 + path.len() as u64, &[0]).unwrap();
+        let req = SyscallRequest::new(
+            NR_CONNECT,
+            [fd as u64, 0x1200, (2 + path.len() + 1) as u64, 0, 0, 0],
+        );
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        // write() no socket conectado: datagrama de log (cabeçalho + tag + msg).
+        let mut msg = vec![
+            0u8, 0xe8, 0x03, 0x11, 0x22, 0x33, 0x44, 0x55, 0x0a, 0x00, 0x00, 0x05,
+        ];
+        msg.extend_from_slice(b"hbtag\0hello\0");
+        mem.write_bytes(0x1300, &msg).unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [fd as u64, 0x1300, msg.len() as u64, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            msg.len() as i64
+        );
+        assert_eq!(k.android_log_raw.len(), 1);
+        assert_eq!(k.android_logs.len(), 1);
+        let log = &k.android_logs[0];
+        assert_eq!(log.id, 0);
+        assert_eq!(log.priority, 5);
+        assert_eq!(log.pid, 1000);
+        assert_eq!(log.sec, 0x4433_2211);
+        assert_eq!(log.nsec, 0x0000_0a55);
+        assert_eq!(log.tag, "hbtag");
+        assert_eq!(log.message, "hello");
+        // sendto explícito para /dev/socket/logdw também captura.
+        mem.write_bytes(0x1400, &msg).unwrap();
+        let req = SyscallRequest::new(
+            NR_SENDTO,
+            [fd as u64, 0x1400, msg.len() as u64, 0, 0x1200, 20],
+        );
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            msg.len() as i64
+        );
+        assert_eq!(k.android_logs.len(), 2);
     }
 
     #[test]

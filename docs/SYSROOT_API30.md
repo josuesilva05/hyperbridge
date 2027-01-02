@@ -634,6 +634,21 @@ pelo exec colidiria com a página já mapeada e falharia), preenche/confere
 43 (~710 fatias, `unsupported: []`; +1 teste unitário no kernel e +1 na
 memória).
 
+Trigésimo quinto teste (`log_probe_aarch64.elf`): **`liblog.so` real +
+`logd` virtual**. O kernel ganhou o endpoint `/dev/socket/logdw` (AF_UNIX
+`SOCK_DGRAM`): `connect`/`sendto` para esse caminho enfileiram o datagrama em
+`MinimalKernel::android_log_raw` e o parseiam em `android_logs`
+(`AndroidLog { id, priority, pid, sec, nsec, tag, message }`; layout do
+datagrama na API 30, little-endian: `id u8`, `pid u16`, `sec u32`, `nsec u32`,
+`priority u8`, `tag NUL`, `mensagem NUL`). A sonda faz `dlopen("liblog.so")`
+e chama `__android_log_write`, `__android_log_print` (formatação `printf` do
+liblog) e `__android_log_buf_write` (buffer SYSTEM=3); o teste confere
+`"log ok\n"`, exit 44 (~403 fatias, `unsupported: []`) e as três mensagens
+parseadas (`hbtag`/`hello log`, `hbtag`/`value=42`, `hbbuf`/`system msg` com
+buffer 3 e prioridades 4/5/6) e `+1 teste unitário` no kernel. As chamadas
+`__system_property_*` do liblog continuam vindo de um `/dev/__properties__`
+indisponível (libc degrada para defaults sem erro).
+
 **Lição (cache do JIT após exec/mmap)**: o `DynarmicExecutor` refrescava só a
 *page table* quando `GuestMemory::generation()` mudava, mas as traduções já
 compiladas no cache do Dynarmic continuam válidas por endereço — após um
