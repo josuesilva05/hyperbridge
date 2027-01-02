@@ -114,6 +114,15 @@ que o driver da sonda transforma em `spawn_thread` + `bind_clone` p/
 `take_wake_requests()` → `Scheduler::wake`); `CLONE_CHILD_CLEARTID` zera o
 endereço e acorda o futex no `exit(93)` do filho.
 
+Quinto teste (`elf_test_aarch64.elf`, o "hb-elf-test" inicial): C freestanding
+dinâmico (sem headers, declarações mínimas) que exercita **TLS initial-exec**
+(`__thread` com `-ftls-model=initial-exec`; bionic exige `PT_TLS` alinhado a
+≥ 64 — variável com `aligned(64)`), ponteiro global para função da libc
+(relocação de dados + PLT), `malloc`/`free`, `dlopen` de biblioteca inexistente
+→ `dlerror()` não nulo, `dlopen("libz.so")` + `dlsym("zlibVersion")`,
+`dl_iterate_phdr` (conta módulos e acha `libc.so`). Saída:
+`"OK\n1.2.11\nelf-test ok\n"`, exit 0 (~411 fatias, `unsupported: []`).
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

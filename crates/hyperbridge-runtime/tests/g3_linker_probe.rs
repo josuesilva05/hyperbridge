@@ -344,6 +344,46 @@ fn linker64_loads_pthread_probe_with_clone_and_futex() {
 }
 
 #[test]
+fn elf_test_fixture_exercises_tls_phdr_and_dlopen() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // "hb-elf-test": TLS initial-exec (__thread), ponteiro global p/ função da
+    // libc (reloc de dados), malloc/free, dlopen de erro + dlerror, dlopen
+    // libz + dlsym, dl_iterate_phdr. Saída esperada:
+    //   "OK\n<zlibVersion>\nelf-test ok\n"; exit(0).
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/elf_test_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    eprintln!(
+        "slices={} exit={:?} stdout={stdout:?}",
+        out.slices, out.exit_code
+    );
+
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 0
+        }),
+        "elf-test deveria sair com 0 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        stdout
+    );
+    assert!(stdout.starts_with("OK\n"), "saída inesperada: {stdout:?}");
+    assert!(
+        stdout.contains("elf-test ok\n"),
+        "faltou a linha final 'elf-test ok': {stdout:?}"
+    );
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
