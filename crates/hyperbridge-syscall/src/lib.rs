@@ -68,6 +68,12 @@ pub const NR_RT_SIGACTION: u64 = 134;
 pub const NR_RT_SIGPROCMASK: u64 = 135;
 pub const NR_RT_SIGRETURN: u64 = 139;
 pub const NR_SOCKET: u64 = 198;
+pub const NR_SOCKETPAIR: u64 = 199;
+pub const NR_SENDTO: u64 = 206;
+pub const NR_RECVFROM: u64 = 207;
+pub const NR_SETSOCKOPT: u64 = 208;
+pub const NR_GETSOCKOPT: u64 = 209;
+pub const NR_SHUTDOWN: u64 = 210;
 pub const NR_UNAME: u64 = 160;
 pub const NR_PRCTL: u64 = 167;
 pub const NR_GETTIMEOFDAY: u64 = 169;
@@ -100,6 +106,9 @@ pub const ENOTDIR: u64 = 20;
 pub const EINVAL: u64 = 22;
 pub const ENOTTY: u64 = 25;
 pub const ENOSYS: u64 = 38;
+pub const ENOTSOCK: u64 = 88;
+pub const EMSGSIZE: u64 = 90;
+pub const EAFNOSUPPORT: u64 = 97;
 pub const EPIPE: u64 = 32;
 pub const ETIMEDOUT: u64 = 110;
 
@@ -169,8 +178,17 @@ struct PipeState {
 /// Operação de pipe bloqueada, por tid lógico.
 #[derive(Debug)]
 enum PendingPipeOp {
-    Read { buf: u64, count: usize },
-    Write { remaining: Vec<u8>, done: usize },
+    Read {
+        buf: u64,
+        count: usize,
+        /// Leitura de datagrama (socket SOCK_DGRAM): buffer tem frames
+        /// `[len u32][payload]`.
+        framed: bool,
+    },
+    Write {
+        remaining: Vec<u8>,
+        done: usize,
+    },
 }
 
 /// Estado de um eventfd (`eventfd2`).
@@ -214,6 +232,18 @@ struct EpollWaiter {
     deadline_ns: Option<u64>,
 }
 
+/// Endpoint de socket AF_UNIX (`socketpair`): o rx é um pipe interno em que
+/// o outro lado escreve; o tx é um pipe interno em que nós escrevemos.
+#[derive(Debug)]
+struct SocketState {
+    rx_pipe: u64,
+    tx_pipe: u64,
+    datagram: bool,
+    refs: usize,
+    read_closed: bool,
+    write_closed: bool,
+}
+
 /// Espera registrada no futex: tid lógico, deadline monotônico (ns) e bitset.
 #[derive(Debug, Clone, Copy)]
 struct FutexWaiter {
@@ -247,6 +277,10 @@ enum FileData {
     },
     /// Instância de epoll (`epoll_create1`): id no kernel.
     Epoll {
+        id: u64,
+    },
+    /// Endpoint de socket AF_UNIX (`socketpair`): id no kernel.
+    Socket {
         id: u64,
     },
 }
@@ -309,6 +343,14 @@ impl OpenFile {
         }
     }
 
+    fn socket(id: u64, status_flags: u64) -> Self {
+        Self {
+            data: FileData::Socket { id },
+            path: PathBuf::from("socket:[unix]"),
+            status_flags,
+        }
+    }
+
     /// Lê até `out.len()` bytes (de `offset` se dado; senão da posição atual).
     fn read_into(&mut self, offset: Option<u64>, out: &mut [u8]) -> std::io::Result<usize> {
         match &mut self.data {
@@ -337,9 +379,13 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipe"),
-            ),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pipe",
+            )),
         }
     }
 
@@ -359,9 +405,13 @@ impl OpenFile {
                 std::io::ErrorKind::InvalidInput,
                 "is a directory",
             )),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipe"),
-            ),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pipe",
+            )),
         }
     }
 
@@ -370,7 +420,10 @@ impl OpenFile {
             FileData::Host(f) => f.stream_position(),
             FileData::Mem { pos, .. } => Ok(*pos),
             FileData::Dir { pos, .. } => Ok(*pos as u64),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Ok(0),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. } => Ok(0),
         }
     }
 
@@ -379,7 +432,10 @@ impl OpenFile {
             FileData::Host(f) => f.seek(SeekFrom::End(0)),
             FileData::Mem { data, .. } => Ok(data.len() as u64),
             FileData::Dir { entries, .. } => Ok(entries.len() as u64),
-            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Ok(0),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. } => Ok(0),
         }
     }
 
@@ -394,9 +450,13 @@ impl OpenFile {
                 *p = (pos as usize).min(entries.len());
                 Ok(pos)
             }
-            FileData::Pipe { .. } | FileData::Eventfd { .. } | FileData::Epoll { .. } => Err(
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ESPIPE"),
-            ),
+            FileData::Pipe { .. }
+            | FileData::Eventfd { .. }
+            | FileData::Epoll { .. }
+            | FileData::Socket { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ESPIPE",
+            )),
         }
     }
 
@@ -417,6 +477,7 @@ impl OpenFile {
             },
             FileData::Eventfd { id } => FileData::Eventfd { id: *id },
             FileData::Epoll { id } => FileData::Epoll { id: *id },
+            FileData::Socket { id } => FileData::Socket { id: *id },
         };
         Ok(OpenFile {
             data,
@@ -452,6 +513,12 @@ impl OpenFile {
                 fill_stat_raw(0, false, out);
                 // S_IFREG | 0600 (anon_inode)
                 out[16..20].copy_from_slice(&0o100600u32.to_le_bytes());
+                true
+            }
+            FileData::Socket { .. } => {
+                fill_stat_raw(0, false, out);
+                // S_IFSOCK | 0600
+                out[16..20].copy_from_slice(&0o140600u32.to_le_bytes());
                 true
             }
         }
@@ -529,6 +596,9 @@ pub struct MinimalKernel {
     /// Instâncias de epoll: id -> estado.
     epolls: BTreeMap<u64, EpollState>,
     next_epoll_id: u64,
+    /// Endpoints de socket AF_UNIX: id -> estado.
+    sockets: BTreeMap<u64, SocketState>,
+    next_socket_id: u64,
     /// Início do relógio monotônico do kernel (tempo real do host).
     start: std::time::Instant,
     /// Avanço virtual do relógio (nanosleep/clock_nanosleep não dormem de
@@ -685,6 +755,8 @@ impl MinimalKernel {
             poll_waiters: Vec::new(),
             epolls: BTreeMap::new(),
             next_epoll_id: 1,
+            sockets: BTreeMap::new(),
+            next_socket_id: 1,
             start: std::time::Instant::now(),
             virtual_offset_ns: 0,
         }
@@ -785,6 +857,9 @@ impl MinimalKernel {
             Some(FileData::Eventfd { .. }) => {
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
             }
+            Some(FileData::Socket { .. }) => {
+                return self.socket_write(thread_id, fd, data, memory);
+            }
             _ => {}
         }
         self.write_bytes(fd, &data)
@@ -825,6 +900,9 @@ impl MinimalKernel {
             Some(FileData::Eventfd { .. }) => {
                 let count = data.len() as u64;
                 return self.eventfd_write(thread_id, fd, &data, count, memory);
+            }
+            Some(FileData::Socket { .. }) => {
+                return self.socket_write(thread_id, fd, data, memory);
             }
             _ => {}
         }
@@ -1050,6 +1128,7 @@ impl MinimalKernel {
                     FileData::Epoll { id } => {
                         self.epolls.remove(&id);
                     }
+                    FileData::Socket { id } => self.socket_close(id),
                     _ => {}
                 }
                 // Fechar um fd o remove dos interesses de qualquer epoll.
@@ -1113,8 +1192,14 @@ impl MinimalKernel {
         self.pending_x0.insert(logical, value);
     }
 
-    /// `dup`/`F_DUPFD` de uma ponta de pipe incrementa a contagem de pontas.
+    /// `dup`/`F_DUPFD` incrementa a contagem de pontas de pipe/socket.
     fn note_dup(&mut self, of: &OpenFile) {
+        if let FileData::Socket { id } = of.data {
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.refs += 1;
+            }
+            return;
+        }
         if let FileData::Pipe { pipe_id, write } = of.data {
             if let Some(p) = self.pipes.get_mut(&pipe_id) {
                 if write {
@@ -1127,9 +1212,10 @@ impl MinimalKernel {
     }
 
     /// Atende waiters de leitura enquanto houver dados (ou EOF: writers == 0).
+    /// Para leituras `framed` (datagramas), cada frame é `[len u32][payload]`.
     fn pipe_serve_readers(&mut self, pipe_id: u64, memory: &mut GuestMemory) {
         loop {
-            let Some(p) = self.pipes.get_mut(&pipe_id) else {
+            let Some(p) = self.pipes.get(&pipe_id) else {
                 return;
             };
             if p.read_waiters.is_empty() {
@@ -1138,25 +1224,60 @@ impl MinimalKernel {
             if p.buf.is_empty() && p.writers > 0 {
                 return;
             }
-            let logical = p.read_waiters.remove(0);
-            let Some(PendingPipeOp::Read { buf, count }) = self.pending_pipe_ops.remove(&logical)
+            let logical = match self.pipes.get_mut(&pipe_id) {
+                Some(p) => p.read_waiters.remove(0),
+                None => return,
+            };
+            let Some(PendingPipeOp::Read { buf, count, framed }) =
+                self.pending_pipe_ops.remove(&logical)
             else {
                 continue;
             };
             let Some(p) = self.pipes.get_mut(&pipe_id) else {
                 return;
             };
-            let n = count.min(p.buf.len());
-            let mut tmp = vec![0u8; n];
-            for (i, b) in p.buf.drain(..n).enumerate() {
-                tmp[i] = b;
+            if framed && p.buf.len() < 4 && p.writers > 0 {
+                // Frame ainda incompleto: devolve o waiter para a frente.
+                p.read_waiters.insert(0, logical);
+                self.pending_pipe_ops
+                    .insert(logical, PendingPipeOp::Read { buf, count, framed });
+                return;
             }
+            let (tmp, n) = Self::pipe_take_data(p, count, framed);
             let rv = if n > 0 && write_guest(memory, buf, &tmp).is_err() {
                 -(EFAULT as i64)
             } else {
                 n as i64
             };
             self.wake_with_x0(logical, rv);
+        }
+    }
+
+    /// Retira dados do buffer de um pipe: modo stream (até `count` bytes) ou
+    /// framed (um frame `[len u32][payload]`, truncando em `count`).
+    fn pipe_take_data(p: &mut PipeState, count: usize, framed: bool) -> (Vec<u8>, usize) {
+        if framed {
+            if p.buf.len() < 4 {
+                return (Vec::new(), 0);
+            }
+            let hdr = [p.buf[0], p.buf[1], p.buf[2], p.buf[3]];
+            let len = u32::from_le_bytes(hdr) as usize;
+            let plen = len.min(p.buf.len() - 4);
+            let n = count.min(plen);
+            let mut tmp = vec![0u8; n];
+            for (i, slot) in tmp.iter_mut().enumerate() {
+                *slot = p.buf[4 + i];
+            }
+            p.buf.drain(..4 + plen);
+            (tmp, n)
+        } else {
+            let n = count.min(p.buf.len());
+            let mut tmp = vec![0u8; n];
+            for (i, slot) in tmp.iter_mut().enumerate() {
+                *slot = p.buf[i];
+            }
+            p.buf.drain(..n);
+            (tmp, n)
         }
     }
 
@@ -1292,30 +1413,47 @@ impl MinimalKernel {
             return err(EBADF);
         }
         let nonblock = of.status_flags & O_NONBLOCK != 0;
+        self.pipe_read_pipe(thread_id, pipe_id, nonblock, false, buf, count, memory)
+    }
+
+    /// Leitura em um pipe por id (compartilhada entre `pipe2` e sockets:
+    /// `framed` = datagrama com frames `[len u32][payload]`).
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_read_pipe(
+        &mut self,
+        thread_id: GuestThreadId,
+        pipe_id: u64,
+        nonblock: bool,
+        framed: bool,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         let count = count.min(MAX_IO_BYTES as u64) as usize;
         let logical = self.logical_tid(thread_id);
         let Some(p) = self.pipes.get_mut(&pipe_id) else {
             return err(EBADF);
         };
-        if p.buf.is_empty() {
-            if p.writers == 0 {
+        let avail = if framed {
+            p.buf.len() >= 4
+        } else {
+            !p.buf.is_empty()
+        };
+        if !avail {
+            if p.writers == 0 && (!framed || p.buf.len() < 4) {
                 return ok(0); // EOF
             }
             if nonblock {
                 return err(EAGAIN);
             }
             self.pending_pipe_ops
-                .insert(logical, PendingPipeOp::Read { buf, count });
+                .insert(logical, PendingPipeOp::Read { buf, count, framed });
             p.read_waiters.push(logical);
             return SyscallDisposition::Block {
                 token: PendingOpId::from_raw(logical),
             };
         }
-        let n = count.min(p.buf.len());
-        let mut tmp = vec![0u8; n];
-        for (i, b) in p.buf.drain(..n).enumerate() {
-            tmp[i] = b;
-        }
+        let (tmp, n) = Self::pipe_take_data(p, count, framed);
         if write_guest(memory, buf, &tmp).is_err() {
             return err(EFAULT);
         }
@@ -1352,6 +1490,18 @@ impl MinimalKernel {
             return err(EBADF);
         }
         let nonblock = of.status_flags & O_NONBLOCK != 0;
+        self.pipe_write_pipe(thread_id, pipe_id, nonblock, data, memory)
+    }
+
+    /// Escrita em um pipe por id (compartilhada entre `pipe2` e sockets).
+    fn pipe_write_pipe(
+        &mut self,
+        thread_id: GuestThreadId,
+        pipe_id: u64,
+        nonblock: bool,
+        data: Vec<u8>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
         let Some(p) = self.pipes.get_mut(&pipe_id) else {
             return err(EBADF);
         };
@@ -1410,6 +1560,296 @@ impl MinimalKernel {
         SyscallDisposition::Block {
             token: PendingOpId::from_raw(logical),
         }
+    }
+
+    /// Cria um `PipeState` com 1 leitor e 1 escritor (canal interno).
+    fn new_channel(&mut self) -> u64 {
+        let id = self.next_pipe_id;
+        self.next_pipe_id += 1;
+        self.pipes.insert(
+            id,
+            PipeState {
+                writers: 1,
+                readers: 1,
+                ..Default::default()
+            },
+        );
+        id
+    }
+
+    /// `socketpair(domain, type, protocol, sv)`: AF_UNIX, SOCK_STREAM(1) ou
+    /// SOCK_DGRAM(2), com SOCK_NONBLOCK/SOCK_CLOEXEC. Cada endpoint usa dois
+    /// canais internos (rx/tx) — o mesmo modelo de bloqueio e readiness dos
+    /// pipes (poll/epoll enxergam o socket).
+    fn socketpair(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (domain, ty, _proto, sv_ptr) = (a[0], a[1], a[2], a[3]);
+        if domain != 1 {
+            return err(EAFNOSUPPORT);
+        }
+        let base = ty & 0xFF;
+        if base != 1 && base != 2 {
+            return err(EINVAL);
+        }
+        if sv_ptr == 0 {
+            return err(EFAULT);
+        }
+        let datagram = base == 2;
+        let nonblock = ty & O_NONBLOCK != 0;
+        let p_ab = self.new_channel();
+        let p_ba = self.new_channel();
+        let sa = self.next_socket_id;
+        self.next_socket_id += 1;
+        let sb = self.next_socket_id;
+        self.next_socket_id += 1;
+        self.sockets.insert(
+            sa,
+            SocketState {
+                rx_pipe: p_ba,
+                tx_pipe: p_ab,
+                datagram,
+                refs: 1,
+                read_closed: false,
+                write_closed: false,
+            },
+        );
+        self.sockets.insert(
+            sb,
+            SocketState {
+                rx_pipe: p_ab,
+                tx_pipe: p_ba,
+                datagram,
+                refs: 1,
+                read_closed: false,
+                write_closed: false,
+            },
+        );
+        let f0 = self.next_fd;
+        let f1 = f0 + 1;
+        self.next_fd += 2;
+        let status = 2 | if nonblock { O_NONBLOCK } else { 0 };
+        self.files.insert(f0, OpenFile::socket(sa, status));
+        self.files.insert(f1, OpenFile::socket(sb, status));
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
+        if write_guest(memory, sv_ptr, &out).is_err() {
+            self.files.remove(&f0);
+            self.files.remove(&f1);
+            self.sockets.remove(&sa);
+            self.sockets.remove(&sb);
+            self.pipes.remove(&p_ab);
+            self.pipes.remove(&p_ba);
+            return err(EFAULT);
+        }
+        ok(0)
+    }
+
+    /// Valida que `fd` é um socket aberto: `(id, datagram, nonblock)`.
+    fn socket_check(&self, fd: u64) -> Result<(u64, bool, bool), u64> {
+        let Some(of) = self.files.get(&fd) else {
+            return Err(EBADF);
+        };
+        let FileData::Socket { id } = of.data else {
+            return Err(ENOTSOCK);
+        };
+        let Some(st) = self.sockets.get(&id) else {
+            return Err(EBADF);
+        };
+        Ok((id, st.datagram, of.status_flags & O_NONBLOCK != 0))
+    }
+
+    fn socket_close(&mut self, id: u64) {
+        let Some(st) = self.sockets.get_mut(&id) else {
+            return;
+        };
+        st.refs = st.refs.saturating_sub(1);
+        if st.refs > 0 {
+            return;
+        }
+        let st = self.sockets.remove(&id).unwrap();
+        self.pipe_close_end(st.tx_pipe, true);
+        self.pipe_close_end(st.rx_pipe, false);
+    }
+
+    fn socket_read(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        buf: u64,
+        count: u64,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (id, datagram, nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let Some(st) = self.sockets.get(&id) else {
+            return err(EBADF);
+        };
+        let (rx, read_closed) = (st.rx_pipe, st.read_closed);
+        if read_closed {
+            return ok(0);
+        }
+        let d = self.pipe_read_pipe(thread_id, rx, nonblock, datagram, buf, count, memory);
+        self.notify_pollers(memory);
+        d
+    }
+
+    fn socket_write(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        data: Vec<u8>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let d = self.socket_write_inner(thread_id, fd, data, memory);
+        self.notify_pollers(memory);
+        d
+    }
+
+    fn socket_write_inner(
+        &mut self,
+        thread_id: GuestThreadId,
+        fd: u64,
+        data: Vec<u8>,
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (id, datagram, nonblock) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let Some(st) = self.sockets.get(&id) else {
+            return err(EBADF);
+        };
+        let (tx, write_closed) = (st.tx_pipe, st.write_closed);
+        if write_closed {
+            return err(EPIPE);
+        }
+        if datagram {
+            // Datagrama: frame atômico [len u32][payload] no canal tx.
+            if data.len() + 4 > PIPE_CAP {
+                return err(EMSGSIZE);
+            }
+            let Some(p) = self.pipes.get_mut(&tx) else {
+                return err(EPIPE);
+            };
+            if p.readers == 0 {
+                return err(EPIPE);
+            }
+            let need = data.len() + 4;
+            if need > PIPE_CAP.saturating_sub(p.buf.len()) {
+                // Buffer cheio: EAGAIN (não bloqueia datagrama nesta versão).
+                return err(EAGAIN);
+            }
+            for b in (data.len() as u32).to_le_bytes() {
+                p.buf.push_back(b);
+            }
+            for &b in &data {
+                p.buf.push_back(b);
+            }
+            self.pipe_serve_readers(tx, memory);
+            return ok(data.len() as u64);
+        }
+        self.pipe_write_pipe(thread_id, tx, nonblock, data, memory)
+    }
+
+    fn sendto(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd, buf, len) = (a[0], a[1], a[2]);
+        if let Err(e) = self.socket_check(fd) {
+            return err(e);
+        }
+        let len = len.min(MAX_IO_BYTES as u64) as usize;
+        let mut data = vec![0u8; len];
+        if len > 0 && read_guest(memory, buf, &mut data).is_err() {
+            return err(EFAULT);
+        }
+        self.socket_write(thread_id, fd, data, memory)
+    }
+
+    fn recvfrom(
+        &mut self,
+        thread_id: GuestThreadId,
+        a: [u64; 6],
+        memory: &mut GuestMemory,
+    ) -> SyscallDisposition {
+        let (fd, buf, len) = (a[0], a[1], a[2]);
+        if let Err(e) = self.socket_check(fd) {
+            return err(e);
+        }
+        if a[4] != 0 && a[5] != 0 {
+            let _ = write_guest(memory, a[5], &0u32.to_le_bytes());
+        }
+        self.socket_read(thread_id, fd, buf, len, memory)
+    }
+
+    fn shutdown(&mut self, fd: u64, how: u64, memory: &mut GuestMemory) -> SyscallDisposition {
+        let id = match self.socket_check(fd) {
+            Ok((id, _, _)) => id,
+            Err(e) => return err(e),
+        };
+        let Some(st) = self.sockets.get_mut(&id) else {
+            return err(EBADF);
+        };
+        let rd = how == 0 || how == 2;
+        let wr = how == 1 || how == 2;
+        let (rx, tx) = (st.rx_pipe, st.tx_pipe);
+        let mut close_rx = false;
+        let mut close_tx = false;
+        if rd && !st.read_closed {
+            st.read_closed = true;
+            close_rx = true;
+        }
+        if wr && !st.write_closed {
+            st.write_closed = true;
+            close_tx = true;
+        }
+        if close_tx {
+            self.pipe_close_end(tx, true);
+        }
+        if close_rx {
+            self.pipe_close_end(rx, false);
+        }
+        self.notify_pollers(memory);
+        ok(0)
+    }
+
+    fn getsockopt(&mut self, a: [u64; 6], memory: &mut GuestMemory) -> SyscallDisposition {
+        let (fd, level, optname, optval, optlen_ptr) = (a[0], a[1], a[2], a[3], a[4]);
+        let (_, datagram, _) = match self.socket_check(fd) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        if level != 1 || optval == 0 || optlen_ptr == 0 {
+            return ok(0);
+        }
+        let value: i32 = match optname {
+            3 => {
+                if datagram {
+                    2
+                } else {
+                    1
+                }
+            }
+            39 => 1, // SO_DOMAIN = AF_UNIX
+            _ => 0,  // SO_ERROR, SO_ACCEPTCONN, SO_PROTOCOL, ...
+        };
+        let mut lb = [0u8; 4];
+        if read_guest(memory, optlen_ptr, &mut lb).is_err() {
+            return err(EFAULT);
+        }
+        let l = u32::from_le_bytes(lb);
+        if l >= 4 && write_guest(memory, optval, &value.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        if write_guest(memory, optlen_ptr, &4u32.to_le_bytes()).is_err() {
+            return err(EFAULT);
+        }
+        ok(0)
     }
 
     /// `eventfd2(initval, flags)`: contador de 64 bits; `EFD_SEMAPHORE`,
@@ -1636,6 +2076,37 @@ impl MinimalKernel {
                 }
                 FileData::Host(_) | FileData::Mem { .. } => (POLLIN | POLLOUT) & mask,
                 FileData::Dir { .. } | FileData::Epoll { .. } => POLLIN & mask,
+                FileData::Socket { id } => {
+                    let Some(st) = self.sockets.get(id) else {
+                        return POLLNVAL;
+                    };
+                    let mut r = 0u16;
+                    if let Some(rx) = self.pipes.get(&st.rx_pipe) {
+                        if st.read_closed {
+                            r |= POLLHUP;
+                        } else {
+                            let avail = if st.datagram {
+                                rx.buf.len() >= 4
+                            } else {
+                                !rx.buf.is_empty()
+                            };
+                            if avail {
+                                r |= POLLIN;
+                            }
+                            if rx.writers == 0 {
+                                r |= POLLHUP;
+                            }
+                        }
+                    }
+                    if let Some(tx) = self.pipes.get(&st.tx_pipe) {
+                        if st.write_closed || tx.readers == 0 {
+                            r |= POLLERR;
+                        } else {
+                            r |= POLLOUT;
+                        }
+                    }
+                    r & mask
+                }
             }
         } else if fd <= 2 {
             (POLLIN | POLLOUT) & mask
@@ -1943,6 +2414,9 @@ impl MinimalKernel {
             }
             Some(FileData::Eventfd { .. }) => {
                 return self.eventfd_read(thread_id, fd, buf, count, memory);
+            }
+            Some(FileData::Socket { .. }) => {
+                return self.socket_read(thread_id, fd, buf, count, memory);
             }
             _ => {}
         }
@@ -3047,6 +3521,12 @@ impl MinimalKernel {
                 ok(0)
             }
             NR_SOCKET => err(EACCES), // sem netd/logd no G3 inicial
+            NR_SOCKETPAIR => self.socketpair(a, memory),
+            NR_SENDTO => self.sendto(thread_id, a, memory),
+            NR_RECVFROM => self.recvfrom(thread_id, a, memory),
+            NR_SETSOCKOPT => ok(0),
+            NR_GETSOCKOPT => self.getsockopt(a, memory),
+            NR_SHUTDOWN => self.shutdown(a[0], a[1], memory),
             NR_SET_ROBUST_LIST => ok(0),
             NR_CLOCK_GETTIME => self.clock_gettime(a[0], a[1], memory),
             NR_CLOCK_GETRES => {
@@ -4050,5 +4530,100 @@ mod tests {
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
         let req = SyscallRequest::new(NR_EPOLL_PWAIT, [epfd, 0x1200, 4, 0, 0, 0]);
         assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+    }
+
+    #[test]
+    fn socketpair_stream_dgram_shutdown_and_poll() {
+        let (mut k, mut mem) = setup();
+        let mut c = ctx();
+        // socketpair(AF_UNIX, SOCK_STREAM, 0, sv@0x1000) -> fds 3, 4 (com a
+        // thread principal de tid 1); o par do cliente é tid 2 só p/ sendto.
+        let req = SyscallRequest::new(NR_SOCKETPAIR, [1, 1, 0, 0x1000, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let a = mem.read_u32(0x1000).unwrap() as u64;
+        let b = mem.read_u32(0x1004).unwrap() as u64;
+        mem.write_bytes(0x1100, b"hi").unwrap();
+        let req = SyscallRequest::new(NR_WRITE, [a, 0x1100, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_READ, [b, 0x1110, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut got = [0u8; 2];
+        mem.read_bytes(0x1110, &mut got).unwrap();
+        assert_eq!(&got, b"hi");
+
+        // recvfrom bloqueante da tid 1 -> sendto da tid 2 acorda com 2.
+        let req = SyscallRequest::new(NR_RECVFROM, [b, 0x1120, 16, 0, 0, 0]);
+        assert_eq!(
+            k.syscall(tid(1), req, &mut c, &mut mem).unwrap(),
+            SyscallDisposition::Block {
+                token: PendingOpId::from_raw(1)
+            }
+        );
+        mem.write_bytes(0x1100, b"xy").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [a, 0x1100, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(2), req, &mut c, &mut mem).unwrap()), 2);
+        assert_eq!(k.take_wake_requests(), vec![tid(1)]);
+        assert_eq!(k.take_pending_x0(tid(1)), Some(2));
+        let mut got2 = [0u8; 2];
+        mem.read_bytes(0x1120, &mut got2).unwrap();
+        assert_eq!(&got2, b"xy");
+
+        // ppoll sobre b: escreve em a -> POLLIN.
+        let req = SyscallRequest::new(NR_WRITE, [a, 0x1100, 1, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let mut pfd = [0u8; 8];
+        pfd[0..4].copy_from_slice(&(b as u32).to_le_bytes());
+        pfd[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        mem.write_bytes(0x1200, &pfd).unwrap();
+        let req = SyscallRequest::new(NR_PPOLL, [0x1200, 1, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+        let mut rv = [0u8; 2];
+        mem.read_bytes(0x1206, &mut rv).unwrap();
+        assert_eq!(u16::from_le_bytes(rv) & POLLIN, POLLIN);
+        // Consome o byte para o pipe rx ficar vazio antes do shutdown.
+        let req = SyscallRequest::new(NR_READ, [b, 0x1110, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 1);
+
+        // shutdown(SHUT_WR) em a -> EOF em b; write em a -> -EPIPE.
+        let req = SyscallRequest::new(NR_SHUTDOWN, [a, 1, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_READ, [b, 0x1110, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_WRITE, [a, 0x1100, 1, 0, 0, 0]);
+        assert_eq!(
+            ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()),
+            -(EPIPE as i64)
+        );
+
+        // SOCK_DGRAM: fronteiras preservadas + truncamento descarta o resto.
+        let req = SyscallRequest::new(NR_SOCKETPAIR, [1, 2, 0, 0x1010, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        let da = mem.read_u32(0x1010).unwrap() as u64;
+        let db = mem.read_u32(0x1014).unwrap() as u64;
+        mem.write_bytes(0x1100, b"one").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [da, 0x1100, 3, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        mem.write_bytes(0x1100, b"abcdef").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [da, 0x1100, 6, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 6);
+        let req = SyscallRequest::new(NR_RECVFROM, [db, 0x1140, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 3);
+        let mut dg = [0u8; 3];
+        mem.read_bytes(0x1140, &mut dg).unwrap();
+        assert_eq!(&dg, b"one");
+        // Buffer de 2 bytes trunca "abcdef" para "ab" e descarta "cdef".
+        let req = SyscallRequest::new(NR_RECVFROM, [db, 0x1140, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut dg2 = [0u8; 2];
+        mem.read_bytes(0x1140, &mut dg2).unwrap();
+        assert_eq!(&dg2, b"ab");
+        mem.write_bytes(0x1100, b"xy").unwrap();
+        let req = SyscallRequest::new(NR_SENDTO, [da, 0x1100, 2, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let req = SyscallRequest::new(NR_RECVFROM, [db, 0x1140, 16, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 2);
+        let mut dg3 = [0u8; 2];
+        mem.read_bytes(0x1140, &mut dg3).unwrap();
+        assert_eq!(&dg3, b"xy");
     }
 }

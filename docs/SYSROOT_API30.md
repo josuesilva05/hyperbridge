@@ -285,6 +285,26 @@ com constructors); `dlsym` no handle de libpng encontra `png_access_version_numb
 `crc32` (CRC-32 de `"123456789"` = `0xCBF43926`) e `zlibVersion` →
 `"png ok\n"`, exit 28 (~418 fatias, `unsupported: []`).
 
+Vigésimo teste (`socket_probe_aarch64.elf`): **sockets AF_UNIX (`socketpair`)**
+— `socketpair(AF_UNIX, SOCK_STREAM|SOCK_DGRAM, 0, sv)` com
+`SOCK_NONBLOCK`/`SOCK_CLOEXEC`; cada endpoint tem dois canais internos
+(`rx_pipe`/`tx_pipe`) reutilizando o `PipeState` do pipe (bloqueio de
+leitura/escrita, EOF/EPIPE, `pending_pipe_ops`) e o readiness de `poll`/`epoll`
+(`poll_revents` do socket: `POLLIN`/`POLLHUP` do rx, `POLLOUT`/`POLLERR` do tx).
+`SOCK_DGRAM` usa frames atômicos `[len u32][payload]` no canal tx (fronteiras
+preservadas; `recvfrom` com buffer menor trunca e descarta o resto do
+datagrama; `sendto` acima de 64 KiB → `EMSGSIZE`). Syscalls novas:
+`socketpair` (199), `sendto` (206), `recvfrom` (207), `setsockopt` (208),
+`getsockopt` (209: `SO_TYPE`/`SO_DOMAIN`/`SO_ERROR`), `shutdown` (210:
+`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`); `getpeername`/`getsockname`/`bind`/`connect`
+ainda não. `fstat` reporta `S_IFSOCK`; `dup` incrementa `refs` do endpoint e o
+último `close` desmonta os canais. O probe cobre: stream bidirecional,
+`shutdown(SHUT_WR)` → EOF + `EPIPE`, `close` do par → `EPIPE`, `recvfrom`
+bloqueante acordado por `sendto` de outra thread, `poll`/`epoll` vendo o
+socket, datagramas (3/6 bytes, truncamento), `SO_TYPE` e `SOCK_NONBLOCK`/
+`EAGAIN` → `"sock ok\n"`, exit 29 (~441 fatias, `unsupported: []`). +1 teste
+unitário no kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

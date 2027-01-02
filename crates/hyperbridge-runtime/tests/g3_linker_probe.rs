@@ -927,6 +927,41 @@ fn png_probe_dlopens_cxx_library_and_resolves_dependencies() {
 }
 
 #[test]
+fn socket_probe_exercises_unix_socketpair_stream_and_dgram() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // socketpair AF_UNIX stream/dgram: I/O bidirecional, shutdown/EOF/EPIPE,
+    // recv bloqueante entre threads, poll/epoll readiness, datagramas com
+    // fronteiras/truncamento, SO_TYPE, SOCK_NONBLOCK/EAGAIN.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/socket_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 29
+        }),
+        "socket probe deveria sair com 29 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"sock ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
 fn linker64_loads_multi_needed_probe_with_dlopen() {
     let Some(root) = sysroot_from_env() else {
         eprintln!("skip: HB_AOSP_SYSROOT não definido");
