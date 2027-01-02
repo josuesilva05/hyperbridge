@@ -49,6 +49,24 @@ pub trait ExitServices {
         context: &mut GuestCpuContext,
         memory: &mut GuestMemory,
     ) -> Result<HostCallDisposition, HostError>;
+
+    /// Chave do espaço de endereços da thread (0 = memória principal do
+    /// runtime). Processos forkados usam o pid como chave.
+    fn guest_memory_key(&self, _thread_id: GuestThreadId) -> u64 {
+        0
+    }
+
+    /// Snapshot de memória de um filho forkado, se o serviço o capturou no
+    /// `clone` fork-like (o runtime adota o snapshot na primeira fatia).
+    fn take_fork_memory(&mut self, _pid: u64) -> Option<GuestMemory> {
+        None
+    }
+
+    /// Escritas adiadas para a thread (destino em outro processo), aplicadas
+    /// pelo runtime no início da próxima fatia dela.
+    fn take_pending_writes(&mut self, _thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
 }
 
 /// Serviços que explicitamente não implementam nada (usado para erros/andaime).

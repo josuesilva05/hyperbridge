@@ -141,6 +141,9 @@ pub struct DynarmicExecutor<'m> {
     /// incremental no próximo refresh).
     mapped_pages: Vec<usize>,
     generation: u64,
+    /// Identidade da GuestMemory da ultima fatia (endereco); processos
+    /// forkados usam memorias distintas com geracoes que podem coincidir.
+    memory_id: usize,
     _monitor: PhantomData<Option<&'m DynarmicMonitor>>,
 }
 
@@ -185,6 +188,7 @@ impl<'m> DynarmicExecutor<'m> {
             page_table,
             mapped_pages,
             generation,
+            memory_id: memory as *const GuestMemory as usize,
             _monitor: PhantomData,
         })
     }
@@ -271,9 +275,11 @@ impl CpuExecutor for DynarmicExecutor<'_> {
         if slice.ticks == 0 {
             return Err(CpuError::InvalidTimeSlice);
         }
-        if memory.generation() != self.generation {
+        let memory_id = memory as *const GuestMemory as usize;
+        if memory.generation() != self.generation || memory_id != self.memory_id {
             refresh_page_table(memory, &mut self.page_table, &mut self.mapped_pages);
             self.generation = memory.generation();
+            self.memory_id = memory_id;
         }
         let hb_ctx = to_hb(&execution.context);
         unsafe { hb_jit_load_context(self.jit, &hb_ctx) };

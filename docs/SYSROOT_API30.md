@@ -586,6 +586,32 @@ devolvendo `-1`; `sigqueue(self, SIGUSR1, 42)` entregue ao handler →
 roda nele com `SI_TKILL` e `si_pid` da main → `"siginfo ok\n"`, exit 40
 (~426 fatias, `unsupported: []`). +1 teste unitário no kernel.
 
+Trigésimo terceiro teste (`proc3_probe_aarch64.elf`): **fork de verdade
+(snapshot COW por processo)**. O `clone` fork-like agora captura um snapshot
+da `GuestMemory` do pai no instante do fork (`fork_snapshots` no kernel;
+`GuestMemory::snapshot` = clone página a página — COW fino, sem copy-on-write
+real de páginas, fica para depois). O `Runtime` guarda memórias extras por
+pid (`extra_memories`), adota o snapshot na primeira fatia do filho via
+`ExitServices::take_fork_memory` e seleciona a memória por
+`guest_memory_key` (pid do processo da thread; 0 = principal). Como
+processos distintos têm memórias distintas, escritas cruzadas do kernel
+(status do `wait4` no pai, dados de leitores bloqueados em pipe/`recvmsg` em
+outro processo) viram **escritas adiadas** (`pending_writes` por tid lógico,
+aplicadas pelo `Runtime` no início da fatia do destino via
+`take_pending_writes`); o executor Dynarmic passou a rastrear a identidade
+da memória (ponteiro) além da geração, já que snapshots podem ter a mesma
+geração. Com isso o `fork()` da libc funciona (o filho atualiza o próprio
+TLS na sua cópia — canary e `cached_pid` corretos, sem bater no
+stack-protector) e o `execve` no filho não troca mais a imagem do pai. O
+probe cobre: `fork()` → filho grava 42 num global, escreve `kid`, sai 7;
+pai coleta no `wait4` e confirma o global ainda 0 (COW); segundo `fork()` →
+filho faz `execve` do ELF estático (`exec ok`, sai 39); pai coleta 39, a
+memória do pai segue intacta e imprime `proc3 ok` → `"kid\nexec ok\nproc3
+ok\n"`, exit 42 (~362 fatias, `unsupported: []`). +1 teste unitário no kernel
+ajustado (status do `wait4` pela fila de escritas). Limitações restantes:
+tabela de fds e arenas do kernel seguem globais (compartilhadas), e o
+snapshot é cópia integral (sem COW fino de páginas).
+
 **Lição (sigsuspend)**: no `sigsuspend`, a máscara antiga costuma
 bloquear o próprio sinal que interrompe — é preciso entregar com a máscara
 nova ativa e restaurar a antiga depois (restaurar antes faz o

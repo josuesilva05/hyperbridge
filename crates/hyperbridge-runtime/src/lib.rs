@@ -70,6 +70,8 @@ impl From<hyperbridge_elf::LoadError> for RuntimeError {
 
 pub struct Runtime {
     pub memory: GuestMemory,
+    /// Memórias de processos forkados (pid -> snapshot adotado no 1o slice).
+    extra_memories: std::collections::HashMap<u64, Box<GuestMemory>>,
     pub scheduler: Scheduler,
     pub dispatcher: Dispatcher,
     host: HostCapabilities,
@@ -80,6 +82,7 @@ impl Runtime {
         let host = hyperbridge_host_win::init()?;
         Ok(Self {
             memory: GuestMemory::new(),
+            extra_memories: std::collections::HashMap::new(),
             scheduler: Scheduler::new(),
             dispatcher: Dispatcher::new(),
             host,
@@ -126,13 +129,34 @@ impl Runtime {
         let thread_id = lease.thread_id;
         let context = lease.context.clone();
         let mut execution = GuestExecution::new(thread_id, context);
-        match executor.run_slice(&mut execution, &mut self.memory, TimeSlice::new(ticks)) {
+        // Memoria do processo da thread (0 = principal; forkados adotam o
+        // snapshot capturado pelo servico no clone).
+        let mem_key = services.guest_memory_key(thread_id);
+        if mem_key != 0 && !self.extra_memories.contains_key(&mem_key) {
+            if let Some(snap) = services.take_fork_memory(mem_key) {
+                self.extra_memories.insert(mem_key, Box::new(snap));
+            }
+        }
+        let memory: &mut GuestMemory = if mem_key == 0 {
+            &mut self.memory
+        } else {
+            match self.extra_memories.get_mut(&mem_key) {
+                Some(b) => b.as_mut(),
+                None => &mut self.memory,
+            }
+        };
+        // Escritas adiadas de outros processos (status de wait4, dados de
+        // pipes/recvmsg cross-process) entram antes de a thread rodar.
+        for (addr, bytes) in services.take_pending_writes(thread_id) {
+            let _ = memory.write_bytes(addr, &bytes);
+        }
+        match executor.run_slice(&mut execution, memory, TimeSlice::new(ticks)) {
             Ok(_) => {
                 let outcome = self.dispatcher.dispatch(
                     &mut self.scheduler,
                     lease,
                     execution,
-                    &mut self.memory,
+                    memory,
                     services,
                 )?;
                 Ok(Some(outcome))

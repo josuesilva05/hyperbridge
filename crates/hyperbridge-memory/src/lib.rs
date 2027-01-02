@@ -82,7 +82,7 @@ impl fmt::Display for MemoryError {
 
 impl std::error::Error for MemoryError {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Page {
     data: Box<[u8; PAGE_SIZE as usize]>,
     protection: PageProtection,
@@ -98,7 +98,7 @@ impl Page {
 }
 
 /// Memória guest com mapa de páginas de 4 KB.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GuestMemory {
     pages: BTreeMap<u64, Page>,
     generation: u64,
@@ -113,6 +113,12 @@ impl GuestMemory {
     /// (`map_zeroed`, `unmap`, `protect`). Consumidores que derivam
     /// estruturas do mapa (ex.: page table do JIT) usam para saber
     /// quando reconstruir. `write_bytes` não altera a geração.
+    /// Cópia independente das páginas (snapshot de fork; conteúdo copiado
+    /// página a página — COW fino ficaria para uma versão futura).
+    pub fn snapshot(&self) -> GuestMemory {
+        self.clone()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

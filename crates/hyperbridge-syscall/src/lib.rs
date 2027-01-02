@@ -278,6 +278,7 @@ struct SigWaitWaiter {
 /// Destino de um `recvmsg` (scatter pelos iovecs + controle no msghdr).
 #[derive(Debug, Clone)]
 struct RecvMsgTarget {
+    logical: u64,
     msg_ptr: u64,
     iovs: Vec<(u64, u64)>,
     /// Canal (pipe) de onde vem o controle `SCM_RIGHTS` pendente.
@@ -790,6 +791,10 @@ pub struct MinimalKernel {
     child_exits: BTreeMap<u64, ChildExit>,
     /// Threads bloqueadas em `wait4`.
     wait_waiters: Vec<WaitWaiter>,
+    /// Snapshots de memoria de filhos forkados (pid -> GuestMemory copia).
+    fork_snapshots: BTreeMap<u64, GuestMemory>,
+    /// Escritas adiadas por tid logico (destino em outro processo).
+    pending_writes: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
     /// Primeiro sinal fatal entregue (tid lógico, sinal) — diagnóstico.
     terminated_by_signal: Option<(u64, u64)>,
     /// Máscara anterior de threads em `rt_sigsuspend` (restaurada ao entregar).
@@ -1010,6 +1015,8 @@ impl MinimalKernel {
             processes: BTreeMap::new(),
             child_exits: BTreeMap::new(),
             wait_waiters: Vec::new(),
+            fork_snapshots: BTreeMap::new(),
+            pending_writes: BTreeMap::new(),
             terminated_by_signal: None,
             sig_suspend_old: BTreeMap::new(),
             sig_pending_info: BTreeMap::new(),
@@ -1652,7 +1659,7 @@ impl MinimalKernel {
 
     /// Atende waiters de leitura enquanto houver dados (ou EOF: writers == 0).
     /// Para leituras `framed` (datagramas), cada frame é `[len u32][payload]`.
-    fn pipe_serve_readers(&mut self, pipe_id: u64, memory: &mut GuestMemory) {
+    fn pipe_serve_readers(&mut self, pipe_id: u64, writer_logical: u64, memory: &mut GuestMemory) {
         loop {
             let Some(p) = self.pipes.get(&pipe_id) else {
                 return;
@@ -1694,8 +1701,14 @@ impl MinimalKernel {
                 return;
             }
             let (tmp, n) = Self::pipe_take_data(p, count, framed);
+            let same_proc = self.pid_of(logical) == self.pid_of(writer_logical);
             let rv = if let Some(target) = &msg {
-                self.deliver_recvmsg(&tmp, target, memory)
+                self.deliver_recvmsg(&tmp, target, memory, same_proc)
+            } else if !same_proc {
+                if n > 0 {
+                    self.queue_write(logical, buf, &tmp);
+                }
+                n as i64
             } else if n > 0 && write_guest(memory, buf, &tmp).is_err() {
                 -(EFAULT as i64)
             } else {
@@ -1946,7 +1959,7 @@ impl MinimalKernel {
         };
         if !avail {
             if p.writers == 0 && (!framed || p.buf.len() < 4) {
-                let rv = self.deliver_recvmsg(&[], &target, memory);
+                let rv = self.deliver_recvmsg(&[], &target, memory, true);
                 return ok(rv as u64);
             }
             if nonblock {
@@ -1967,7 +1980,7 @@ impl MinimalKernel {
             };
         }
         let (tmp, _n) = Self::pipe_take_data(p, max_len, framed);
-        let rv = self.deliver_recvmsg(&tmp, &target, memory);
+        let rv = self.deliver_recvmsg(&tmp, &target, memory, true);
         self.pipe_serve_writers(pipe_id);
         ok(rv as u64)
     }
@@ -1980,15 +1993,17 @@ impl MinimalKernel {
         data: &[u8],
         target: &RecvMsgTarget,
         memory: &mut GuestMemory,
+        direct: bool,
     ) -> i64 {
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut off = 0usize;
         for &(base, len) in &target.iovs {
             if off >= data.len() {
                 break;
             }
             let take = (len as usize).min(data.len() - off);
-            if take > 0 && write_guest(memory, base, &data[off..off + take]).is_err() {
-                return -(EFAULT as i64);
+            if take > 0 {
+                writes.push((base, data[off..off + take].to_vec()));
             }
             off += take;
         }
@@ -2028,20 +2043,28 @@ impl MinimalKernel {
                 for (i, fd) in newfds.iter().enumerate() {
                     buf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
                 }
-                if write_guest(memory, ctrl_ptr, &buf).is_err() {
-                    return -(EFAULT as i64);
-                }
+                writes.push((ctrl_ptr, buf));
                 written_ctrl = need;
             } else if need > 0 {
                 flags |= 0x8; // MSG_CTRUNC
             }
         }
-        let _ = write_guest(memory, target.msg_ptr + 48, &flags.to_le_bytes());
-        let _ = write_guest(
-            memory,
+        writes.push((target.msg_ptr + 48, flags.to_le_bytes().to_vec()));
+        writes.push((
             target.msg_ptr + 40,
-            &(written_ctrl as u64).to_le_bytes(),
-        );
+            (written_ctrl as u64).to_le_bytes().to_vec(),
+        ));
+        if direct {
+            for (addr, bytes) in &writes {
+                if write_guest(memory, *addr, bytes).is_err() {
+                    return -(EFAULT as i64);
+                }
+            }
+        } else {
+            for (addr, bytes) in writes {
+                self.queue_write(target.logical, addr, &bytes);
+            }
+        }
         off as i64
     }
 
@@ -2125,7 +2148,7 @@ impl MinimalKernel {
             };
             if fam == 2 {
                 return match Self::read_sockaddr_in(memory, name_ptr, namelen) {
-                    Ok(dest) => self.inet_sendto_key(fd, dest, &data, memory),
+                    Ok(dest) => self.inet_sendto_key(thread_id, fd, dest, &data, memory),
                     Err(e) => err(e),
                 };
             }
@@ -2162,7 +2185,7 @@ impl MinimalKernel {
                     if !sent_fds.is_empty() {
                         self.ancillary.entry(rx).or_default().push_back(sent_fds);
                     }
-                    self.pipe_serve_readers(rx, memory);
+                    self.pipe_serve_readers(rx, self.logical_tid(thread_id), memory);
                     self.notify_pollers(memory);
                     return ok(len as u64);
                 }
@@ -2238,7 +2261,9 @@ impl MinimalKernel {
         if rx == 0 {
             return err(ENOTCONN);
         }
+        let logical = self.logical_tid(thread_id);
         let target = RecvMsgTarget {
+            logical,
             msg_ptr,
             iovs,
             chan: rx,
@@ -2320,7 +2345,7 @@ impl MinimalKernel {
                 p.buf.push_back(b);
             }
             written += take;
-            self.pipe_serve_readers(pipe_id, memory);
+            self.pipe_serve_readers(pipe_id, self.logical_tid(thread_id), memory);
             if written == data.len() {
                 return ok(written as u64);
             }
@@ -3362,7 +3387,7 @@ impl MinimalKernel {
             if let Some(sender) = sender {
                 self.udp_senders.entry(tx).or_default().push_back(sender);
             }
-            self.pipe_serve_readers(tx, memory);
+            self.pipe_serve_readers(tx, self.logical_tid(thread_id), memory);
             return ok(data.len() as u64);
         }
         self.pipe_write_pipe(thread_id, tx, nonblock, data, context, memory)
@@ -3371,6 +3396,7 @@ impl MinimalKernel {
     /// Entrega um datagrama UDP ao socket vinculado a `(ip, porta)`.
     fn inet_sendto_key(
         &mut self,
+        thread_id: GuestThreadId,
         fd: u64,
         dest: (u32, u16),
         data: &[u8],
@@ -3416,7 +3442,7 @@ impl MinimalKernel {
             p.buf.push_back(b);
         }
         self.udp_senders.entry(rx).or_default().push_back(sender);
-        self.pipe_serve_readers(rx, memory);
+        self.pipe_serve_readers(rx, self.logical_tid(thread_id), memory);
         self.notify_pollers(memory);
         ok(data.len() as u64)
     }
@@ -3424,6 +3450,7 @@ impl MinimalKernel {
     /// Entrega um datagrama ao socket dgram vinculado a `key`.
     fn dgram_send_key(
         &mut self,
+        thread_id: GuestThreadId,
         fd: u64,
         key: &str,
         data: &[u8],
@@ -3461,7 +3488,7 @@ impl MinimalKernel {
         for &b in data {
             p.buf.push_back(b);
         }
-        self.pipe_serve_readers(rx, memory);
+        self.pipe_serve_readers(rx, self.logical_tid(thread_id), memory);
         self.notify_pollers(memory);
         ok(data.len() as u64)
     }
@@ -3494,10 +3521,10 @@ impl MinimalKernel {
                     Ok(v) => v,
                     Err(e) => return err(e),
                 };
-                return self.inet_sendto_key(fd, dest, &data, memory);
+                return self.inet_sendto_key(thread_id, fd, dest, &data, memory);
             }
             match Self::read_sockaddr_key(memory, a[4], a[5]) {
-                Ok(Some(key)) => return self.dgram_send_key(fd, &key, &data, memory),
+                Ok(Some(key)) => return self.dgram_send_key(thread_id, fd, &key, &data, memory),
                 Ok(None) => {}
                 Err(e) => return err(e),
             }
@@ -4491,6 +4518,20 @@ impl MinimalKernel {
         }
     }
 
+    /// Enfileira uma escrita na memoria de outra thread/processo, aplicada
+    /// no inicio da proxima fatia dela pelo driver (Runtime).
+    fn queue_write(&mut self, logical: u64, addr: u64, data: &[u8]) {
+        self.pending_writes
+            .entry(logical)
+            .or_default()
+            .push((untag(addr), data.to_vec()));
+    }
+
+    pub fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        let logical = self.logical_tid(thread_id);
+        self.pending_writes.remove(&logical).unwrap_or_default()
+    }
+
     /// Registra a saída de um líder de processo e acorda um `wait4` do pai.
     fn record_process_exit(&mut self, logical: u64, code: i32, memory: &mut GuestMemory) {
         self.record_process_exit_kind(logical, ChildExit::Exited(code), memory);
@@ -4520,7 +4561,19 @@ impl MinimalKernel {
         if let Some(pos) = pos {
             let w = self.wait_waiters.swap_remove(pos);
             if let Some(exit) = self.child_exits.remove(&pid) {
-                Self::write_wait_status(w.status_ptr, w.rusage_ptr, exit, memory);
+                // O wait4 dorme no pai: o status vai para a memoria DELE,
+                // aplicada no inicio da proxima fatia dele pelo driver.
+                if w.status_ptr != 0 {
+                    let word: u32 = match exit {
+                        ChildExit::Exited(code) => ((code & 0xff) as u32) << 8,
+                        ChildExit::Signaled(sig) => (sig & 0x7f) as u32,
+                    };
+                    self.queue_write(w.logical, w.status_ptr, &word.to_le_bytes());
+                }
+                if w.rusage_ptr != 0 {
+                    self.queue_write(w.logical, w.rusage_ptr, &[0u8; 144]);
+                }
+                let _ = memory;
             }
             self.processes.remove(&pid);
             self.wake_with_x0(w.logical, pid as i64);
@@ -5543,6 +5596,8 @@ impl MinimalKernel {
             self.clear_child_tid.insert(logical, child_tidptr);
         }
         if !is_thread {
+            // Snapshot COW do espaco do pai neste instante (copia por pagina).
+            self.fork_snapshots.insert(logical, memory.snapshot());
             // Filho fork-like: seu tid lógico é o seu pid (líder de processo).
             let caller = self.logical_tid(thread_id);
             let parent_pid = self.pid_of(caller);
@@ -6946,6 +7001,25 @@ impl ExitServices for MinimalKernel {
         memory: &mut GuestMemory,
     ) -> Result<SyscallDisposition, HostError> {
         Ok(self.handle(thread_id, request, context, memory))
+    }
+
+    fn guest_memory_key(&self, thread_id: GuestThreadId) -> u64 {
+        let logical = self.logical_tid(thread_id);
+        let pid = self.pid_of(logical);
+        if pid == self.pid as u64 {
+            0
+        } else {
+            pid
+        }
+    }
+
+    fn take_fork_memory(&mut self, pid: u64) -> Option<GuestMemory> {
+        self.fork_snapshots.remove(&pid)
+    }
+
+    fn take_pending_writes(&mut self, thread_id: GuestThreadId) -> Vec<(u64, Vec<u8>)> {
+        let logical = self.logical_tid(thread_id);
+        self.pending_writes.remove(&logical).unwrap_or_default()
     }
 
     fn host_call(
@@ -8826,6 +8900,16 @@ mod tests {
         );
         assert_eq!(k.take_wake_requests(), vec![tid(1)]);
         assert_eq!(k.take_pending_x0(tid(1)), Some(1001));
+        // Status vai pela fila de escritas do pai (outro processo/memoria).
+        let writes = k.take_pending_writes(tid(1));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, 0x1200);
+        assert_eq!(
+            u32::from_le_bytes(writes[0].1[..4].try_into().unwrap()),
+            7 << 8
+        );
+        assert_eq!(mem.read_u32(0x1200).unwrap(), 0);
+        mem.write_bytes(writes[0].0, &writes[0].1).unwrap();
         assert_eq!(mem.read_u32(0x1200).unwrap(), 7 << 8);
         // wait4 repetido -> ECHILD.
         let req = SyscallRequest::new(NR_WAIT4, [1001, 0x1200, 0, 0, 0, 0]);
