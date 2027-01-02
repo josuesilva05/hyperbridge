@@ -4,6 +4,7 @@
 //! ilha `unsafe` do workspace até aqui: região VA reservada + VEH de
 //! commit sob demanda (fundação G1). DXGI/janela/timers entram aqui depois.
 
+pub mod angle;
 pub mod fastmem;
 
 use hyperbridge_core::HostError;

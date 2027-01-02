@@ -78,6 +78,11 @@ dependencies = [
 [[package]]
 name = "hyperbridge-graphics"
 version = "0.1.0"
+dependencies = [
+ "hyperbridge-core",
+ "hyperbridge-diagnostics",
+ "hyperbridge-host-win",
+]
 
 [[package]]
 name = "hyperbridge-host-win"

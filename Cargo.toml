@@ -26,8 +26,8 @@ members = [
     "tools/opcode-scanner",
 ]
 
-# G0/G1: only the nucleus needed to prove Dynarmic + context + scheduling is
-# built by default. Later gates enable their crates explicitly.
+# Núcleo + fundação gráfica do G4 ativa por padrão; os demais crates de gates
+# futuros são habilitados explicitamente (o CI roda --workspace).
 default-members = [
     "crates/hyperbridge-core",
     "crates/hyperbridge-host-win",
@@ -37,6 +37,7 @@ default-members = [
     "crates/hyperbridge-dispatcher",
     "crates/hyperbridge-diagnostics",
     "crates/hyperbridge-runtime",
+    "crates/hyperbridge-graphics",
 ]
 
 [workspace.package]
@@ -53,5 +54,6 @@ hyperbridge-cpu = { path = "crates/hyperbridge-cpu" }
 hyperbridge-scheduler = { path = "crates/hyperbridge-scheduler" }
 hyperbridge-dispatcher = { path = "crates/hyperbridge-dispatcher" }
 hyperbridge-diagnostics = { path = "crates/hyperbridge-diagnostics" }
+hyperbridge-graphics = { path = "crates/hyperbridge-graphics" }
 hyperbridge-elf = { path = "crates/hyperbridge-elf" }
 hyperbridge-syscall = { path = "crates/hyperbridge-syscall" }

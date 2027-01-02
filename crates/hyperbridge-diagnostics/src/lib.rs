@@ -9,6 +9,114 @@ use std::fmt::Write as _;
 
 use hyperbridge_core::{GuestExecution, GuestThreadId};
 
+/// Resumo estatístico de tempos de frame (ns) para o baseline do G4.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FrameStats {
+    pub frames: usize,
+    pub total_ns: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    pub mean_ns: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    /// Média da variação absoluta entre frames consecutivos (jitter).
+    pub jitter_ns: u64,
+    /// Quantos frames excederam o orçamento de vsync informado.
+    pub over_budget: usize,
+}
+
+/// Coletor leve de tempos de frame; sem alocação por frame depois de
+/// pré-alocado. Percentis por posto mais próximo (nearest-rank).
+#[derive(Debug, Default, Clone)]
+pub struct FrameProfiler {
+    samples_ns: Vec<u64>,
+}
+
+impl FrameProfiler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            samples_ns: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn record_ns(&mut self, frame_ns: u64) {
+        self.samples_ns.push(frame_ns);
+    }
+
+    pub fn record_duration(&mut self, frame: std::time::Duration) {
+        self.samples_ns
+            .push(frame.as_nanos().min(u64::MAX as u128) as u64);
+    }
+
+    pub fn clear(&mut self) {
+        self.samples_ns.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples_ns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples_ns.is_empty()
+    }
+
+    pub fn samples(&self) -> &[u64] {
+        &self.samples_ns
+    }
+
+    /// Estatísticas completas usando `budget_ns` (ex.: 8_333_333 ns p/ 120 Hz)
+    /// para contar frames acima do orçamento.
+    pub fn stats_with_budget(&self, budget_ns: u64) -> Option<FrameStats> {
+        if self.samples_ns.is_empty() {
+            return None;
+        }
+        let mut sorted = self.samples_ns.clone();
+        sorted.sort_unstable();
+        let frames = sorted.len();
+        let total_ns = sorted.iter().fold(0u64, |acc, v| acc.saturating_add(*v));
+        let jitter_ns = if frames < 2 {
+            0
+        } else {
+            let delta: u64 = self
+                .samples_ns
+                .windows(2)
+                .map(|w| w[0].abs_diff(w[1]))
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+            delta / (frames as u64 - 1)
+        };
+        Some(FrameStats {
+            frames,
+            total_ns,
+            min_ns: sorted[0],
+            max_ns: sorted[frames - 1],
+            mean_ns: total_ns / frames as u64,
+            p50_ns: percentile(&sorted, 50, 100),
+            p99_ns: percentile(&sorted, 99, 100),
+            p999_ns: percentile(&sorted, 999, 1000),
+            jitter_ns,
+            over_budget: sorted.iter().filter(|v| **v > budget_ns).count(),
+        })
+    }
+
+    pub fn stats(&self) -> Option<FrameStats> {
+        self.stats_with_budget(u64::MAX)
+    }
+}
+
+fn percentile(sorted: &[u64], numer: usize, denom: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (numer * sorted.len()).div_ceil(denom);
+    let index = rank.max(1).min(sorted.len()) - 1;
+    sorted[index]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagEvent {
     pub seq: u64,
@@ -130,6 +238,33 @@ mod tests {
         let messages: Vec<&str> = diag.events().iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, vec!["two", "three"]);
         assert_eq!(diag.events().front().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn frame_profiler_computes_percentiles_jitter_and_budget() {
+        let mut prof = FrameProfiler::with_capacity(10);
+        assert!(prof.stats().is_none());
+        for v in 1..=10u64 {
+            prof.record_ns(v * 100);
+        }
+        let st = prof.stats_with_budget(550).unwrap();
+        assert_eq!(st.frames, 10);
+        assert_eq!(st.total_ns, 5500);
+        assert_eq!(st.min_ns, 100);
+        assert_eq!(st.max_ns, 1000);
+        assert_eq!(st.mean_ns, 550);
+        assert_eq!(st.p50_ns, 500);
+        assert_eq!(st.p99_ns, 1000);
+        assert_eq!(st.p999_ns, 1000);
+        assert_eq!(st.jitter_ns, 100);
+        assert_eq!(st.over_budget, 5);
+        prof.record_duration(std::time::Duration::from_nanos(200));
+        let st = prof.stats().unwrap();
+        assert_eq!(st.frames, 11);
+        assert_eq!(st.max_ns, 1000);
+        assert_eq!(st.p50_ns, 500);
+        prof.clear();
+        assert!(prof.is_empty());
     }
 
     #[test]
