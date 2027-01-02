@@ -77,6 +77,13 @@ fn pump_kernel(runtime: &mut Runtime, kernel: &mut MinimalKernel) {
             let _ = runtime.set_thread_x0(real, v as u64);
         }
         let _ = runtime.scheduler.wake(real);
+        // Sinal pendente para a thread acordada (kill/tkill cross-thread):
+        // monta o frame no contexto salvo e põe x0 = sig para o handler.
+        if let Ok(ctx) = runtime.scheduler.context_mut(real) {
+            if let Some(sig) = kernel.try_deliver_pending(real, ctx, &mut runtime.memory) {
+                ctx.set_x0(sig);
+            }
+        }
     }
 }
 
@@ -1131,6 +1138,41 @@ fn scm_probe_sends_and_receives_fds_with_sendmsg_recvmsg() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(out.stdout, b"scm ok\n");
+    assert!(
+        out.unsupported.is_empty(),
+        "syscalls não implementadas: {:?}",
+        out.unsupported
+    );
+}
+
+#[test]
+fn sig3_probe_delivers_signals_to_another_thread() {
+    let Some(root) = sysroot_from_env() else {
+        eprintln!("skip: HB_AOSP_SYSROOT não definido");
+        return;
+    };
+    // tkill(worker_tid, sig): worker bloqueado em read e acordado com o
+    // handler rodando nele; com o sinal bloqueado fica pendente e e entregue
+    // no desbloqueio.
+    let probe: &[u8] = include_bytes!("../../../tests/fixtures/sig3_probe_aarch64.elf");
+    let out = run_dynamic_probe(&root, probe);
+    eprintln!(
+        "slices={} exit={:?} stdout={:?}",
+        out.slices,
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        out.outcome,
+        Some(DispatchOutcome::Exited {
+            thread_id: out.tid,
+            code: 34
+        }),
+        "sig3 probe deveria sair com 34 (stderr={:?}, stdout={:?})",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stdout, b"sig3 ok\n");
     assert!(
         out.unsupported.is_empty(),
         "syscalls não implementadas: {:?}",

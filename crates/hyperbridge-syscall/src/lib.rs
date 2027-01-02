@@ -4126,9 +4126,43 @@ impl MinimalKernel {
             if sig != 0 {
                 let e = self.sig_pending.entry(tid).or_insert(0);
                 *e |= 1u64 << (sig - 1);
+                // Acorda a thread alvo para o driver entregar o pendente.
+                let real = self
+                    .logical_to_real
+                    .get(&tid)
+                    .copied()
+                    .unwrap_or_else(|| GuestThreadId::from_raw(tid));
+                if !self.wake_requests.contains(&real) {
+                    self.wake_requests.push(real);
+                }
             }
             ok(0)
         }
+    }
+
+    /// Tenta entregar um sinal pendente desbloqueado da thread `thread_id`:
+    /// monta o frame de sinal no `context` e devolve `Some(sig)` (o driver
+    /// deve pôr `x0 = sig` para o handler). `None` se não há pendente
+    /// entregável (ou o sinal foi ignorado por SIG_DFL/SIG_IGN).
+    pub fn try_deliver_pending(
+        &mut self,
+        thread_id: GuestThreadId,
+        context: &mut GuestCpuContext,
+        memory: &mut GuestMemory,
+    ) -> Option<u64> {
+        let logical = self.logical_tid(thread_id);
+        let pend = self.sig_pending.get(&logical).copied().unwrap_or(0);
+        let mask = self.sig_masks.get(&logical).copied().unwrap_or(0);
+        let ready = pend & !mask;
+        if ready == 0 {
+            return None;
+        }
+        let sig = ready.trailing_zeros() as u64 + 1;
+        {
+            let e = self.sig_pending.entry(logical).or_insert(0);
+            *e &= !(1u64 << (sig - 1));
+        }
+        self.sig_deliver(logical, sig, context, memory)
     }
 
     /// `tgkill(tgid, tid, sig)`.
@@ -6356,5 +6390,52 @@ mod tests {
         assert_eq!(k.take_pending_x0(tid(1)), Some(1));
         mem.read_bytes(0x1260, &mut b).unwrap();
         assert_eq!(b[0], b'b');
+    }
+
+    #[test]
+    fn signal_cross_thread_pending_and_try_deliver() {
+        let (mut k, mut mem) = setup();
+        mem.map_zeroed(0x80000, 0x1000, PageProtection::READ_WRITE)
+            .unwrap();
+        k.bind_clone(1001, tid(2));
+        k.bind_clone(1002, tid(3));
+        // Handler de SIGUSR2 (12) em 0x4000.
+        mem.write_bytes(0x1000, &0x4000u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1008, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(0x1010, &0u64.to_le_bytes()).unwrap();
+        let mut c = ctx();
+        let req = SyscallRequest::new(NR_RT_SIGACTION, [12, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+
+        // tkill(1001, 12) da main: pendente na 1001 + acorda a real tid(2).
+        let req = SyscallRequest::new(NR_TKILL, [1001, 12, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(2)]);
+        let mut tctx = ctx();
+        tctx.pc = 0x56780;
+        tctx.sp = 0x80F00;
+        assert_eq!(k.try_deliver_pending(tid(2), &mut tctx, &mut mem), Some(12));
+        assert_eq!(tctx.pc, 0x4000);
+        assert_eq!(tctx.x[30], 0x7FFF_0000);
+        assert_eq!(tctx.sp, (0x80F00u64 - SIG_FRAME_SIZE) & !0xF);
+        // Consumido: nao entrega de novo.
+        assert_eq!(k.try_deliver_pending(tid(2), &mut tctx, &mut mem), None);
+
+        // Com SIGUSR2 bloqueado na 1002: pendente, try_deliver nao entrega.
+        mem.write_bytes(0x1100, &(1u64 << 11).to_le_bytes())
+            .unwrap();
+        let req = SyscallRequest::new(NR_RT_SIGPROCMASK, [0, 0x1100, 0, 8, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 0);
+        let req = SyscallRequest::new(NR_TKILL, [1002, 12, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(1), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(k.take_wake_requests(), vec![tid(3)]);
+        let mut tctx2 = ctx();
+        tctx2.pc = 0x60000;
+        tctx2.sp = 0x80F00;
+        assert_eq!(k.try_deliver_pending(tid(3), &mut tctx2, &mut mem), None);
+        assert_eq!(tctx2.pc, 0x60000);
+        let req = SyscallRequest::new(NR_RT_SIGPENDING, [0x1120, 8, 0, 0, 0, 0]);
+        assert_eq!(ret(k.syscall(tid(3), req, &mut c, &mut mem).unwrap()), 0);
+        assert_eq!(mem.read_u64(0x1120).unwrap(), 1u64 << 11);
     }
 }

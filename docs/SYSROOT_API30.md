@@ -409,6 +409,22 @@ scatter/gather com 2 iovecs no envio e 2 na recepção, e 2 fds num único cmsg
 → `"scm ok\n"`, exit 33 (~379 fatias, `unsupported: []`). +1 teste unitário
 no kernel (inclui `recvmsg` bloqueante acordado por `sendmsg`).
 
+Vigésimo quinto teste (`sig3_probe_aarch64.elf`): **entrega de sinal para
+outra thread**. `tkill`/`tgkill` mirando outra tid lógica marca o bit em
+`sig_pending` e agenda um wake da thread real correspondente;
+`Scheduler::context_mut` expõe o contexto salvo e
+`MinimalKernel::try_deliver_pending(real, &mut ctx, memory)` entrega o
+pendente desbloqueado montando o frame de sinal no contexto da thread alvo
+(devolve `Some(sig)`; o driver põe `x0 = sig`). O pump da sonda, ao processar
+`wake_requests`, chama `try_deliver_pending` antes de retomar a thread. O
+probe cobre: worker bloqueado em `read(pipe)` é acordado por
+`tkill(worker_tid, SIGUSR2)` — o handler roda na thread do worker
+(`gettid` do handler == tid do worker) e o `read` retoma com 0; e worker que
+bloqueia `SIGUSR1` e dorme em `read`: `tkill(SIGUSR1)` deixa pendente (handler
+não roda), a thread acorda, e ao desbloquear o pendente é entregue na hora →
+`"sig3 ok\n"`, exit 34 (~462 fatias, `unsupported: []`). +1 teste unitário no
+kernel.
+
 ```powershell
 $env:HB_DYNARMIC_LIBDIR="native/dynarmic-bridge/build-msvc"
 $env:HB_BOOST_INCLUDE_DIR="<boost_1_86_0>"

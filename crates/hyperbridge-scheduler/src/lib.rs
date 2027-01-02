@@ -311,6 +311,19 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Contexto mutável da thread (ex.: driver aplica frame de sinal pendente
+    /// ou ajusta registradores antes de retomá-la). Não altera o estado.
+    pub fn context_mut(
+        &mut self,
+        id: GuestThreadId,
+    ) -> Result<&mut GuestCpuContext, SchedulerError> {
+        let thread = self
+            .threads
+            .get_mut(&id)
+            .ok_or(SchedulerError::UnknownThread(id))?;
+        Ok(&mut thread.context)
+    }
+
     /// Define `x0` do contexto salvo de uma thread (ex.: valor de retorno de
     /// um futex acordado por `FUTEX_WAKE` = 0 ou por timeout = `-ETIMEDOUT`,
     /// aplicado pelo driver antes de `wake`). Não altera o estado da thread.
