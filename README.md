@@ -41,6 +41,7 @@ cargo build --workspace --release
 
 - [`docs/PROPOSTA_NUCLEO.md`](docs/PROPOSTA_NUCLEO.md) — proposta de arquitetura (v3.4).
 - [`docs/GATES.md`](docs/GATES.md) — marcos, gates e critérios de decisão.
+- [`docs/PESQUISA_RELACIONADOS.md`](docs/PESQUISA_RELACIONADOS.md) — projetos relacionados (AXRB, runidbg, rnidbg, armbat, dynarmic-sys…) e o que reaproveitar.
 - [`native/dynarmic-bridge/README.md`](native/dynarmic-bridge/README.md) — checklist bloqueador do G1.
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — licenças e proveniência.
 
