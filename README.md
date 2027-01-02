@@ -28,6 +28,8 @@ Backend Dynarmic: fork pinado + bridge C++ com spike de transferência de contex
 
 ## Rodar os testes
 
+Fixture ARM64 real em `tests/fixtures/hello_aarch64.elf` (fonte e comando de build em `tests/fixtures/src/hello_aarch64.c`); os testes com Dynarmic ficam atrás da feature `dynarmic` (ver `native/dynarmic-bridge/README.md` para o build nativo).
+
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

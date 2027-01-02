@@ -563,6 +563,44 @@ mod tests {
 
     #[cfg(all(windows, feature = "dynarmic"))]
     #[test]
+    fn compiled_aarch64_fixture_runs_on_dynarmic_with_minimal_kernel() {
+        use hyperbridge_core::JitInstanceId;
+        use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
+        use hyperbridge_syscall::MinimalKernel;
+
+        // Binário real compilado por clang (aarch64-linux-gnu, freestanding,
+        // sem libc): write(1, "hello aarch64\n", 14); exit(42).
+        // Fonte e comando de build em tests/fixtures/src/hello_aarch64.c.
+        let elf = include_bytes!("../../../tests/fixtures/hello_aarch64.elf");
+        let mut runtime = Runtime::new().unwrap();
+        let entry = runtime.load_static_elf(elf).unwrap();
+        let tid = runtime.spawn_thread(GuestCpuContext::with_pc(entry));
+        let monitor = DynarmicMonitor::new(2).unwrap();
+        let mut executor = DynarmicExecutor::new(&runtime.memory, Some(&monitor)).unwrap();
+        let mut kernel = MinimalKernel::new();
+        let burst = runtime
+            .run_burst(
+                &mut executor,
+                JitInstanceId::from_raw(1),
+                1_000_000,
+                16,
+                &mut kernel,
+            )
+            .unwrap();
+        assert_eq!(
+            burst.last,
+            Some(DispatchOutcome::Exited {
+                thread_id: tid,
+                code: 42
+            })
+        );
+        assert_eq!(kernel.stdout, b"hello aarch64\n");
+        assert!(kernel.unsupported.is_empty());
+        assert_eq!(runtime.scheduler.reap(tid).unwrap(), 42);
+    }
+
+    #[cfg(all(windows, feature = "dynarmic"))]
+    #[test]
     fn static_elf_runs_on_real_dynarmic_to_exit() {
         use hyperbridge_core::{GuestThreadId, HostCallRequest, JitInstanceId, SyscallRequest};
         use hyperbridge_cpu::{DynarmicExecutor, DynarmicMonitor};
